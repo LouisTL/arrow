@@ -1,0 +1,8 @@
+// EXPECT: runtime_fail
+//OUT: 2.5
+//ERR: Error: expected float in any, got int
+
+// An any operand next to a float must hold a float.
+fn through_any(v) { return v; }
+print(through_any(1.0) + 1.5);
+print(through_any(1) + 1.5);

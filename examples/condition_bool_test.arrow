@@ -1,0 +1,40 @@
+// EXPECT: ok
+// A condition is a bool. Other values are compared explicitly.
+
+var n <- 3;
+var s <- "abc";
+var xs: [int] <- [];
+var opt: str | none <- none;
+if (n != 0) { print("n is not zero"); }
+if (s != "") { print("s is not empty"); }
+if (len(xs) > 0) { print("xs has elements"); } else { print("xs is empty"); }
+if (opt != none) { print("opt is set"); } else { print("opt is none"); }
+//OUT: n is not zero
+//OUT: s is not empty
+//OUT: xs is empty
+//OUT: opt is none
+
+while (n > 0) { n <- n - 1; }
+print(n);
+//OUT: 0
+
+// && and || give a bool, and skip the right side when the left decides
+fn loud(b: bool): bool { print("evaluated"); return b; }
+print(false && loud(true));
+print(true || loud(false));
+print(true && loud(false));
+print(!(s = ""));
+//OUT: false
+//OUT: true
+//OUT: evaluated
+//OUT: false
+//OUT: true
+
+// an any-held bool is checked when the program runs
+fn through_any(v) { return v; }
+if (through_any(true)) { print("any-held bool"); }
+var done: any <- false;
+while (!done) { done <- true; }
+print(done && through_any(true));
+//OUT: any-held bool
+//OUT: true

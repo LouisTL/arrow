@@ -22,7 +22,7 @@ fn mk_fn(): any { return {kind: "fn", params: false, ret: false, tname: ""}; }
 fn mk_fn_sig(params, ret): any { return {kind: "fn", params: params, ret: ret, tname: ""}; }
 // A fn type written as `(T, U) => R` carries its signature; the bare fn
 // kind (a function value whose signature the checker never saw) does not.
-fn fn_has_sig(t): int { return t.kind = "fn" && t.params != false; }
+fn fn_has_sig(t): bool { return t.kind = "fn" && t.params != false; }
 fn mk_unann(): any { return {kind: ""}; }
 fn mk_array(elem): any { return {kind: "array", elem: elem, tname: ""}; }
 fn mk_struct_lit(fields): any { return {kind: "struct_lit", fields: fields, tname: ""}; }
@@ -68,7 +68,7 @@ fn type_rank(t): int {
 // comparison (on strings it would compare pointers), so ordering strings needs
 // an explicit char-by-char compare. Used to give same-rank compound union
 // members a canonical, source-order-independent ordering in union_normalize.
-fn str_lt(a: str, b: str): int {
+fn str_lt(a: str, b: str): bool {
     var la <- str_len(a);
     var lb <- str_len(b);
     var n <- la;
@@ -128,7 +128,7 @@ fn union_normalize(members) {
 // kind exactly — no int/bool/float interchange — so a bool is not silently
 // admitted into `int | str` (which would then misprint). Compound members
 // fall back to structural compatibility.
-fn union_member_accepts(m, actual): int {
+fn union_member_accepts(m, actual): bool {
     if (m.kind = "array" || m.kind = "struct_lit") { return types_compat(m, actual); }
     if (m.kind = "fn" && actual.kind = "fn") { return fn_compat(m, actual); }
     return m.kind = actual.kind;
@@ -137,7 +137,7 @@ fn union_member_accepts(m, actual): int {
 // True if a union appears nested inside a container (an array element or a
 // struct field), at any depth. Used to drive per-element/field wrapping at
 // construction and to keep such a variable's declared type across reassignment.
-fn union_in_container(t): int {
+fn union_in_container(t): bool {
     if (t.kind = "array") {
         if (t.elem.kind = "union") { return true; }
         return union_in_container(t.elem);
@@ -219,7 +219,7 @@ fn tp_bind(pat, actual, binds): str {
     return "";
 }
 
-fn contains_tparam(t): int {
+fn contains_tparam(t): bool {
     if (t.kind = "tparam") { return true; }
     if (t.kind = "array") { return contains_tparam(t.elem); }
     if (t.kind = "struct_lit") {
@@ -319,7 +319,7 @@ fn type_str(t): str {
 
 // Look up a field's type in a struct_lit fields list. Returns mk_unann()
 // if no field with that name exists — callers treat none as "missing".
-fn struct_has_field(fields, fname: str): int {
+fn struct_has_field(fields, fname: str): bool {
     var i <- 0;
     while (i < len(fields)) {
         if (fields[i].name = fname) { return true; }
@@ -339,7 +339,7 @@ fn struct_field_type(fields, name: str): any {
 
 // Recursive structural equality on Types. Used by union_normalize (member
 // dedupe) and by union_member_index; unions compare member-wise post-normalize.
-fn type_eq(a, b): int {
+fn type_eq(a, b): bool {
     if (a.kind != b.kind) { return false; }
     if (a.kind = "array") { return type_eq(a.elem, b.elem); }
     if (a.kind = "struct_lit") {
@@ -414,7 +414,7 @@ fn types_join(a, b): any {
 // One position of a fn signature: fixed like an array's element type —
 // any and a concrete type do not mix (an arrow literal adopts the slot's
 // types instead), unknown matches anything.
-fn fn_part_compat(a, b): int {
+fn fn_part_compat(a, b): bool {
     if (a.kind = "any" && b.kind = "any") { return true; }
     if (a.kind = "any" || b.kind = "any") {
         if (a.kind = "" || b.kind = "") { return true; }
@@ -423,7 +423,7 @@ fn fn_part_compat(a, b): int {
     return types_compat(a, b);
 }
 
-fn fn_compat(annot, actual): int {
+fn fn_compat(annot, actual): bool {
     if (!fn_has_sig(annot) || !fn_has_sig(actual)) { return true; }
     if (len(annot.params) != len(actual.params)) { return false; }
     var fp <- 0;
@@ -434,11 +434,11 @@ fn fn_compat(annot, actual): int {
     return fn_part_compat(annot.ret, actual.ret);
 }
 
-// Is `actual` assignable to a slot declared with `annot`? Permissive:
-// none/any/struct slots accept anything, numeric kinds are
-// interchangeable, arrays/struct_lits recurse with width subtyping, fn
+// Is `actual` assignable to a slot declared with `annot`? Unknown, any
+// and struct slots accept anything; int, float and bool are three
+// distinct types; arrays/struct_lits recurse with width subtyping, fn
 // types compare signature-wise (fn_compat).
-fn types_compat(annot, actual): int {
+fn types_compat(annot, actual): bool {
     if (annot.kind = "") { return true; }
     if (actual.kind = "") { return true; }
     if (annot.kind = "any") { return true; }
@@ -469,14 +469,6 @@ fn types_compat(annot, actual): int {
         }
         return false;
     }
-    // bool and int share the i64 runtime representation — interchangeable.
-    if (annot.kind = "int" && actual.kind = "bool") { return true; }
-    if (annot.kind = "bool" && actual.kind = "int") { return true; }
-    // Floats also live in i64 slots (via bitcast). Allow assigning across
-    // float/int/bool freely — the arithmetic emitter promotes at use sites.
-    if (annot.kind = "float" && (actual.kind = "int" || actual.kind = "bool")) { return true; }
-    if (annot.kind = "int" && actual.kind = "float") { return true; }
-    if (annot.kind = "bool" && actual.kind = "float") { return true; }
     if (annot.kind = "array" && actual.kind = "array") {
         // An array's element type is fixed: [any] and a concrete element
         // type do not mix in either direction (the empty literal adopts

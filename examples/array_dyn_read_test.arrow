@@ -29,11 +29,11 @@ for (nm in names) { print(nm + "!"); }
 //OUT: ann!
 //OUT: bob!
 var ints: [int] <- [];
-push(ints, true);
+push(ints, 41);
 print(ints);
 print(ints[0] + 1);
-//OUT: [true]
-//OUT: 2
+//OUT: [41]
+//OUT: 42
 print(keys({x: 1, y: 2}));
 //OUT: ["x", "y"]
 var popped <- pop(fs);

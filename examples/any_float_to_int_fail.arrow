@@ -1,0 +1,7 @@
+// EXPECT: runtime_fail
+//ERR: Error: expected int in any, got float
+
+// An any-held float does not pass where an int is expected.
+var v: any <- 2.5;
+var n: int <- v;
+print(n);

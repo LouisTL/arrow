@@ -1,0 +1,8 @@
+// EXPECT: runtime_fail
+//OUT: true
+//ERR: Error: expected int in any, got str
+
+// Two any sides of < > <= >= must hold values of the same kind.
+fn through_any(v) { return v; }
+print(through_any("a") < through_any("b"));
+print(through_any(1) < through_any("b"));

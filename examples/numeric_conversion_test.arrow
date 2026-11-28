@@ -1,0 +1,55 @@
+// EXPECT: ok
+// int, float and bool are three types. int(x) and float(x) are the only
+// way from one number type to the other.
+
+var n: int <- 7;
+var x: float <- 2.75;
+print(float(n));
+print(int(x));
+//OUT: 7.0
+//OUT: 2
+
+// int() drops the fraction, toward zero
+print(int(-2.75));
+print(int(0.999));
+//OUT: -2
+//OUT: 0
+
+// once converted, arithmetic and comparisons stay inside one type
+print(float(n) + x);
+print(n + int(x));
+print(float(n) / 2.0);
+print(n / 2);
+print(float(n) > x);
+print(n = int(7.9));
+//OUT: 9.75
+//OUT: 9
+//OUT: 3.5
+//OUT: 3
+//OUT: true
+//OUT: true
+
+// an any-held value converts the same way
+fn through_any(v) { return v; }
+print(int(through_any(9.99)));
+print(float(through_any(4)));
+//OUT: 9
+//OUT: 4.0
+
+// values of different types are never equal
+print(through_any(1) = through_any(1.0));
+print(through_any(1) = through_any(true));
+print(through_any(0) != through_any(false));
+//OUT: false
+//OUT: false
+//OUT: true
+
+// outside the int range int() gives the nearest end of it
+print(int(100000000000000000000.0));
+print(int(-100000000000000000000.0));
+//OUT: 9223372036854775807
+//OUT: -9223372036854775808
+
+// int division is exact at any size
+print(9007199254740993 / 1);
+//OUT: 9007199254740993

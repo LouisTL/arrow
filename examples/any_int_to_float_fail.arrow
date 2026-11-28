@@ -1,0 +1,9 @@
+// EXPECT: runtime_fail
+//ERR: Error: expected float in any, got int
+
+// An any-held int is not converted where a float is expected.
+fn half(x: float): float {
+    return x / 2.0;
+}
+var v: any <- 3;
+print(half(v));

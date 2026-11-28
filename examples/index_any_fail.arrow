@@ -1,0 +1,9 @@
+// EXPECT: runtime_fail
+//OUT: 20
+//ERR: Error: expected int in any, got bool
+
+// An any value used as an index must hold an int.
+fn through_any(v) { return v; }
+var xs <- [10, 20, 30];
+print(xs[through_any(1)]);
+print(xs[through_any(true)]);

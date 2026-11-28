@@ -1,7 +1,6 @@
 // EXPECT: ok
 // Typed builtins accept any-held arguments of the right kind: the call
-// edge unwrap-checks and passes the payload through. bool rides the
-// int lane at a builtin edge like at any other any-to-int edge.
+// edge unwrap-checks and passes the payload through.
 
 // string builtins through any-typed parameters
 fn f_len(x) { return str_len(x); }
@@ -19,10 +18,6 @@ print(f_sub("hello", 1, 3));
 //OUT: 65
 //OUT: B
 //OUT: el
-
-// bool in the int lane
-print(char_at("xy", true));
-//OUT: y
 
 // container builtins through any-held containers
 fn f_count(c) { return len(c); }

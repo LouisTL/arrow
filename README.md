@@ -103,6 +103,7 @@ for (char in [1,2,3]) {
     print(char);
 }
 ```
+Une condition est toujours un `bool` : on écrit `if (n != 0)` ou `if (len(liste) > 0)`, pas `if (n)`.
 ### fonctions de base
 Des fonctions de base existent dépendamment des types utilisés. Voici une petite liste de ces fonctions :
 - len() peut être utilisé pour des arrays ou des strings
@@ -112,12 +113,14 @@ Des fonctions de base existent dépendamment des types utilisés. Voici une peti
 ### I/O
 Le langage supporte read_file pour lire un fichier, write_file pour écrire dans un fichier, append_file pour ajouter à un fichier et input() pour lire stdin (comme input() en Python).
 ### floats
-Arrow supporte les nombres à virgule flottante (`float`). Un littéral avec un point décimal est un float, et l'arithmétique fait la promotion automatiquement : si l'un des deux opérandes est un float, le résultat l'est aussi.
+Arrow supporte les nombres à virgule flottante (`float`). Un littéral avec un point décimal est un float. Un int et un float ne se mélangent pas : il n'y a aucune conversion implicite, on convertit avec `float(n)` et `int(x)` (qui laisse tomber la partie fractionnaire).
 ```
 var pi <- 3.14;
 var moitie <- 10.0 / 4.0;       // 2.5
-print(1 + 1.5);                 // 2.5   (int promu en float)
-print(10 / 3.0);                // 3.3333333333333335
+var n <- 10;
+print(float(n) / 3.0);          // 3.3333333333333335
+print(int(2.75) + 1);           // 3
+// print(1 + 1.5);              // erreur de type : int et float
 
 var xs: [float] <- [0.5, 1.5, 2.5];
 print(xs[1]);                   // 1.5

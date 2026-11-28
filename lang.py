@@ -1320,19 +1320,15 @@ def _value_kind(v) -> str:
 
 
 def _any_check(val, want: str):
-    """Runtime kind check at an annotated edge. none/any expectations
-    emit no check; opaque values pass everything; int/bool/float accept
-    each other (no value conversion — the native float promote is a
-    storage-representation detail the interpreter does not need). The
-    message matches the native trap byte-for-byte once main() prefixes
-    'Error: '."""
+    """Runtime kind check at an annotated edge. An unannotated, any or
+    union expectation emits no check; opaque values pass everything;
+    every other kind must be the expected one (int, float and bool do
+    not stand in for each other). The message matches the native one
+    byte-for-byte once main() prefixes 'Error: '."""
     if want == "" or want == "any" or want == "union" or want == "union_none":
         return
     got = _value_kind(val)
     if got == "opaque" or got == want:
-        return
-    num = ("int", "float", "bool")
-    if want in num and got in num:
         return
     raise RuntimeError_(f"expected {want} in any, got {got}")
 
@@ -1348,8 +1344,6 @@ def _builtin_check(val, want: str):
     got = _value_kind(val)
     if got == "opaque" or got == want:
         return
-    if want == "int" and got == "bool":
-        return
     if want == "indexable":
         if got in ("str", "array"):
             return
@@ -1363,8 +1357,20 @@ _BUILTIN_RET_KINDS = {
     "input": "str", "exec_cmd": "int", "args": "any",
     "char_code": "int", "from_char_code": "str", "substring": "str",
     "char_at": "str", "str_len": "int", "file_exists": "bool",
-    "exit": "none",
+    "exit": "none", "int": "int", "float": "float",
 }
+
+
+def _float_to_int(v: float) -> int:
+    """int(x): the fraction is dropped; NaN gives 0 and a value outside the
+    int range gives the nearest end of it, as natively."""
+    if v != v:
+        return 0
+    if v >= 9223372036854775808.0:
+        return 9223372036854775807
+    if v <= -9223372036854775808.0:
+        return -9223372036854775808
+    return int(v)
 
 
 def _fn_is_unit(fn) -> bool:
@@ -1433,7 +1439,7 @@ def _classify_static(node, env) -> str:
         if node.op in ("+", "-", "*", "/", "%"):
             if "float" in (lk, rk):
                 return "float"
-            if lk in ("int", "bool") and rk in ("int", "bool"):
+            if lk == "int" and rk == "int":
                 return "int"
         return "any"
     if isinstance(node, CallExpr) and isinstance(node.callee, Identifier):
@@ -1585,7 +1591,7 @@ class Struct:
 
 BUILTINS = {"len", "push", "pop", "keys", "read_file", "write_file", "append_file", "input",
             "char_code", "from_char_code", "substring", "char_at", "str_len",
-            "exec_cmd", "args", "file_exists", "exit"}
+            "exec_cmd", "args", "file_exists", "exit", "int", "float"}
 
 
 class Interpreter:
@@ -1669,8 +1675,8 @@ class Interpreter:
                 val = self._eval(value)
                 if not isinstance(target, list):
                     raise RuntimeError_(f"expected array in any, got {_value_kind(target)}")
-                if not isinstance(idx, int):
-                    raise RuntimeError_("Array index must be an integer")
+                if type(idx) is not int:
+                    raise RuntimeError_(f"expected int in any, got {_value_kind(idx)}")
                 if idx < 0 or idx >= len(target):
                     raise RuntimeError_(f"Index {idx} out of bounds (length {len(target)})")
                 target[idx] = val
@@ -1719,7 +1725,7 @@ class Interpreter:
                 # The condition is evaluated in the enclosing scope. Each
                 # branch body is its own block, so declarations inside it
                 # die at the closing brace.
-                if self._truthy(self._eval(cond)):
+                if self._cond(self._eval(cond)):
                     self._exec_block(then_body)
                 elif else_body:
                     self._exec_block(else_body)
@@ -1729,7 +1735,7 @@ class Interpreter:
                 # references the loop counter). Each iteration's body is a
                 # fresh block — declarations inside die between iterations.
                 iterations = 0
-                while self._truthy(self._eval(cond)):
+                while self._cond(self._eval(cond)):
                     self._exec_block(body)
                     iterations += 1
                     if iterations > 10_000_000:
@@ -1834,14 +1840,14 @@ class Interpreter:
                 target = self._eval(obj)
                 idx = self._eval(index)
                 if isinstance(target, list):
-                    if not isinstance(idx, int):
-                        raise RuntimeError_("Array index must be an integer")
+                    if type(idx) is not int:
+                        raise RuntimeError_(f"expected int in any, got {_value_kind(idx)}")
                     if idx < 0 or idx >= len(target):
                         raise RuntimeError_(f"Index {idx} out of bounds (length {len(target)})")
                     return target[idx]
                 elif isinstance(target, str):
-                    if not isinstance(idx, int):
-                        raise RuntimeError_("String index must be an integer")
+                    if type(idx) is not int:
+                        raise RuntimeError_(f"expected int in any, got {_value_kind(idx)}")
                     if idx < 0 or idx >= len(target):
                         raise RuntimeError_(f"Index {idx} out of bounds (length {len(target)})")
                     return target[idx]
@@ -1854,8 +1860,12 @@ class Interpreter:
                     return target.get(field)
                 raise RuntimeError_(f"expected struct in any, got {_value_kind(target)}")
 
-            case UnaryOp('-', operand): return -self._eval(operand)
-            case UnaryOp('!', operand): return not self._truthy(self._eval(operand))
+            case UnaryOp('-', operand):
+                v = self._eval(operand)
+                if type(v) is not int and type(v) is not float:
+                    raise RuntimeError_(f"expected int in any, got {_value_kind(v)}")
+                return -v
+            case UnaryOp('!', operand): return not self._cond(self._eval(operand))
 
             case BinOp(op, left, right):
                 return self._eval_binop(op, left, right)
@@ -2101,58 +2111,96 @@ class Interpreter:
             _sys.stdout.flush()
             _sys.exit(int(code) & 0xFF)
 
+        elif name == "int":
+            arity(1, 1)
+            return _float_to_int(arg(0, "float"))
+
+        elif name == "float":
+            arity(1, 1)
+            return float(arg(0, "int"))
+
         raise RuntimeError_(f"Unknown builtin: {name}")
 
     def _eval_binop(self, op: str, left, right) -> Any:
-        # Short-circuit && and || — must not evaluate right side eagerly
+        # && and || take bools and give a bool; the right side is
+        # evaluated only when the left one does not decide.
         if op == '&&':
-            lv = self._eval(left)
-            if not self._truthy(lv):
+            if not self._cond(self._eval(left)):
                 return False
-            return self._truthy(self._eval(right))
+            return self._cond(self._eval(right))
         if op == '||':
-            lv = self._eval(left)
-            if self._truthy(lv):
-                return lv
-            return self._eval(right)
+            if self._cond(self._eval(left)):
+                return True
+            return self._cond(self._eval(right))
         lv = self._eval(left)
         rv = self._eval(right)
-        match op:
-            case '+':
-                if isinstance(lv, list) and isinstance(rv, list):
-                    return lv + rv
-                if isinstance(lv, str) or isinstance(rv, str):
-                    return self._format(lv) + self._format(rv)
+        tl = type(lv)
+        # Values of different kinds are never equal: no 1 = 1.0, no 1 = true.
+        if op == '=':
+            return tl is type(rv) and lv == rv
+        if op == '!=':
+            return tl is not type(rv) or lv != rv
+        if op in ('<', '>', '<=', '>='):
+            if tl is not type(rv):
+                raise self._ordering_mismatch(left, right, lv, rv)
+            match op:
+                case '<':  return lv < rv
+                case '>':  return lv > rv
+                case '<=': return lv <= rv
+                case _:    return lv >= rv
+        if op == '+':
+            if tl is list and type(rv) is list:
                 return lv + rv
+            if tl is str or type(rv) is str:
+                return self._format(lv) + self._format(rv)
+        # Arithmetic takes two ints or two floats ('%' two ints).
+        if tl is not type(rv) or (tl is not int and (tl is not float or op == '%')):
+            raise self._arith_mismatch(op, left, right, lv, rv)
+        match op:
+            case '+':  return lv + rv
             case '-':  return lv - rv
             case '*':  return lv * rv
             case '/':
                 if rv == 0: raise RuntimeError_("Division by zero")
-                # Match Arrow's native semantics: int/int → int (truncate
-                # toward zero), float promotion only when at least one
-                # operand is float. Python's / always returns float, so we
-                # explicitly route through int() when both are int.
-                if isinstance(lv, int) and not isinstance(lv, bool) and isinstance(rv, int) and not isinstance(rv, bool):
-                    # int(lv/rv) truncates toward zero for any sign combo.
-                    return int(lv / rv)
+                if tl is int:
+                    # int / int truncates toward zero, exactly at any size.
+                    q = abs(lv) // abs(rv)
+                    return -q if (lv < 0) != (rv < 0) else q
                 return lv / rv
             case '%':
                 if rv == 0: raise RuntimeError_("Modulo by zero")
                 return lv % rv
-            case '<':  return lv < rv
-            case '>':  return lv > rv
-            case '<=': return lv <= rv
-            case '>=': return lv >= rv
-            case '=':  return lv == rv
-            case '!=': return lv != rv
             case _: raise RuntimeError_(f"Unknown operator: {op}")
 
-    def _truthy(self, val) -> bool:
-        if isinstance(val, bool): return val
-        if isinstance(val, (int, float)): return val != 0
-        if isinstance(val, str): return len(val) > 0
-        if isinstance(val, list): return len(val) > 0
-        return val is not None
+    def _arith_mismatch(self, op, left, right, lv, rv):
+        """Natively an operand is checked as the operation's static kind:
+        float when the other side is float, int otherwise ('%' is int)."""
+        want = "int"
+        if op != '%' and "float" in (_classify_static(left, self.env),
+                                     _classify_static(right, self.env)):
+            want = "float"
+        got = _value_kind(lv)
+        if got == want:
+            got = _value_kind(rv)
+        return RuntimeError_(f"expected {want} in any, got {got}")
+
+    def _ordering_mismatch(self, left, right, lv, rv):
+        """Natively an any side of < > <= >= is checked as the other side's
+        type, and two any sides must be of the same kind."""
+        concrete = ("int", "float", "str", "bool")
+        sl = _classify_static(left, self.env)
+        sr = _classify_static(right, self.env)
+        if sr in concrete and sl not in concrete:
+            return RuntimeError_(f"expected {sr} in any, got {_value_kind(lv)}")
+        if sl in concrete and sr not in concrete:
+            return RuntimeError_(f"expected {sl} in any, got {_value_kind(rv)}")
+        return RuntimeError_(f"expected {_value_kind(lv)} in any, got {_value_kind(rv)}")
+
+    def _cond(self, val) -> bool:
+        """The value of a condition or of an operand of ! && ||."""
+        if val is True or val is False:
+            return val
+        raise RuntimeError_(f"expected bool in any, got {_value_kind(val)}")
 
     def _format(self, val, in_collection: bool = False) -> str:
         if val is None:

@@ -1,0 +1,8 @@
+// EXPECT: runtime_fail
+//OUT: 3
+//ERR: Error: expected float in any, got int
+
+// int() takes a float: an any-held int is not one.
+fn through_any(v) { return v; }
+print(int(through_any(3.7)));
+print(int(through_any(3)));

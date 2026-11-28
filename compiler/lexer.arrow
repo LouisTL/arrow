@@ -8,12 +8,12 @@
 // Convention: imported as `lex` in compiler.arrow. Internal calls between
 // these functions stay unqualified (rename_module mangles them uniformly).
 
-fn is_digit(c: int): int{return c>=48&&c<=57;}
-fn is_alpha(c: int): int{return(c>=65&&c<=90)||(c>=97&&c<=122)||c=95;}
-fn is_alnum(c: int): int{return is_digit(c)||is_alpha(c);}
-fn is_ws(c: int): int{return c=32||c=9||c=10||c=13;}
+fn is_digit(c: int): bool{return c>=48&&c<=57;}
+fn is_alpha(c: int): bool{return(c>=65&&c<=90)||(c>=97&&c<=122)||c=95;}
+fn is_alnum(c: int): bool{return is_digit(c)||is_alpha(c);}
+fn is_ws(c: int): bool{return c=32||c=9||c=10||c=13;}
 fn mktok(t: str,v: str,l: int,c: int){return{type:t,value:v,line:l,col:c};}
-fn is_kw(w: str): int{if(w="if"){return true;}if(w="else"){return true;}if(w="while"){return true;}if(w="for"){return true;}if(w="in"){return true;}if(w="print"){return true;}if(w="fn"){return true;}if(w="return"){return true;}if(w="true"){return true;}if(w="false"){return true;}if(w="import"){return true;}if(w="var"){return true;}if(w="match"){return true;}return false;}
+fn is_kw(w: str): bool{if(w="if"){return true;}if(w="else"){return true;}if(w="while"){return true;}if(w="for"){return true;}if(w="in"){return true;}if(w="print"){return true;}if(w="fn"){return true;}if(w="return"){return true;}if(w="true"){return true;}if(w="false"){return true;}if(w="import"){return true;}if(w="var"){return true;}if(w="match"){return true;}return false;}
 
 fn tokenize(src: str){
     var ts<-[];var p<-0;var ln<-1;var cl<-1;var sl<-str_len(src);

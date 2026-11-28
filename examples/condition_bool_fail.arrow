@@ -1,0 +1,28 @@
+// EXPECT: type_fail
+//ERR: 'if' condition expected bool but got int
+//ERR: 'if' condition expected bool but got str
+//ERR: 'if' condition expected bool but got [int]
+//ERR: 'if' condition expected bool but got str | none
+//ERR: 'if' condition expected bool but got none
+//ERR: 'while' condition expected bool but got int
+//ERR: operand of '!' expected bool but got int
+//ERR: left operand of '&&' expected bool but got int
+//ERR: right operand of '||' expected bool but got str
+//ERR: 9 type error(s)
+
+// Only a bool is a condition: no number, string, array or none counts
+// as true or false.
+
+var n <- 3;
+var s <- "abc";
+var xs: [int] <- [1];
+var opt: str | none <- none;
+if (n) { print("n"); }
+if (s) { print("s"); }
+if (xs) { print("xs"); }
+if (opt) { print("opt"); }
+if (none) { print("none"); }
+while (n) { n <- n - 1; }
+print(!n);
+print(n && true);
+print(true || s);

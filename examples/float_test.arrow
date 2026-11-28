@@ -54,12 +54,14 @@ print(10.0 / 4.0);           // 2.5
 print(10.0 / 3.0);           // 3.3333333333333335
 print(-3.14);
 
-// ── Mixed int + float ───────────────────
-// Either operand being float promotes the result to float.
-print(1 + 1.5);              // 2.5
-print(10 / 3.0);             // 3.3333333333333335
-print(2 * 0.5);              // 1.0
-print(1.5 - 1);              // 0.5
+// ── An int next to a float ──────────────
+// The two never mix: float(n) converts the int first.
+var one <- 1;
+var ten <- 10;
+print(float(one) + 1.5);     // 2.5
+print(float(ten) / 3.0);     // 3.3333333333333335
+print(float(2) * 0.5);       // 1.0
+print(1.5 - 1.0);            // 0.5
 
 // ── Comparisons ─────────────────────────
 print(1.5 < 2.0);            // true
@@ -76,11 +78,8 @@ print(y);                    // 2.0
 y <- y * 2.0;
 print(y);                    // 4.0
 
-// ── Type interchange (bool/int/float share i64 storage) ─
-// Storing an int into a float-annotated slot works (it's just int storage);
-// the next arithmetic site decides whether to do int or float math based on
-// the static type, so we use a float literal to force promotion.
-var a: float <- 3;
+// ── A float variable takes floats only ──
+var a: float <- float(3);
 var b: float <- a + 0.5;
 print(b);                    // 3.5
 

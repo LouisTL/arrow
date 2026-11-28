@@ -1,0 +1,66 @@
+// EXPECT: type_fail
+//ERR: type mismatch: 'a' annotated as float but assigned int
+//ERR: type mismatch: 'b' annotated as int but assigned float
+//ERR: type mismatch: 'c' annotated as bool but assigned int
+//ERR: type mismatch: 'd' annotated as int but assigned bool
+//ERR: cannot assign float to 'n' of type int
+//ERR: '+' expected operands of the same type but got int and float; convert one side with int() or float()
+//ERR: '*' expected operands of the same type but got float and int; convert one side with int() or float()
+//ERR: '+' expected int or float operands but got bool
+//ERR: '-' expected int or float operands but got str
+//ERR: '%' expected int operands but got float
+//ERR: operand of '-' expected int or float but got bool
+//ERR: '<' expected operands of the same type but got int and float; convert one side with int() or float()
+//ERR: '=' expected operands of the same type but got bool and int
+//ERR: call to 'half': argument 1 expected float but got int
+//ERR: return type mismatch in 'positive': declared int but returning bool
+//ERR: type mismatch: pushed bool to array of int
+//ERR: type mismatch: array element is int but assigned float
+//ERR: index expected int but got bool
+//ERR: call to 'char_at': argument 2 expected int but got bool
+//ERR: call to 'substring': argument 2 expected int but got float
+//ERR: call to 'int': argument 1 expected float but got int
+//ERR: call to 'float': argument 1 expected int but got float
+//ERR: 22 type error(s)
+
+// int, float and bool never stand in for each other: every mix is a
+// type error, and int(x) / float(x) are the way across.
+
+var n: int <- 3;
+var x: float <- 2.5;
+var xs: [int] <- [1];
+
+// declarations and assignments
+var a: float <- n;
+var b: int <- 2.5;
+var c: bool <- 1;
+var d: int <- true;
+n <- x;
+
+// arithmetic
+print(n + x);
+print(x * 2);
+print(true + 1);
+print("abc" - 1);
+print(x % 2.0);
+print(-true);
+
+// comparisons
+print(n < x);
+print(true = 1);
+
+// calls and returns
+fn half(v: float): float { return v / 2.0; }
+fn positive(k: int): int { return k > 0; }
+print(half(3));
+
+// arrays
+push(xs, true);
+xs[0] <- 2.5;
+print(xs[true]);
+
+// builtins
+print(char_at("xy", true));
+print(substring("abcdef", 0.5, 2));
+print(int(3));
+print(float(2.5));

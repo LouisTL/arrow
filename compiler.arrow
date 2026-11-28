@@ -45,8 +45,8 @@ fn parse_error(line: int, col: int, msg: str) {
     return false;
 }
 
-fn ci(e: str): int{return toks[pos[0]].type=e;}
-fn pi(o: int,e: str): int{var x<-pos[0]+o;if(x<len(toks)){return toks[x].type=e;}return false;}
+fn ci(e: str): bool{return toks[pos[0]].type=e;}
+fn pi(o: int,e: str): bool{var x<-pos[0]+o;if(x<len(toks)){return toks[x].type=e;}return false;}
 fn adv(){if(!ci("EOF")){pos[0]<-pos[0]+1;}}
 fn cv(): str{return toks[pos[0]].value;}
 fn eat(e: str){
@@ -56,8 +56,8 @@ fn eat(e: str){
     return t;
 }
 fn ev(e: str): str{var t<-toks[pos[0]];if(t.type!="EOF"){pos[0]<-pos[0]+1;}return t.value;}
-fn is_kw_tok(t): int{return lex.is_kw(t.type)||t.type="BOOL";}
-fn pik(o: int): int{var x<-pos[0]+o;if(x<len(toks)){return toks[x].type="IDENT"||is_kw_tok(toks[x]);}return false;}
+fn is_kw_tok(t): bool{return lex.is_kw(t.type)||t.type="BOOL";}
+fn pik(o: int): bool{var x<-pos[0]+o;if(x<len(toks)){return toks[x].type="IDENT"||is_kw_tok(toks[x]);}return false;}
 // A keyword in a name slot is consumed as the name so the statement
 // parses to its end and records one error.
 fn pname(role: str): str{
@@ -194,7 +194,7 @@ fn pimitem(){
     if(ci("IDENT")&&cv()="as"){adv();if(!ci("IDENT")){var t2<-toks[pos[0]];parse_error(t2.line,t2.col,"`as` expects an identifier, got "+t2.type);}else{bound<-cv();adv();}}
     return{orig:orig,bound:bound};
 }
-fn isl(): int{if(pi(1,"RBRACE")){return true;}if((pik(1)||pi(1,"STRING"))&&pi(2,"COLON")){return true;}return false;}
+fn isl(): bool{if(pi(1,"RBRACE")){return true;}if((pik(1)||pi(1,"STRING"))&&pi(2,"COLON")){return true;}return false;}
 fn pb(){eat("LBRACE");var ss<-[];while(!ci("RBRACE")&&!ci("EOF")){push(ss,ps());}eat("RBRACE");return ss;}
 fn pty(){var t<-pty_one();if(ci("PIPE")){var ms<-[t];while(ci("PIPE")){eat("PIPE");push(ms,pty_one());}return T.mk_union(ms);}return t;}
 fn pty_one(){if(ci("LPAREN")){eat("LPAREN");var fps<-[];if(!ci("RPAREN")){push(fps,pty());while(ci("COMMA")){eat("COMMA");push(fps,pty());}}eat("RPAREN");if(len(fps)=1&&!ci("FAT_ARROW")){return fps[0];}eat("FAT_ARROW");return T.mk_fn_sig(fps,pty());}if(ci("LBRACKET")){eat("LBRACKET");var et<-pty();eat("RBRACKET");return T.mk_array(et);}if(ci("LBRACE")){eat("LBRACE");var fs<-[];if(!ci("RBRACE")){var fn1<-pname("field");eat("COLON");var ft<-pty();push(fs,{name:fn1,type:ft});while(ci("COMMA")){eat("COMMA");if(ci("RBRACE")){eat("RBRACE");return T.mk_struct_lit(fs);}var fn2<-pname("field");eat("COLON");var ft2<-pty();push(fs,{name:fn2,type:ft2});}}eat("RBRACE");return T.mk_struct_lit(fs);}var n<-pname("type");if(n="int"){return{kind:"int"};}if(n="str"){return{kind:"str"};}if(n="bool"){return{kind:"bool"};}if(n="float"){return{kind:"float"};}if(n="any"){return{kind:"any"};}if(n="none"){return{kind:"none"};}if(n="struct"){return{kind:"struct"};}if(n="fn"){return{kind:"fn"};}if(ci("DOT")){adv();n<-n+"."+pname("type");}var uln<-toks[pos[0]-1].line;var ucl<-toks[pos[0]-1].col;var targs<-[];if(ci("LT")){eat("LT");push(targs,pty());while(ci("COMMA")){eat("COMMA");push(targs,pty());}eat("GT");}return{kind:"unresolved",name:n,targs:targs,line:uln,col:ucl};}
@@ -218,23 +218,23 @@ fn ppr(){eat("print");eat("LPAREN");var e<-pe();eat("RPAREN");eat("SEMI");return
 fn prt(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;eat("return");if(ci("SEMI")){eat("SEMI");return{node:"ReturnStmt",expr:false,line:ln,col:cl};}var e<-pe();eat("SEMI");return{node:"ReturnStmt",expr:e,line:ln,col:cl};}
 fn pfd(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;eat("fn");var n<-pname("function");var tps<-ptparams();eat("LPAREN");var p:[str]<-[];var pt<-[];if(!ci("RPAREN")){var pn<-pname("parameter");push(p,pn);if(ci("COLON")){eat("COLON");push(pt,pty());}else{push(pt,{kind:"any"});}while(ci("COMMA")){eat("COMMA");pn<-pname("parameter");push(p,pn);if(ci("COLON")){eat("COLON");push(pt,pty());}else{push(pt,{kind:"any"});}}}eat("RPAREN");var rt<-{kind:""};if(ci("COLON")){eat("COLON");rt<-pty();}var b<-pb();return{node:"FnDecl",name:n,tparams:tps,gsig:false,params:p,param_types_ann:pt,ret_type_ann:rt,body:b,line:ln,col:cl};}
 fn ppl(){eat("LPAREN");var p:[str]<-[];var pt<-[];if(!ci("RPAREN")){push(p,pname("parameter"));if(ci("COLON")){eat("COLON");push(pt,pty());}else{push(pt,{kind:"any"});}while(ci("COMMA")){eat("COMMA");push(p,pname("parameter"));if(ci("COLON")){eat("COLON");push(pt,pty());}else{push(pt,{kind:"any"});}}}eat("RPAREN");return{params:p,param_types_ann:pt};}
-fn pif(){eat("if");eat("LPAREN");var c<-pe();eat("RPAREN");var tb<-pb();var eb<-[];if(ci("else")){eat("else");if(ci("if")){eb<-[pif()];}else{eb<-pb();}}return{node:"IfStmt",cond:c,then_body:tb,else_body:eb};}
-fn pwh(){eat("while");eat("LPAREN");var c<-pe();eat("RPAREN");var b<-pb();return{node:"WhileStmt",cond:c,body:b};}
+fn pif(){eat("if");eat("LPAREN");var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var c<-pe();eat("RPAREN");var tb<-pb();var eb<-[];if(ci("else")){eat("else");if(ci("if")){eb<-[pif()];}else{eb<-pb();}}return{node:"IfStmt",cond:c,then_body:tb,else_body:eb,line:ln,col:cl};}
+fn pwh(){eat("while");eat("LPAREN");var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var c<-pe();eat("RPAREN");var b<-pb();return{node:"WhileStmt",cond:c,body:b,line:ln,col:cl};}
 fn pfi(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;eat("for");eat("LPAREN");var v<-pname("loop variable");eat("in");var it<-pe();eat("RPAREN");var b<-pb();return{node:"ForInStmt",var_name:v,iterable:it,body:b,line:ln,col:cl};}
 fn match_destructure_body(bindName: str, ptype, body, ln: int, cl: int){var out<-[];var i<-0;while(i<len(ptype.fields)){var fname<-ptype.fields[i].name;push(out,{node:"Assignment",name:fname,expr:{node:"DotExpr",obj:{node:"Identifier",name:bindName,line:ln,col:cl},field:fname},type_ann:{kind:""},is_decl:true,line:ln,col:cl});i<-i+1;}var j<-0;while(j<len(body)){push(out,body[j]);j<-j+1;}return out;}
 fn pmatch(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;eat("match");eat("LPAREN");var sc<-pe();eat("RPAREN");eat("LBRACE");var arms<-[];while(!ci("RBRACE")&&!ci("EOF")){var pat<-parse_arm_pattern();eat("FAT_ARROW");var body<-pb();if(pat.ptype.kind="struct_lit"&&!pat.wild){var bn<-pat.name;if(bn=""&&sc.node="Identifier"){bn<-sc.name;}if(bn!=""){body<-match_destructure_body(bn,pat.ptype,body,ln,cl);}}push(arms,{ptype:pat.ptype,name:pat.name,body:body,wild:pat.wild,is_lit:pat.is_lit,lit:pat.lit,lit_kind:pat.lit_kind});if(ci("COMMA")){eat("COMMA");}}eat("RBRACE");return{node:"MatchStmt",scrutinee:sc,arms:arms,line:ln,col:cl};}
 fn parse_arm_pattern(){var nm<-"";var wild<-false;var pt<-{kind:""};var is_lit<-false;var lit<-"";var lit_kind<-"";if(ci("IDENT")&&cv()="_"&&pos[0]+1<len(toks)&&toks[pos[0]+1].type="FAT_ARROW"){wild<-true;adv();}else if(ci("NUMBER")){is_lit<-true;lit_kind<-"int";lit<-cv();adv();pt<-{kind:"int"};}else if(ci("STRING")){is_lit<-true;lit_kind<-"str";lit<-cv();adv();pt<-{kind:"str"};}else if(ci("BOOL")){is_lit<-true;lit_kind<-"bool";lit<-cv();adv();pt<-{kind:"bool"};}else if(ci("MINUS")&&pos[0]+1<len(toks)&&toks[pos[0]+1].type="NUMBER"){adv();is_lit<-true;lit_kind<-"int";lit<-"-"+cv();adv();pt<-{kind:"int"};}else{if(ci("IDENT")&&pos[0]+1<len(toks)&&toks[pos[0]+1].type="COLON"){nm<-cv();adv();eat("COLON");}pt<-pty_one();}return{ptype:pt,name:nm,wild:wild,is_lit:is_lit,lit:lit,lit_kind:lit_kind};}
 fn pmatch_expr(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;eat("match");eat("LPAREN");var sc<-pe();eat("RPAREN");eat("LBRACE");var arms<-[];while(!ci("RBRACE")&&!ci("EOF")){var pat<-parse_arm_pattern();eat("FAT_ARROW");var val<-pe();push(arms,{ptype:pat.ptype,name:pat.name,value:val,wild:pat.wild,is_lit:pat.is_lit,lit:pat.lit,lit_kind:pat.lit_kind});if(!ci("RBRACE")){eat("COMMA");}}eat("RBRACE");return{node:"MatchExpr",scrutinee:sc,arms:arms,line:ln,col:cl};}
 fn pe(){if(ci("LPAREN")&&iaf()){return paf();}return por();}
-fn iaf(): int{var d<-0;var i<-pos[0];while(i<len(toks)){var t<-toks[i].type;if(t="LPAREN"){d<-d+1;}else if(t="RPAREN"){d<-d-1;if(d=0){var j<-i+1;if(j<len(toks)&&toks[j].type="COLON"){j<-j+1;while(j<len(toks)&&toks[j].type!="FAT_ARROW"&&toks[j].type!="LBRACE"&&toks[j].type!="SEMI"){j<-j+1;}}if(j<len(toks)){return toks[j].type="FAT_ARROW";}return false;}}i<-i+1;}return false;}
+fn iaf(): bool{var d<-0;var i<-pos[0];while(i<len(toks)){var t<-toks[i].type;if(t="LPAREN"){d<-d+1;}else if(t="RPAREN"){d<-d-1;if(d=0){var j<-i+1;if(j<len(toks)&&toks[j].type="COLON"){j<-j+1;while(j<len(toks)&&toks[j].type!="FAT_ARROW"&&toks[j].type!="LBRACE"&&toks[j].type!="SEMI"){j<-j+1;}}if(j<len(toks)){return toks[j].type="FAT_ARROW";}return false;}}i<-i+1;}return false;}
 fn paf(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var pl<-ppl();var rt<-{kind:""};if(ci("COLON")){eat("COLON");rt<-pty();}eat("FAT_ARROW");if(ci("LBRACE")&&!isl()){var b<-pb();return{node:"ArrowFn",params:pl.params,param_types_ann:pl.param_types_ann,ret_type_ann:rt,body:b,is_expr:false,line:ln,col:cl};}var e<-pe();return{node:"ArrowFn",params:pl.params,param_types_ann:pl.param_types_ann,ret_type_ann:rt,body:e,is_expr:true,line:ln,col:cl};}
-fn por(){var l<-pan();while(ci("OR")){eat("OR");l<-{node:"BinOp",op:"||",left:l,right:pan()};}return l;}
-fn pan(){var l<-peq();while(ci("AND")){eat("AND");l<-{node:"BinOp",op:"&&",left:l,right:peq()};}return l;}
-fn peq(){var l<-pcm();while(ci("EQ")||ci("NEQ")){var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:pcm()};}return l;}
-fn pcm(){var l<-ppad();while(ci("LT")||ci("GT")||ci("LTE")||ci("GTE")){var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:ppad()};}return l;}
-fn ppad(){var l<-pmu();while(ci("PLUS")||ci("MINUS")){var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:pmu()};}return l;}
-fn pmu(){var l<-pun();while(ci("STAR")||ci("SLASH")||ci("PERCENT")){var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:pun()};}return l;}
-fn pun(){if(ci("MINUS")){adv();return{node:"UnaryOp",op:"-",operand:pun()};}if(ci("NOT")){adv();return{node:"UnaryOp",op:"!",operand:pun()};}return ppf();}
+fn por(){var l<-pan();while(ci("OR")){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;eat("OR");l<-{node:"BinOp",op:"||",left:l,right:pan(),line:ln,col:cl};}return l;}
+fn pan(){var l<-peq();while(ci("AND")){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;eat("AND");l<-{node:"BinOp",op:"&&",left:l,right:peq(),line:ln,col:cl};}return l;}
+fn peq(){var l<-pcm();while(ci("EQ")||ci("NEQ")){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:pcm(),line:ln,col:cl};}return l;}
+fn pcm(){var l<-ppad();while(ci("LT")||ci("GT")||ci("LTE")||ci("GTE")){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:ppad(),line:ln,col:cl};}return l;}
+fn ppad(){var l<-pmu();while(ci("PLUS")||ci("MINUS")){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:pmu(),line:ln,col:cl};}return l;}
+fn pmu(){var l<-pun();while(ci("STAR")||ci("SLASH")||ci("PERCENT")){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:pun(),line:ln,col:cl};}return l;}
+fn pun(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;if(ci("MINUS")){adv();return{node:"UnaryOp",op:"-",operand:pun(),line:ln,col:cl};}if(ci("NOT")){adv();return{node:"UnaryOp",op:"!",operand:pun(),line:ln,col:cl};}return ppf();}
 fn ppf(){var e<-ppm();var dn<-false;while(!dn){if(ci("LPAREN")){var cln<-toks[pos[0]].line;var ccl<-toks[pos[0]].col;eat("LPAREN");var a<-[];if(!ci("RPAREN")){push(a,pe());while(ci("COMMA")){eat("COMMA");push(a,pe());}}eat("RPAREN");e<-{node:"CallExpr",callee:e,args:a,line:cln,col:ccl};}
     else if(ci("LBRACKET")){eat("LBRACKET");var x<-pe();eat("RBRACKET");e<-{node:"IndexExpr",obj:e,index:x};}
     else if(ci("DOT")){eat("DOT");var f<-pname("field");e<-{node:"DotExpr",obj:e,field:f};}
@@ -419,7 +419,7 @@ fn mod_rewrite_stmt(s, top_names: [str], scope: [str], mod_name: str): int {
     return 0;
 }
 
-fn name_in(names: [str], n: str): int {
+fn name_in(names: [str], n: str): bool {
     var i <- 0;
     while (i < len(names)) {
         if (names[i] = n) { return true; }
@@ -1511,7 +1511,7 @@ var decl_types <- [[]]; // decl_types[0] is list of [{name, dtype}]
 // Track global variables (top-level)
 var global_vars: [str] <- []; // list of variable name strings
 
-fn is_global(name: str): int {
+fn is_global(name: str): bool {
     var i <- 0;
     while (i < len(global_vars)) {
         if (global_vars[i] = name) { return true; }
@@ -1745,7 +1745,7 @@ fn find_fn(name: str) {
     return false;
 }
 
-fn set_fn_ret_type(name: str, rtype, rfields: int) {
+fn set_fn_ret_type(name: str, rtype, rfields: bool) {
     var i <- 0;
     while (i < len(declared_fns)) {
         if (declared_fns[i].name = name) {
@@ -2110,7 +2110,7 @@ fn scan_globals_list(stmts) {
     }
 }
 
-fn var_exists(vars: [str], name: str): int {
+fn var_exists(vars: [str], name: str): bool {
     var i <- 0;
     while (i < len(vars)) {
         if (vars[i] = name) { return true; }
@@ -2224,7 +2224,7 @@ fn cv_expr(nd, work, vars: [str]) {
 // Returns {reg, type} where type is "int" or "str"
 
 // Check if an AST expression node is known to be a string
-fn is_str_expr(nd): int {
+fn is_str_expr(nd): bool {
     if (nd.node = "StringLit") { return true; }
     // Note: DotExpr used to return true here as a blanket heuristic ("struct fields
     // are usually strings in Arrow") but that's a lie for the majority of fields
@@ -2431,7 +2431,7 @@ fn match_expr_result_type(nd) {
 
 fn check_match_coverage(ln, col: int, scrutinee, ut, arms) {
     var ms <- T.union_normalize(ut.members);
-    var covered: [int] <- [];
+    var covered: [bool] <- [];
     var ci2 <- 0;
     while (ci2 < len(ms)) { push(covered, false); ci2 <- ci2 + 1; }
     var has_wild <- false;
@@ -2559,6 +2559,8 @@ fn typeof_expr(nd): any {
             if (nm = "append_file") { return T.mk_int(); }
             if (nm = "exec_cmd") { return T.mk_int(); }
             if (nm = "exit") { return {kind: "none"}; }
+            if (nm = "int") { return T.mk_int(); }
+            if (nm = "float") { return T.mk_float(); }
             if (nm = "push") { return T.mk_int(); }
             if (nm = "pop") {
                 if (len(nd.args) > 0) {
@@ -3073,18 +3075,18 @@ fn report_scope_error(line: int, col: int, msg: str) {
 // runtime helpers, etc. Hard-coded list — the alternative would be
 // threading a registry, but builtins don't change often enough to warrant
 // the extra machinery.
-fn is_builtin_name(n: str): int {
+fn is_builtin_name(n: str): bool {
     return n = "print" || n = "len" || n = "push" || n = "pop" || n = "keys"
         || n = "read_file" || n = "file_exists" || n = "write_file" || n = "append_file" || n = "input"
         || n = "char_at" || n = "char_code" || n = "from_char_code"
         || n = "substring" || n = "str_len"
-        || n = "exec_cmd" || n = "args" || n = "exit"
+        || n = "exec_cmd" || n = "args" || n = "exit" || n = "int" || n = "float"
         || n = "true" || n = "false";
 }
 
 // Check if `name` is declared in any scope in the given stack. Each scope
 // is a flat list of declared name strings. We walk inner-to-outer.
-fn scope_stack_has(scopes, name: str): int {
+fn scope_stack_has(scopes, name: str): bool {
     var i <- len(scopes) - 1;
     while (i >= 0) {
         var names <- scopes[i];
@@ -3101,7 +3103,7 @@ fn scope_stack_has(scopes, name: str): int {
 // Resolution lookup for an identifier read: search the local fn's scope
 // stack, then the captured outer scopes (one entry per enclosing fn), then
 // globals, then top-level function names, then builtins.
-fn scope_resolves(name: str, fn_scopes, captured, globals_set: [str], fn_names: [str]): int {
+fn scope_resolves(name: str, fn_scopes, captured, globals_set: [str], fn_names: [str]): bool {
     if (scope_stack_has(fn_scopes, name)) { return true; }
     // captured is a list-of-scope-stacks for enclosing closures
     ci <- 0;
@@ -3120,7 +3122,7 @@ fn scope_resolves(name: str, fn_scopes, captured, globals_set: [str], fn_names: 
 // `var`, since builtins are intrinsics, not bindings. Everything else —
 // current-function scopes, captured outer-fn scopes, globals, top-level fn-names —
 // is a valid mutation target.
-fn scope_resolves_for_assign(name: str, fn_scopes, captured, globals_set: [str], fn_names: [str]): int {
+fn scope_resolves_for_assign(name: str, fn_scopes, captured, globals_set: [str], fn_names: [str]): bool {
     if (scope_stack_has(fn_scopes, name)) { return true; }
     var ci <- 0;
     while (ci < len(captured)) {
@@ -3135,7 +3137,7 @@ fn scope_resolves_for_assign(name: str, fn_scopes, captured, globals_set: [str],
 // Check whether `name` is already bound in the *innermost* scope of
 // fn_scopes — used to flag same-scope redeclarations (`var x; ... var x;`).
 // Shadowing across nested scopes is allowed and not flagged here.
-fn scope_innermost_has(fn_scopes, name: str): int {
+fn scope_innermost_has(fn_scopes, name: str): bool {
     var inner <- fn_scopes[len(fn_scopes) - 1];
     var j <- 0;
     while (j < len(inner)) {
@@ -3440,7 +3442,7 @@ fn scope_check_program(stmts, srcs: [str]) {
 // return on every path unless its return annotation includes none.
 // Statement-level walk; arrow-fn bodies (expression position) are out
 // of scope here and covered by the interp pre-pass. ──
-fn tot_ret_includes_none(rt): int {
+fn tot_ret_includes_none(rt): bool {
     if (rt.kind = "union") {
         var i <- 0;
         while (i < len(rt.members)) {
@@ -3450,7 +3452,7 @@ fn tot_ret_includes_none(rt): int {
     }
     return false;
 }
-fn tot_paths_return(body): int {
+fn tot_paths_return(body): bool {
     var i <- 0;
     while (i < len(body)) {
         var s <- body[i];
@@ -3524,7 +3526,7 @@ fn check_body(stmts) {
 // A bool member is fully covered once BOTH literals `true` and `false` have
 // appeared — bool has exactly two inhabitants, so the pair is total. Every
 // other member is covered only by a type arm or `_` (literals merely refine).
-fn match_eff_covered(covered: [int], ms, i: int, seen_lits: [str]): int {
+fn match_eff_covered(covered: [bool], ms, i: int, seen_lits: [str]): bool {
     if (covered[i]) { return true; }
     if (ms[i].kind = "bool" && name_in(seen_lits, "bool:true") && name_in(seen_lits, "bool:false")) { return true; }
     return false;
@@ -3549,7 +3551,7 @@ fn check_array_union_elements(ln, col, ut, lit) {
 // element union is `ut`? Either an exactly-matching [union] array (same handle,
 // already-wrapped cells, so reference semantics are preserved) or an empty array
 // literal (nothing to wrap). No implicit element-wise widening.
-fn array_union_src_ok(ut, actual, src): int {
+fn array_union_src_ok(ut, actual, src): bool {
     if (actual.kind = "array" && T.type_eq(actual.elem, ut)) { return true; }
     if (src.node = "ArrayLit") { if (len(src.elements) = 0) { return true; } }
     return false;
@@ -3564,7 +3566,7 @@ fn array_union_src_ok(ut, actual, src): int {
 // struct_field_type's none sentinel: a field can legitimately carry type
 // `none` (raw-tier params and empty-literal arrays flow into struct
 // fields), so "typed none" no longer implies "absent".
-fn struct_has_field(fields, fname: str): int {
+fn struct_has_field(fields, fname: str): bool {
     var i <- 0;
     while (i < len(fields)) {
         if (fields[i].name = fname) { return true; }
@@ -3583,7 +3585,7 @@ fn declared_base_type(e) {
 
 // An EMPTY array literal adopts the expected
 // array type at annotated edges - it is trivially every element tier.
-fn empty_arr_lit(e): int {
+fn empty_arr_lit(e): bool {
     if (e.node = "ArrayLit") {
         if (len(e.elements) = 0) { return true; }
     }
@@ -3693,6 +3695,7 @@ fn check_stmt(s) {
     }
     if (s.node = "IfStmt") {
         check_expr(s.cond);
+        check_bool(s.cond, "'if' condition", s.line, s.col);
         check_body(s.then_body);
         check_body(s.else_body);
     }
@@ -3725,6 +3728,7 @@ fn check_stmt(s) {
     }
     if (s.node = "WhileStmt") {
         check_expr(s.cond);
+        check_bool(s.cond, "'while' condition", s.line, s.col);
         check_body(s.body);
     }
     if (s.node = "ForInStmt") {
@@ -3736,6 +3740,7 @@ fn check_stmt(s) {
         check_expr(s.obj);
         check_expr(s.index);
         check_expr(s.value);
+        check_index(s.obj, s.index);
         // An element store must fit the array's declared element type
         // (declaration-anchored). `any`/`none` element types are the
         // unchecked escape hatch; a union element type accepts exactly its
@@ -3805,8 +3810,68 @@ fn check_no_union(e, what: str) {
         report_error(expr_pos_line(e), expr_pos_col(e), "cannot use union value of type " + T.type_str(t) + " " + what + "; narrow it to a single type first");
     }
 }
-// Builtin parameter kinds, one letter each: s str, i int, x str or array,
-// a array, t struct, ? unchecked; lo..hi is the accepted argument count.
+// The checks below report on known concrete types only: an any value is
+// checked when the program runs, a value of unknown type is not checked.
+fn type_known(t): bool { return t.kind != "" && t.kind != "any"; }
+
+fn check_bool(e, what: str, ln: int, cl: int) {
+    var t <- typeof_expr(e);
+    if (type_known(t) && t.kind != "bool") {
+        report_error(ln, cl, what + " expected bool but got " + T.type_str(t));
+    }
+}
+// A union operand is reported by check_no_union.
+fn check_bool_operand(e, what: str, ln: int, cl: int) {
+    if (typeof_expr(e).kind != "union") { check_bool(e, what, ln, cl); }
+}
+
+fn check_index(obj, index) {
+    var it <- typeof_expr(index);
+    if (type_known(it) && it.kind != "int" && it.kind != "union") {
+        report_error(expr_pos_line(obj), expr_pos_col(obj), "index expected int but got " + T.type_str(it));
+    }
+}
+
+fn is_arith_op(op: str): bool { return op = "+" || op = "-" || op = "*" || op = "/" || op = "%"; }
+fn arith_operand_ok(t, op: str): bool {
+    if (!type_known(t) || t.kind = "int") { return true; }
+    return t.kind = "float" && op != "%";
+}
+fn is_number_or_bool(t): bool { return t.kind = "int" || t.kind = "float" || t.kind = "bool"; }
+
+// int, float and bool never stand in for each other: arithmetic takes two
+// ints or two floats ('%' two ints), '&&' and '||' take bools, and no
+// operator has two different ones of the three on its sides. Unions and
+// none are reported by the caller; '+' on a str or an array concatenates.
+fn check_operand_types(e, lt, rt) {
+    var op: str <- e.op;
+    if (op = "&&" || op = "||") {
+        check_bool_operand(e.left, "left operand of '" + op + "'", e.line, e.col);
+        check_bool_operand(e.right, "right operand of '" + op + "'", e.line, e.col);
+        return 0;
+    }
+    if (lt.kind = "union" || rt.kind = "union" || lt.kind = "none" || rt.kind = "none") { return 0; }
+    if (is_arith_op(op)) {
+        if (op = "+" && (lt.kind = "str" || rt.kind = "str" || lt.kind = "array" || rt.kind = "array")) { return 0; }
+        var wants <- "int or float operands";
+        if (op = "%") { wants <- "int operands"; }
+        var bad <- lt;
+        if (arith_operand_ok(lt, op)) { bad <- rt; }
+        if (!arith_operand_ok(bad, op)) {
+            report_error(e.line, e.col, "'" + op + "' expected " + wants + " but got " + T.type_str(bad));
+            return 0;
+        }
+    }
+    if (is_number_or_bool(lt) && is_number_or_bool(rt) && lt.kind != rt.kind) {
+        var hint <- "";
+        if (lt.kind != "bool" && rt.kind != "bool") { hint <- "; convert one side with int() or float()"; }
+        report_error(e.line, e.col, "'" + op + "' expected operands of the same type but got " + lt.kind + " and " + rt.kind + hint);
+    }
+    return 0;
+}
+
+// Builtin parameter kinds, one letter each: s str, i int, f float, x str or
+// array, a array, t struct, ? unchecked; lo..hi is the accepted argument count.
 fn builtin_sig(nm: str) {
     if (nm = "str_len") { return {sig: "s", lo: 1, hi: 1}; }
     if (nm = "char_code") { return {sig: "s", lo: 1, hi: 1}; }
@@ -3821,6 +3886,8 @@ fn builtin_sig(nm: str) {
     if (nm = "input") { return {sig: "s", lo: 0, hi: 1}; }
     if (nm = "args") { return {sig: "i", lo: 0, hi: 1}; }
     if (nm = "exit") { return {sig: "i", lo: 1, hi: 1}; }
+    if (nm = "int") { return {sig: "f", lo: 1, hi: 1}; }
+    if (nm = "float") { return {sig: "i", lo: 1, hi: 1}; }
     if (nm = "len") { return {sig: "x", lo: 1, hi: 1}; }
     if (nm = "push") { return {sig: "a?", lo: 2, hi: 2}; }
     if (nm = "pop") { return {sig: "a", lo: 1, hi: 1}; }
@@ -3828,10 +3895,11 @@ fn builtin_sig(nm: str) {
     return false;
 }
 
-fn builtin_arg_ok(p: str, actual): int {
+fn builtin_arg_ok(p: str, actual): bool {
     if (actual.kind = "" || actual.kind = "any" || actual.kind = "union" || p = "?") { return true; }
     if (p = "s") { return T.types_compat(T.mk_str(), actual); }
     if (p = "i") { return T.types_compat(T.mk_int(), actual); }
+    if (p = "f") { return T.types_compat(T.mk_float(), actual); }
     if (p = "x") { return actual.kind = "str" || actual.kind = "array"; }
     if (p = "a") { return actual.kind = "array"; }
     if (p = "t") { return actual.kind = "struct" || actual.kind = "struct_lit"; }
@@ -3841,6 +3909,7 @@ fn builtin_arg_ok(p: str, actual): int {
 fn builtin_param_str(p: str): str {
     if (p = "s") { return "str"; }
     if (p = "i") { return "int"; }
+    if (p = "f") { return "float"; }
     if (p = "x") { return "str or array"; }
     if (p = "a") { return "array"; }
     if (p = "t") { return "struct"; }
@@ -3921,9 +3990,8 @@ fn check_expr(e) {
         }
         if (!bl_skip) { check_no_union(e.left, "in arithmetic or comparison"); }
         if (!br_skip) { check_no_union(e.right, "in arithmetic or comparison"); }
-        // none supports = and != (and renders "none" in
-        // str concatenation, and is falsy in boolean contexts); arithmetic
-        // and ordered comparison reject it.
+        // none supports = and != (and renders "none" in str
+        // concatenation); arithmetic and ordered comparison reject it.
         if (bl_t.kind = "none" || br_t.kind = "none") {
             var bn_bad <- false;
             if (e.op = "<" || e.op = ">" || e.op = "<=" || e.op = ">=") { bn_bad <- true; }
@@ -3935,10 +4003,19 @@ fn check_expr(e) {
                 report_error(expr_pos_line(bn_e), expr_pos_col(bn_e), "none cannot be used with '" + e.op + "'; only = and != test none");
             }
         }
+        check_operand_types(e, bl_t, br_t);
         check_expr(e.left);
         check_expr(e.right);
     }
-    if (e.node = "UnaryOp") { check_no_union(e.operand, "in a unary operation"); check_expr(e.operand); }
+    if (e.node = "UnaryOp") {
+        check_no_union(e.operand, "in a unary operation");
+        if (e.op = "!") { check_bool_operand(e.operand, "operand of '!'", e.line, e.col); }
+        var uo_t <- typeof_expr(e.operand);
+        if (e.op = "-" && type_known(uo_t) && uo_t.kind != "int" && uo_t.kind != "float" && uo_t.kind != "union") {
+            report_error(e.line, e.col, "operand of '-' expected int or float but got " + T.type_str(uo_t));
+        }
+        check_expr(e.operand);
+    }
     if (e.node = "CallExpr") {
         if (e.callee.node = "Identifier" && e.callee.name = "push" && len(e.args) >= 2) {
             var pat0 <- typeof_expr(e.args[0]);
@@ -4043,7 +4120,7 @@ fn check_expr(e) {
         var j <- 0;
         while (j < len(e.elements)) { check_expr(e.elements[j]); j <- j + 1; }
     }
-    if (e.node = "IndexExpr") { check_no_union(e.obj, "as the target of an index"); check_no_union(e.index, "as an index"); check_expr(e.obj); check_expr(e.index); }
+    if (e.node = "IndexExpr") { check_no_union(e.obj, "as the target of an index"); check_no_union(e.index, "as an index"); check_index(e.obj, e.index); check_expr(e.obj); check_expr(e.index); }
     if (e.node = "DotExpr") {
         check_no_union(e.obj, "as the target of a field access");
         check_expr(e.obj);
@@ -4154,7 +4231,7 @@ fn print_type_errors() {
 }
 
 
-fn find_captures(body, params, is_expr: int) {
+fn find_captures(body, params, is_expr: bool) {
     var refs: [str] <- [];
     // Collect all Identifier references via worklist
     var work <- [];
@@ -4250,7 +4327,7 @@ fn find_captures(body, params, is_expr: int) {
 // `params_in` is the list of names that shadow at this scope. The output is
 // flat — outer-scope names that this body, or any nested ArrowFn body,
 // references (after subtracting inner params).
-fn ir_collect_refs(body, params_in: [str], is_expr: int): [str] {
+fn ir_collect_refs(body, params_in: [str], is_expr: bool): [str] {
     var refs: [str] <- [];
     var work <- [];
     if (is_expr = false) {
@@ -4333,7 +4410,7 @@ fn ir_collect_refs(body, params_in: [str], is_expr: int): [str] {
     return refs;
 }
 
-fn ir_find_captures(b, body, params: [str], is_expr: int): [str] {
+fn ir_find_captures(b, body, params: [str], is_expr: bool): [str] {
     // Collect refs (recursing into nested ArrowFn) then filter to those that
     // resolve in the outer builder's locals — those are the ones we need to
     // copy into the env for this closure.
@@ -4758,12 +4835,34 @@ fn emit_trap_helpers() {
     emit("  ret i64 %q");
     emit("}");
     emit("");
-    // Checked any-cell unwrap: verifies the cell tag against the
-    // expected kind (want; 8 = the indexable sentinel accepting str or
-    // array), promotes int/bool payloads to double bits when a float is
-    // expected (mirrors the static fsi promote), passes opaque (7)
-    // unconditionally, and otherwise prints the exact interpreter trap
-    // and exits 1. Emission side: ir_unwrap_any_checked.
+    // int(x): the fraction is dropped; NaN gives 0 and a value outside the
+    // int range gives the nearest end of it.
+    emit("define i64 @arrow_float_to_int(i64 %bits) {");
+    emit("entry:");
+    emit("  %d = bitcast i64 %bits to double");
+    emit("  %nan = fcmp uno double %d, %d");
+    emit("  br i1 %nan, label %zero, label %hi");
+    emit("zero:");
+    emit("  ret i64 0");
+    emit("hi:");
+    emit("  %big = fcmp oge double %d, 0x43E0000000000000");
+    emit("  br i1 %big, label %max, label %lo");
+    emit("max:");
+    emit("  ret i64 9223372036854775807");
+    emit("lo:");
+    emit("  %small = fcmp ole double %d, 0xC3E0000000000000");
+    emit("  br i1 %small, label %min, label %conv");
+    emit("min:");
+    emit("  ret i64 -9223372036854775808");
+    emit("conv:");
+    emit("  %r = fptosi double %d to i64");
+    emit("  ret i64 %r");
+    emit("}");
+    emit("");
+    // Checked any-cell unwrap: the cell's tag must be the expected kind
+    // (want; 8 accepts str or array) or opaque (7). A mismatch prints
+    // the interpreter's error line and exits 1. Emission side:
+    // ir_unwrap_any_checked.
     emit("@.rt.anyexp = private constant [35 x i8] c\"Error: expected %s in any, got %s\\0A\\00\"");
     emit("@.rt.kint = private constant [4 x i8] c\"int\\00\"");
     emit("@.rt.kfloat = private constant [6 x i8] c\"float\\00\"");
@@ -4788,24 +4887,12 @@ fn emit_trap_helpers() {
     emit("  br i1 %is7, label %ok, label %ck8");
     emit("ck8:");
     emit("  %w8 = icmp eq i64 %want, 8");
-    emit("  br i1 %w8, label %idx, label %cknum");
+    emit("  br i1 %w8, label %idx, label %trap");
     emit("idx:");
     emit("  %t3 = icmp eq i64 %tag, 3");
     emit("  %t4 = icmp eq i64 %tag, 4");
     emit("  %tidx = or i1 %t3, %t4");
     emit("  br i1 %tidx, label %ok, label %trap");
-    emit("cknum:");
-    emit("  %wn = icmp sle i64 %want, 2");
-    emit("  %tn = icmp sle i64 %tag, 2");
-    emit("  %bn = and i1 %wn, %tn");
-    emit("  br i1 %bn, label %num, label %trap");
-    emit("num:");
-    emit("  %wf = icmp eq i64 %want, 1");
-    emit("  br i1 %wf, label %prom, label %ok");
-    emit("prom:");
-    emit("  %d = sitofp i64 %pay to double");
-    emit("  %pb = bitcast double %d to i64");
-    emit("  ret i64 %pb");
     emit("ok:");
     emit("  ret i64 %pay");
     emit("trap:");
@@ -4824,8 +4911,9 @@ fn emit_trap_helpers() {
 // ── Emit tagged-any runtime helpers ─────
 //
 // Dispatchers for tagged any-cells: exact printing/formatting, a 3-way
-// dynamic compare (same-kind compares by kind, different kinds order by
-// tag, opaque falls back to the magnitude heuristic), and a to-string
+// dynamic compare (same-kind compares by kind, different kinds are never
+// equal, opaque falls back to the magnitude heuristic) with the
+// same-kind check an ordering comparison makes first, and a to-string
 // used by concatenation. Cells share the union layout; tags are the
 // universal namespace from any_tag_of.
 fn emit_dyn_helpers() {
@@ -5067,6 +5155,26 @@ fn emit_dyn_helpers() {
     emit("  %r1 = select i1 %lt, i32 -1, i32 0");
     emit("  %ir = select i1 %gt, i32 1, i32 %r1");
     emit("  ret i32 %ir");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_dyn_same_kind(i64 %t1, i64 %t2) {");
+    emit("entry:");
+    emit("  %same = icmp eq i64 %t1, %t2");
+    emit("  %o1 = icmp eq i64 %t1, 7");
+    emit("  %o2 = icmp eq i64 %t2, 7");
+    emit("  %so1 = or i1 %same, %o1");
+    emit("  %ok = or i1 %so1, %o2");
+    emit("  br i1 %ok, label %done, label %trap");
+    emit("trap:");
+    emit("  %gw = getelementptr ptr, ptr @.rt.knames, i64 %t1");
+    emit("  %wname = load ptr, ptr %gw");
+    emit("  %gt = getelementptr ptr, ptr @.rt.knames, i64 %t2");
+    emit("  %tname = load ptr, ptr %gt");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.anyexp, ptr %wname, ptr %tname)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("done:");
+    emit("  ret i64 0");
     emit("}");
     emit("");
     emit("@.pa_lb = private constant [2 x i8] c\"[\\00\"");
@@ -5872,7 +5980,7 @@ fn ir_inst(op: str, dst: str, dst_type, operands, extra) {
 }
 
 // Convenience: a void instruction (no result).
-fn ir_void_inst(op: str, operands, extra: int) {
+fn ir_void_inst(op: str, operands, extra: bool) {
     return {op: op, dst: "", dst_type: T.mk_unann(), operands: operands, extra: extra};
 }
 
@@ -6371,7 +6479,7 @@ fn ir_mark_boxed(b, name: str) {
     return false;
 }
 
-fn ir_is_boxed(b, name: str): int {
+fn ir_is_boxed(b, name: str): bool {
     var i <- 0;
     while (i < len(b.locals)) {
         if (b.locals[i].name = name) { return b.locals[i].boxed; }
@@ -6402,7 +6510,7 @@ fn ir_emit_store_to_slot(b, slot: str, name: str, v) {
 // "write to an existing local" without accidentally creating a fresh local
 // slot just to ask the question — important for routing in the
 // Assignment codegen below.
-fn ir_has_local_slot(b, name: str): int {
+fn ir_has_local_slot(b, name: str): bool {
     var i <- 0;
     while (i < len(b.locals)) {
         if (b.locals[i].name = name) { return true; }
@@ -6434,18 +6542,19 @@ fn ir_fcmp_op(op: str): str {
     return "";
 }
 
-fn ir_is_cmp_op(op: str): int {
+fn ir_is_cmp_op(op: str): bool {
     return op = "=" || op = "!=" || op = "<" || op = "<=" || op = ">" || op = ">=";
 }
+
+fn is_ordering_type(t): bool { return t.kind = "int" || t.kind = "float" || t.kind = "str" || t.kind = "bool"; }
 
 // Cast a Value of i64 storage type to a double-typed register. Used to
 // prepare operands for float arithmetic / comparison sites. Returns the
 // register name (a string like "%fbc7"); callers wrap it in ir_reg(...).
 //
 //   float operand  → bitcast i64 → double  (no value change, just reinterpret)
-//   int   operand  → sitofp i64 → double    (real numeric promotion)
-//   bool / any     → sitofp too — bool is just an int at runtime, and any
-//                     gets a numeric promotion which is the most useful default
+//   any other      → sitofp i64 → double    (only a value of unknown type
+//                     gets here: the checker rejects an int next to a float)
 fn ir_to_double_reg(b, val, t): str {
     if (t.kind = "float") {
         var d <- ir_fresh_tmp(b, "fbc");
@@ -6755,11 +6864,7 @@ fn ir_emit_expr(b, nd) {
             return ir_reg(tmp, T.mk_int());
         }
         if (nd.op = "!") {
-            // lnot the PAYLOAD, not the cell pointer.
-            // Any operands follow the same truthiness convention as
-            // IfStmt/WhileStmt conditions (ir_unwrap_any); raw lnot
-            // on a cell was constant-false — the binder-arm door.
-            var lo <- ir_unwrap_any(b, operand, typeof_expr(nd.operand));
+            var lo <- ir_unwrap_any_checked(b, operand, typeof_expr(nd.operand), any_tag_of("bool"));
             var tmp <- ir_fresh_tmp(b, "not");
             ir_push_inst(b.cur_block, ii_lnot(tmp, lo));
             return ir_reg(tmp, T.mk_int());
@@ -6971,6 +7076,20 @@ fn ir_emit_expr(b, nd) {
             ir_push_inst(b.cur_block, ir_inst("exit", xtmp, T.mk_int(), [xarg], false));
             return ir_const_int(0);
         }
+        if (nm = "int") {
+            var farg <- ir_emit_arg_want(b, nd.args[0], any_tag_of("float"));
+            var f2i <- ir_fresh_tmp(b, "f2i");
+            ir_push_inst(b.cur_block, ii_call(f2i, T.mk_int(), "arrow_float_to_int", [farg]));
+            return ir_reg(f2i, T.mk_int());
+        }
+        if (nm = "float") {
+            var narg <- ir_emit_arg_want(b, nd.args[0], any_tag_of("int"));
+            var i2f <- ir_fresh_tmp(b, "i2f");
+            ir_push_inst(b.cur_block, ii_sitofp(i2f, narg));
+            var fbits <- ir_fresh_tmp(b, "fi");
+            ir_push_inst(b.cur_block, ii_bc_d_to_i(fbits, ir_reg(i2f, T.mk_float())));
+            return ir_reg(fbits, T.mk_float());
+        }
         if (nm = "input") {
             var tmp <- ir_fresh_tmp(b, "in");
             if (len(nd.args) >= 1) {
@@ -7080,8 +7199,8 @@ fn ir_emit_expr(b, nd) {
         // semantics, arrays get array_get. Anything else falls back to array
         // since `any`-typed values are most commonly arrays in practice.
         // A statically-any object must be indexable — tag 3 (str)
-        // or 4 (array); want 8 is the indexable sentinel. The index
-        // operand stays raw-tier. A cell-held str passing the check
+        // or 4 (array); want 8 is the indexable sentinel. An any index
+        // must hold an int. A cell-held str passing the check
         // still routes through array_get (static dispatch), matching
         // the raw regime for that edge.
         var ot <- typeof_expr(nd.obj);
@@ -7095,13 +7214,13 @@ fn ir_emit_expr(b, nd) {
             var ichk <- ir_fresh_tmp(b, "ichk");
             ir_push_inst(b.cur_block, ii_call(ichk, T.mk_int(), "arrow_any_unwrap", [icell, ir_const_int(8)]));
             var ids <- ir_dyn_side(b, icell, ot);
-            var iidx <- ir_unwrap_any(b, ir_emit_expr(b, nd.index), typeof_expr(nd.index));
+            var iidx <- ir_emit_arg_want(b, nd.index, any_tag_of("int"));
             var itmp <- ir_fresh_tmp(b, "dyi");
             ir_push_inst(b.cur_block, ii_call(itmp, T.mk_int(), "arrow_dyn_index", [ids.t, ids.p, iidx]));
             return ir_reg(itmp, T.mk_any());
         }
         var obj <- ir_unwrap_any_checked(b, ir_emit_expr(b, nd.obj), typeof_expr(nd.obj), 8);
-        var gidx <- ir_unwrap_any(b, ir_emit_expr(b, nd.index), typeof_expr(nd.index));
+        var gidx <- ir_emit_arg_want(b, nd.index, any_tag_of("int"));
         if (ot.kind = "str") {
             var tmp <- ir_fresh_tmp(b, "ca");
             ir_push_inst(b.cur_block, ii_char_at(tmp, obj, gidx));
@@ -7505,15 +7624,13 @@ fn ir_emit_binop(b, nd) {
 
     if (op = "&&") {
         // Short-circuit: allocate a result slot (entry-block alloca), store 0,
-        // eval LHS, branch on truthiness; true path evaluates RHS and stores;
+        // eval LHS and branch on it; the true path evaluates RHS and stores;
         // join block loads the result.
         var res_slot_name <- ir_fresh_tmp(b, "and_res");
         ir_push_inst(b.func.blocks[0], ii_alloca(res_slot_name, T.mk_int()));
         ir_push_inst(b.cur_block, ii_store(ir_const_int(0), ir_reg(res_slot_name, T.mk_int())));
 
-        var lhs <- ir_emit_expr(b, nd.left);
-        // Payload truthiness for any operands.
-        lhs <- ir_unwrap_any(b, lhs, typeof_expr(nd.left));
+        var lhs <- ir_emit_cond(b, nd.left);
 
         var rhs_lbl <- ir_fresh_block_lbl(b, "and_r");
         var end_lbl <- ir_fresh_block_lbl(b, "and_e");
@@ -7523,8 +7640,7 @@ fn ir_emit_binop(b, nd) {
         var rhs_bb <- ir_block(rhs_lbl);
         ir_fn_add_block(b.func, rhs_bb);
         b.cur_block <- rhs_bb;
-        var rhs <- ir_emit_expr(b, nd.right);
-        rhs <- ir_unwrap_any(b, rhs, typeof_expr(nd.right));
+        var rhs <- ir_emit_cond(b, nd.right);
         ir_push_inst(b.cur_block, ii_store(rhs, ir_reg(res_slot_name, T.mk_int())));
         ir_set_terminator(b.cur_block, ii_br(end_lbl));
 
@@ -7543,9 +7659,7 @@ fn ir_emit_binop(b, nd) {
         ir_push_inst(b.func.blocks[0], ii_alloca(res_slot_name, T.mk_int()));
         ir_push_inst(b.cur_block, ii_store(ir_const_int(1), ir_reg(res_slot_name, T.mk_int())));
 
-        var lhs <- ir_emit_expr(b, nd.left);
-        // Payload truthiness for any operands.
-        lhs <- ir_unwrap_any(b, lhs, typeof_expr(nd.left));
+        var lhs <- ir_emit_cond(b, nd.left);
 
         var rhs_lbl <- ir_fresh_block_lbl(b, "or_r");
         var end_lbl <- ir_fresh_block_lbl(b, "or_e");
@@ -7556,8 +7670,7 @@ fn ir_emit_binop(b, nd) {
         var rhs_bb <- ir_block(rhs_lbl);
         ir_fn_add_block(b.func, rhs_bb);
         b.cur_block <- rhs_bb;
-        var rhs <- ir_emit_expr(b, nd.right);
-        rhs <- ir_unwrap_any(b, rhs, typeof_expr(nd.right));
+        var rhs <- ir_emit_cond(b, nd.right);
         ir_push_inst(b.cur_block, ii_store(rhs, ir_reg(res_slot_name, T.mk_int())));
         ir_set_terminator(b.cur_block, ii_br(end_lbl));
 
@@ -7609,11 +7722,26 @@ fn ir_emit_binop(b, nd) {
             ir_push_inst(b.cur_block, ii_icmp(ncmp, ir_cmp_op(op), ir_reg(utg, T.mk_int()), ir_const_int(nmi)));
             return ir_reg(ncmp, T.mk_int());
         }
+        // An ordering comparison needs two values of the same kind: an any
+        // side next to an int, float, str or bool is checked as that type,
+        // and two any sides must carry the same tag.
+        var ordered <- (op != "=" && op != "!=");
+        if (ordered && lt.kind = "any" && is_ordering_type(rt)) {
+            lhs <- ir_unwrap_any_checked(b, lhs, lt, any_want_of(rt));
+            lt <- rt;
+        } else if (ordered && rt.kind = "any" && is_ordering_type(lt)) {
+            rhs <- ir_unwrap_any_checked(b, rhs, rt, any_want_of(lt));
+            rt <- lt;
+        }
         if (lt.kind = "any" || rt.kind = "any"
             || lt.kind = "none" || rt.kind = "none"
             || (lt.kind = "" && rt.kind = "")) {
             var ls <- ir_dyn_side(b, lhs, lt);
             var rs <- ir_dyn_side(b, rhs, rt);
+            if (ordered) {
+                var samek <- ir_fresh_tmp(b, "samek");
+                ir_push_inst(b.cur_block, ii_call(samek, T.mk_int(), "arrow_dyn_same_kind", [ls.t, rs.t]));
+            }
             var dc <- ir_fresh_tmp(b, "dcmp");
             ir_push_inst(b.cur_block, ii_dyn_cmp(dc, ls.t, ls.p, rs.t, rs.p));
             var dtmp <- ir_fresh_tmp(b, "scmp");
@@ -7739,9 +7867,7 @@ fn ir_emit_binop(b, nd) {
         var tmp <- ir_fresh_tmp(b, "div"); ir_push_inst(b.cur_block, ii_sdiv(tmp, lhs, rhs)); return ir_reg(tmp, T.mk_int());
     }
     if (op = "%") {
-        // `%` on floats is unusual but defined (frem) — kept as int-only here
-        // to match Python semantics where `1.5 % 1.0` doesn't usually appear
-        // in Arrow programs. If we want it later, add fmod via libc.
+        // '%' takes ints only; the checker rejects a float operand.
         var tmp <- ir_fresh_tmp(b, "rem"); ir_push_inst(b.cur_block, ii_srem(tmp, lhs, rhs)); return ir_reg(tmp, T.mk_int());
     }
 
@@ -7750,9 +7876,9 @@ fn ir_emit_binop(b, nd) {
 }
 
 // An any operand of an arithmetic operation is checked as the operation's
-// numeric kind: float when either side is float (an int payload is
-// promoted), int otherwise. The operand reads as that kind afterwards.
-fn ir_arith_any(b, v, t, as_float: int) {
+// numeric kind: float when the other side is float, int otherwise. The
+// operand reads as that kind afterwards.
+fn ir_arith_any(b, v, t, as_float: bool) {
     if (t.kind != "any") { return {v: v, t: t}; }
     if (as_float) {
         var f <- ir_unwrap_any_checked(b, v, t, 1);
@@ -7801,7 +7927,7 @@ fn ir_emit_lit(b, text: str): int {
     return 0;
 }
 
-fn ir_emit_format_value(b, val, t, top_level: int): int {
+fn ir_emit_format_value(b, val, t, top_level: bool): int {
     if (t.kind = "none") {
         var nsid <- ir_mod_add_str(b.mod, "none");
         var nptr <- ir_fresh_tmp(b, "pn");
@@ -8050,10 +8176,8 @@ fn ir_unwrap_any(b, vreg, st) {
 // Checked unwrap: like ir_unwrap_any, but verifies the cell tag
 // against `want` at runtime — a universal tag from any_tag_of, or 8 =
 // "indexable" (str or array). Tag 7 (opaque) passes any expectation;
-// int/bool/float (tags 0..2) accept each other, with an expected float
-// promoting an int/bool payload to double bits inside the helper (the
-// reverse raw-bits edge is deliberate — spec-tagged-any). A mismatch
-// prints `Error: expected <kind> in any, got <kind>` and exits 1.
+// every other tag must be the expected one. A mismatch prints
+// `Error: expected <kind> in any, got <kind>` and exits 1.
 fn ir_unwrap_any_checked(b, vreg, st, want: int): Val {
     if (st.kind != "any") { return vreg; }
     var c <- ir_fresh_tmp(b, "auc");
@@ -8078,9 +8202,8 @@ fn ir_cell_read(b, cellreg: str, t): Val {
 }
 
 // The cell stored into an array slot of static element type eslot. A
-// concrete value is wrapped by its own static type (a bool pushed into a
-// [int] still prints as a bool and still reads as an int); an any value
-// is checked against eslot and keeps its cell; a union value is its own
+// concrete value is wrapped by its own static type; an any value is
+// checked against eslot and keeps its cell; a union value is its own
 // cell word; a value of unknown type is wrapped by eslot.
 fn ir_array_slot_cell(b, expr, eslot) {
     if (eslot.kind = "union") { return ir_coerce_slot_value(b, expr, eslot); }
@@ -8114,7 +8237,7 @@ fn ir_dyn_side(b, vreg, st) {
 // Does this container type hold an `any` position at any depth? Mirrors
 // union_in_container for the tagged tier: such slots route through the
 // coercion path so every any position wraps its value.
-fn contains_dyn(t): int {
+fn contains_dyn(t): bool {
     if (t.kind = "any") { return true; }
     if (t.kind = "array") { return contains_dyn(t.elem); }
     if (t.kind = "struct_lit") {
@@ -8139,6 +8262,11 @@ fn ir_emit_arg_want(b, e, want: int) {
     return ir_unwrap_any_checked(b, ir_emit_expr(b, e), typeof_expr(e), want);
 }
 
+// A condition or an operand of '&&', '||': an any value must hold a bool.
+fn ir_emit_cond(b, e) {
+    return ir_emit_arg_want(b, e, any_tag_of("bool"));
+}
+
 fn ir_union_none_ret(b, ut): Val {
     // The none member of a union: {tag = member index, payload = 0}.
     var ntag <- union_member_index(ut, {kind: "none"});
@@ -8160,7 +8288,7 @@ fn ir_union_wrap(b, val, member_type, union_type): Val {
 // Format a union value: load its tag, then an if-chain selecting the member
 // formatter on the reinterpreted payload. top_level flows through so scalar
 // members use the print* path (with newline) and nested ones use format*.
-fn ir_emit_format_union(b, cell_val, members, top_level: int): int {
+fn ir_emit_format_union(b, cell_val, members, top_level: bool): int {
     var ms <- T.union_normalize(members);
     var tag <- ir_fresh_tmp(b, "utag");
     ir_push_inst(b.cur_block, ii_union_tag(tag, cell_val));
@@ -8470,7 +8598,7 @@ fn ir_emit_stmt(b, stmt): int {
         var isat <- typeof_expr(stmt.obj);
         if (isat.kind = "any") {
             var ispay <- ir_unwrap_any_checked(b, ir_emit_expr(b, stmt.obj), isat, any_tag_of("array"));
-            var isi <- ir_unwrap_any(b, ir_emit_expr(b, stmt.index), typeof_expr(stmt.index));
+            var isi <- ir_emit_arg_want(b, stmt.index, any_tag_of("int"));
             var isv <- ir_dyn_side(b, ir_emit_expr(b, stmt.value), typeof_expr(stmt.value));
             var isd <- ir_fresh_tmp(b, "isetd");
             ir_push_inst(b.cur_block, ii_call(isd, T.mk_int(), "arrow_iset_dyn", [ispay, isi, isv.t, isv.p]));
@@ -8478,7 +8606,7 @@ fn ir_emit_stmt(b, stmt): int {
         }
         // Element writes are array-only — expected tag 4 strictly.
         var obj <- ir_unwrap_any_checked(b, ir_emit_expr(b, stmt.obj), typeof_expr(stmt.obj), any_tag_of("array"));
-        var idx <- ir_unwrap_any(b, ir_emit_expr(b, stmt.index), typeof_expr(stmt.index));
+        var idx <- ir_emit_arg_want(b, stmt.index, any_tag_of("int"));
         var at <- typeof_expr(stmt.obj);
         var eslot <- T.mk_unann();
         if (at.kind = "array") { eslot <- at.elem; }
@@ -8641,7 +8769,7 @@ fn ir_emit_stmt(b, stmt): int {
         return 0;
     }
     if (stmt.node = "IfStmt") {
-        var cond <- ir_unwrap_any(b, ir_emit_expr(b, stmt.cond), typeof_expr(stmt.cond));
+        var cond <- ir_emit_cond(b, stmt.cond);
         var then_lbl <- ir_fresh_block_lbl(b, "then");
         var end_lbl  <- ir_fresh_block_lbl(b, "ifend");
         var has_else <- len(stmt.else_body) > 0;
@@ -8699,7 +8827,7 @@ fn ir_emit_stmt(b, stmt): int {
         var cond_bb <- ir_block(cond_lbl);
         ir_fn_add_block(b.func, cond_bb);
         b.cur_block <- cond_bb;
-        var cond <- ir_unwrap_any(b, ir_emit_expr(b, stmt.cond), typeof_expr(stmt.cond));
+        var cond <- ir_emit_cond(b, stmt.cond);
         var br_tmp <- ir_fresh_tmp(b, "br");
         ir_set_terminator(b.cur_block, ii_cond_br(br_tmp, cond, body_lbl, end_lbl));
 
@@ -9356,7 +9484,7 @@ fn sr_bind(scopes, name: str) {
     push(scopes[len(scopes) - 1], {name: name, slot: name});
     return 0;
 }
-fn sr_arm_binders(scopes, arm, scrutinee, with_fields: int) {
+fn sr_arm_binders(scopes, arm, scrutinee, with_fields: bool) {
     if (arm.wild) { return 0; }
     if (arm.name != "") { sr_bind(scopes, arm.name); }
     if (with_fields && (arm.name != "" || scrutinee.node = "Identifier") && arm.ptype.kind = "struct_lit") {

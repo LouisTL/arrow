@@ -1,0 +1,8 @@
+// EXPECT: runtime_fail
+//OUT: true
+//ERR: Error: expected int in any, got float
+
+// An any side of < > <= >= is checked as the other side's type.
+fn through_any(v) { return v; }
+print(through_any(2) < 5);
+print(through_any(2.5) < 5);

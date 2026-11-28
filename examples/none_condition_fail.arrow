@@ -1,0 +1,6 @@
+// EXPECT: runtime_fail
+//ERR: Error: expected bool in any, got none
+
+// none is not false: only = and != test it.
+var a: any <- none;
+if (!a) { print("never"); }

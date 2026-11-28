@@ -1,0 +1,8 @@
+// EXPECT: runtime_fail
+//OUT: checked
+//ERR: Error: expected bool in any, got int
+
+// An any value used as a condition must hold a bool.
+fn through_any(v) { return v; }
+if (through_any(true)) { print("checked"); }
+if (through_any(1)) { print("never"); }
