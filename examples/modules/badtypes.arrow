@@ -1,0 +1,7 @@
+// Fixture for the import tests: type errors that must name this file.
+var limit: int <- "ten";
+fn double(n: int): int { return "twice"; }
+fn quad(n: int): int { return double(n, n); }
+fn sign(n: int): int {
+    if (n > 0) { return 1; }
+}

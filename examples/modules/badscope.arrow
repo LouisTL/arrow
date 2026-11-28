@@ -1,3 +1,5 @@
 fn area(w: int, h: int): int {
     return w * hh;
 }
+var twice <- 2;
+var twice <- 4;

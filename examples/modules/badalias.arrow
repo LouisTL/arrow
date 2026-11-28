@@ -1,0 +1,6 @@
+// Fixture for the import tests: type name errors that must name this file.
+type Ok<T> <- {ok: T};
+type Loop <- Back;
+type Back <- Loop;
+fn wrap(n: int): Ok<int, str> { return {ok: n}; }
+fn spin(x: Loop): int { return 1; }

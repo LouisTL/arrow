@@ -347,6 +347,24 @@ fn canonical_of(name: str): str {
     return name;
 }
 
+// Every top-level name of a module in its mangled form, with the name
+// written in the module; diagnostics show the written one (user_name).
+var module_names <- [];
+
+fn mangle_top_name(mod_name: str, name: str): str {
+    var mangled <- "__mod_" + mod_name + "__" + name;
+    push(module_names, {mangled: mangled, written: name});
+    return mangled;
+}
+fn written_name(n: str): str {
+    var i <- 0;
+    while (i < len(module_names)) {
+        if (module_names[i].mangled = n) { return module_names[i].written; }
+        i <- i + 1;
+    }
+    return n;
+}
+
 // Walk a stmt list rewriting Identifier and CallExpr-callee references to
 // top-level names in this module to their mangled form. Tracks a scope of
 // parameter / local-variable names that should NOT be rewritten because
@@ -591,6 +609,9 @@ fn type_decl_of(name: str, fid: int, rec_paths: [str], rec_types, rec_edges, rec
 // Type parameters in scope while a generic declaration's types resolve:
 // [{name, type}], innermost last.
 var tp_binds <- [];
+// The file of each alias whose right-hand side is being resolved,
+// outermost first.
+var alias_files: [str] <- [];
 fn tp_find(name: str) {
     var i <- len(tp_binds) - 1;
     while (i >= 0) {
@@ -629,7 +650,7 @@ fn resolve_tname(name: str, targs, use_ln: int, use_cl: int, fid: int, skeys: [s
     var mi <- memo_find(memo, key);
     if (mi >= 0) { return memo[mi].rtype; }
     if (name_in(skeys, key)) {
-        report_error(slines[0], scols[0], "circular type alias '" + snames[0] + "'");
+        report_error_in(alias_files[0], slines[0], scols[0], "circular type alias '" + snames[0] + "'");
         push(memo, {key: key, rtype: {kind: "any"}});
         return {kind: "any"};
     }
@@ -653,12 +674,17 @@ fn resolve_tname(name: str, targs, use_ln: int, use_cl: int, fid: int, skeys: [s
         return {kind: "any"};
     }
     push(skeys, key); push(slines, d.line); push(scols, d.col); push(snames, name);
+    var use_file <- src_filename[0];
+    src_filename[0] <- view_label(d.fid, rec_paths, main_label);
+    push(alias_files, src_filename[0]);
     var bi <- 0;
     while (bi < want_n) { push(tp_binds, {name: d.tparams[bi], type: rargs[bi]}); bi <- bi + 1; }
     var r <- resolve_type(d.atype, d.fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
     bi <- 0;
     while (bi < want_n) { pop(tp_binds); bi <- bi + 1; }
     pop(skeys); pop(slines); pop(scols); pop(snames);
+    pop(alias_files);
+    src_filename[0] <- use_file;
     var wrapped <- T.mk_named(r, shown);
     push(memo, {key: key, rtype: wrapped});
     return wrapped;
@@ -1071,7 +1097,7 @@ fn nsref_expr(e, acc): int {
 // Emit one record's statements after all of its dependencies (post-order
 // over the import graph; a back-edge to a file already on the visit stack
 // is skipped, matching the load loop's cycle tolerance).
-fn emit_post_order(fid: int, rec_paths: [str], rec_edges, rec_stmts, visited: [int], visiting: [int], out, out_srcs: [str]): int {
+fn emit_post_order(fid: int, rec_paths: [str], rec_edges, rec_stmts, visited: [int], visiting: [int], out, out_srcs: [str], out_files: [str]): int {
     if (visited[fid] = 1) { return 0; }
     if (visiting[fid] = 1) { return 0; }
     visiting[fid] <- 1;
@@ -1079,11 +1105,12 @@ fn emit_post_order(fid: int, rec_paths: [str], rec_edges, rec_stmts, visited: [i
     var i <- 0;
     while (i < len(edges)) {
         var didx <- find_rec(rec_paths, edges[i].path);
-        if (didx >= 0) { emit_post_order(didx, rec_paths, rec_edges, rec_stmts, visited, visiting, out, out_srcs); }
+        if (didx >= 0) { emit_post_order(didx, rec_paths, rec_edges, rec_stmts, visited, visiting, out, out_srcs, out_files); }
         i <- i + 1;
     }
     visiting[fid] <- 0;
     visited[fid] <- 1;
+    push(out_files, rec_paths[fid]);
     var ss <- rec_stmts[fid];
     var k <- 0;
     while (k < len(ss)) { push(out, ss[k]); push(out_srcs, rec_paths[fid]); k <- k + 1; }
@@ -1108,14 +1135,14 @@ fn rename_module(stmts, mod_name: str) {
     while (i < len(stmts)) {
         var s <- stmts[i];
         if (s.node = "FnDecl") {
-            s.name <- "__mod_" + mod_name + "__" + s.name;
+            s.name <- mangle_top_name(mod_name, s.name);
             var scope: [str] <- [];
             var j <- 0;
             while (j < len(s.params)) { push(scope, s.params[j]); j <- j + 1; }
             mod_rewrite_stmts(s.body, top_names, scope, mod_name);
         }
         if (s.node = "Assignment") {
-            s.name <- "__mod_" + mod_name + "__" + s.name;
+            s.name <- mangle_top_name(mod_name, s.name);
             mod_rewrite_expr(s.expr, top_names, [], mod_name);
         }
         i <- i + 1;
@@ -2827,6 +2854,7 @@ fn infer_body(stmts) {
     var i <- 0;
     while (i < len(stmts)) {
         var s <- stmts[i];
+        if (s.node = "SourceFile") { src_filename[0] <- s.path; }
         if (s.node = "Assignment") {
             if (s.expr.node = "ArrowFn") {
                 var want_ft <- s.type_ann;
@@ -3049,10 +3077,14 @@ fn infer_body(stmts) {
 // ═══════════════════════════════════════════
 
 var type_errors <- [];
+// The file whose statements are being checked; diagnostics name it.
 var src_filename <- ["<unknown>"];
 
+fn report_error_in(file: str, line: int, col: int, msg: str) {
+    push(type_errors, {file: file, line: line, col: col, msg: msg});
+}
 fn report_error(line: int, col: int, msg: str) {
-    push(type_errors, {line: line, col: col, msg: msg});
+    report_error_in(src_filename[0], line, col, msg);
 }
 
 // ═══════════════════════════════════════════
@@ -3182,7 +3214,7 @@ fn scope_check_expr(e, fn_scopes, captured, globals_set: [str], fn_names: [str])
             var cl <- 0;
             if (e.line != false) { ln <- e.line; }
             if (e.col != false) { cl <- e.col; }
-            report_scope_error(ln, cl, "undefined variable '" + e.name + "'");
+            report_scope_error(ln, cl, "undefined variable '" + user_name(e.name) + "'");
         }
         return false;
     }
@@ -3278,7 +3310,7 @@ fn scope_check_stmt(s, fn_scopes, captured, globals_set: [str], fn_names: [str])
             // outermost scope of fn_scopes (which doubles as globals for
             // the synthetic top-level frame).
             if (scope_innermost_has(fn_scopes, s.name)) {
-                report_scope_error(s.line, s.col, "redeclaration of '" + s.name + "' in the same scope");
+                report_scope_error(s.line, s.col, "redeclaration of '" + user_name(s.name) + "' in the same scope");
             } else {
                 push(fn_scopes[len(fn_scopes) - 1], s.name);
             }
@@ -3288,7 +3320,7 @@ fn scope_check_stmt(s, fn_scopes, captured, globals_set: [str], fn_names: [str])
             // doesn't, this is the common typo-creates-new-binding bug;
             // we want a hard error so the user reaches for `var`.
             if (!scope_resolves_for_assign(s.name, fn_scopes, captured, globals_set, fn_names)) {
-                report_scope_error(s.line, s.col, "cannot reassign undeclared variable '" + s.name + "' (did you mean: var " + s.name + " <- ...?)");
+                report_scope_error(s.line, s.col, "cannot reassign undeclared variable '" + user_name(s.name) + "' (did you mean: var " + user_name(s.name) + " <- ...?)");
             }
         }
         return false;
@@ -3510,7 +3542,7 @@ fn tot_check_fn(f): int {
     tot_flags(f.body, has_val, has_bare);
     if (has_val[0] && !tot_ret_includes_none(f.ret_type_ann)) {
         if (has_bare[0] || !tot_paths_return(f.body)) {
-            report_error(f.line, f.col, "'" + f.name + "' returns a value on some paths but none on others; annotate ': T | none' or return on every path");
+            report_error(f.line, f.col, "'" + user_name(f.name) + "' returns a value on some paths but none on others; annotate ': T | none' or return on every path");
         }
     }
     return 0;
@@ -3608,6 +3640,7 @@ fn check_arrow_return(rexpr, rann, ln: int, cl: int) {
     return 0;
 }
 fn check_stmt(s) {
+    if (s.node = "SourceFile") { src_filename[0] <- s.path; }
     if (s.node = "Assignment") {
         if (s.type_ann.kind != "") {
             if (s.type_ann.kind = "array" && s.type_ann.elem.kind = "union") {
@@ -3681,12 +3714,12 @@ fn check_stmt(s) {
                         var actual <- typeof_expr(s.expr);
                         if (fi.ret_type_ann.kind = "array" && fi.ret_type_ann.elem.kind = "union") {
                             if (!array_union_src_ok(fi.ret_type_ann.elem, actual, s.expr)) {
-                                report_error(s.line, s.col, "return type mismatch in '" + current_fn[0] + "': declared " + T.type_str(fi.ret_type_ann) + " but returning " + T.type_str(actual) + " (an array-of-union requires an exactly matching [union] value or an empty array literal)");
+                                report_error(s.line, s.col, "return type mismatch in '" + user_name(current_fn[0]) + "': declared " + T.type_str(fi.ret_type_ann) + " but returning " + T.type_str(actual) + " (an array-of-union requires an exactly matching [union] value or an empty array literal)");
                             }
                         } else {
                             var radopt <- (fi.ret_type_ann.kind = "array" && empty_arr_lit(s.expr));
                             if (!radopt && !T.types_compat(fi.ret_type_ann, actual)) {
-                                report_error(s.line, s.col, "return type mismatch in '" + current_fn[0] + "': declared " + T.type_str(fi.ret_type_ann) + " but returning " + T.type_str(actual));
+                                report_error(s.line, s.col, "return type mismatch in '" + user_name(current_fn[0]) + "': declared " + T.type_str(fi.ret_type_ann) + " but returning " + T.type_str(actual));
                             }
                         }
                     }
@@ -4109,7 +4142,7 @@ fn check_expr(e) {
                 }
                 var jb <- 0;
                 while (jb < len(e.args)) {
-                    check_no_union(e.args[jb], "as an argument to '" + e.callee.name + "'");
+                    check_no_union(e.args[jb], "as an argument to '" + user_name(e.callee.name) + "'");
                     jb <- jb + 1;
                 }
             }
@@ -4190,7 +4223,8 @@ fn check_expr(e) {
     }
 }
 
-fn print_type_errors() {
+// Prints file by file in the order given, by line within a file.
+fn print_type_errors(files: [str]) {
     // Insertion sort by line for stable, source-order output.
     // Note: type_errors[j].line returns "any" via DotExpr, which would make
     // ">" emit strcmp. Pulling each side into a typed int local forces icmp.
@@ -4212,18 +4246,24 @@ fn print_type_errors() {
         }
         i <- i + 1;
     }
-    i <- 0;
-    while (i < len(type_errors)) {
-        var e <- type_errors[i];
-        // file:line:col: msg (col omitted when 0 — old AST nodes without col
-        // info still produce file:line: msg). Mirrors GCC/Clang convention so
-        // editors that parse compiler output land at the right column.
-        if (e.col > 0) {
-            print(src_filename[0] + ":" + e.line + ":" + e.col + ": " + e.msg);
-        } else {
-            print(src_filename[0] + ":" + e.line + ": " + e.msg);
+    var fi <- 0;
+    while (fi < len(files)) {
+        i <- 0;
+        while (i < len(type_errors)) {
+            var e <- type_errors[i];
+            // file:line:col: msg (col omitted when 0 — old AST nodes without col
+            // info still produce file:line: msg). Mirrors GCC/Clang convention so
+            // editors that parse compiler output land at the right column.
+            if (e.file = files[fi]) {
+                if (e.col > 0) {
+                    print(e.file + ":" + e.line + ":" + e.col + ": " + e.msg);
+                } else {
+                    print(e.file + ":" + e.line + ": " + e.msg);
+                }
+            }
+            i <- i + 1;
         }
-        i <- i + 1;
+        fi <- fi + 1;
     }
     if (len(type_errors) > 0) {
         print("--");
@@ -8428,6 +8468,7 @@ fn ir_emit_value_for_slot(b, expr, slot_t) {
     return ir_emit_expr(b, expr);
 }
 fn ir_emit_stmt(b, stmt): int {
+    if (stmt.node = "SourceFile") { src_filename[0] <- stmt.path; return 0; }
     if (stmt.node = "ReturnStmt") {
         if (stmt.expr = false) {
             // bare `return;` — a `| none`-returning fn yields the none
@@ -9443,14 +9484,15 @@ fn prepass_global_types(stmts) {
 // is readable again after the block. A match arm's binder and the field
 // binders of a struct pattern in a match expression keep their names too:
 // the emitter scopes them by swapping slots. `$` cannot appear in a
-// source identifier; user_name strips the suffix for diagnostics.
+// source identifier; user_name strips the suffix for diagnostics, and
+// gives a module's top-level name as written.
 fn user_name(n: str): str {
     var i <- 0;
     while (i < str_len(n)) {
-        if (char_at(n, i) = "$") { return substring(n, 0, i); }
+        if (char_at(n, i) = "$") { return written_name(substring(n, 0, i)); }
         i <- i + 1;
     }
-    return n;
+    return written_name(n);
 }
 fn sr_slot(scopes, name: str): str {
     var si <- len(scopes) - 1;
@@ -9650,7 +9692,7 @@ fn scope_rename_program(stmts) {
     }
     return 0;
 }
-fn compile_via_ir(stmts, backend) {
+fn compile_via_ir(stmts, srcs: [str], backend) {
     scope_rename_program(stmts);
     backend_emit_preamble(backend);
 
@@ -9677,6 +9719,7 @@ fn compile_via_ir(stmts, backend) {
     i <- 0;
     while (i < len(stmts)) {
         if (stmts[i].node = "FnDecl") {
+            src_filename[0] <- srcs[i];
             ir_mod_add_function(m, emit_function_via_ir(stmts[i], m));
         }
         i <- i + 1;
@@ -9685,10 +9728,17 @@ fn compile_via_ir(stmts, backend) {
     // Wrap top-level non-FnDecl stmts into a synthetic __main_logic fn so the
     // same IR translator handles them. The fn returns int; ret 0 is appended
     // by emit_function_via_ir if the body falls off the end without one.
+    // The statements of every file share this body: a SourceFile statement
+    // names the file of the statements after it.
     var top_stmts <- [];
+    var top_file <- "";
     i <- 0;
     while (i < len(stmts)) {
         if (stmts[i].node != "FnDecl") {
+            if (srcs[i] != top_file) {
+                top_file <- srcs[i];
+                push(top_stmts, {node: "SourceFile", path: top_file});
+            }
             push(top_stmts, stmts[i]);
         }
         i <- i + 1;
@@ -10009,6 +10059,7 @@ if (args() > 0) {
     var rfid <- 0 - 1;
     while (rfid < len(rec_paths)) {
         var r_label <- view_label(rfid, rec_paths, input_file);
+        src_filename[0] <- r_label;
         var r_stmts <- main_ast;
         if (rfid >= 0) { r_stmts <- rec_stmts[rfid]; }
         rt_stmts(r_stmts, rfid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, input_file);
@@ -10068,12 +10119,14 @@ if (args() > 0) {
     while (vzi < len(rec_paths)) { push(visited, 0); push(visiting, 0); vzi <- vzi + 1; }
     var combined <- [];
     var combined_srcs: [str] <- [];
+    var program_files: [str] <- [];
     var mei <- 0;
     while (mei < len(main_edges)) {
         var mdx <- find_rec(rec_paths, main_edges[mei].path);
-        if (mdx >= 0) { emit_post_order(mdx, rec_paths, rec_edges, rec_stmts, visited, visiting, combined, combined_srcs); }
+        if (mdx >= 0) { emit_post_order(mdx, rec_paths, rec_edges, rec_stmts, visited, visiting, combined, combined_srcs, program_files); }
         mei <- mei + 1;
     }
+    if (!name_in(program_files, input_file)) { push(program_files, input_file); }
     var cmi <- 0;
     while (cmi < len(main_ast)) { push(combined, main_ast[cmi]); push(combined_srcs, input_file); cmi <- cmi + 1; }
 
@@ -10125,12 +10178,12 @@ if (args() > 0) {
         print(len(scope_errors) + " scope error(s). Compilation aborted.");
         exit(1);
     } else if (len(type_errors) > 0) {
-        print_type_errors();
+        print_type_errors(program_files);
         exit(1);
     } else {
-        compile_via_ir(combined, backend);
+        compile_via_ir(combined, combined_srcs, backend);
         if (len(type_errors) > 0) {
-            print_type_errors();
+            print_type_errors(program_files);
             exit(1);
         } else {
             write_ir_lines(ir_file);

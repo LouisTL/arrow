@@ -1309,6 +1309,21 @@ class RuntimeError_(Exception):
     pass
 
 
+# Top-level names of imported modules as _rename_module mangles them,
+# with the name written in the module; messages show the written one.
+_WRITTEN_NAMES = {}
+
+
+def _mangle_top_name(mod_name: str, name: str) -> str:
+    mangled = f"__mod_{mod_name}__{name}"
+    _WRITTEN_NAMES[mangled] = name
+    return mangled
+
+
+def _user_name(name: str) -> str:
+    return _WRITTEN_NAMES.get(name, name)
+
+
 def _value_kind(v) -> str:
     """Map a runtime value to its universal kind name (native tag order;
     bool tested before int because Python bool subclasses int). Values
@@ -1487,7 +1502,7 @@ class Environment:
             return self.vars[name]
         if self.parent is not None:
             return self.parent.get(name)
-        raise RuntimeError_(f"Undefined variable '{name}'")
+        raise RuntimeError_(f"Undefined variable '{_user_name(name)}'")
 
     def declare(self, name: str, value: Any, kind: str = ""):
         # Always create a fresh binding in the *current* scope. Error if a
@@ -1495,7 +1510,7 @@ class Environment:
         # (catches accidental redeclaration). Outer-scope bindings of the
         # same name are shadowed, not errored — that's intentional.
         if name in self.vars:
-            raise RuntimeError_(f"redeclaration of '{name}' in the same scope")
+            raise RuntimeError_(f"redeclaration of '{_user_name(name)}' in the same scope")
         self.vars[name] = value
         if kind != "":
             self.kinds[name] = kind
@@ -1569,7 +1584,7 @@ class Function:
         self.ret_sig = ret_sig
 
     def __repr__(self):
-        return f"<fn {self.name}({', '.join(self.params)})>"
+        return f"<fn {_user_name(self.name)}({', '.join(self.params)})>"
 
 
 class Struct:
@@ -1669,9 +1684,10 @@ class Interpreter:
                     if node.type_kind != "":
                         _any_check(val, node.type_kind)
                     if not self.env.assign(name, val):
+                        shown = _user_name(name)
                         raise RuntimeError_(
-                            f"cannot reassign undeclared variable '{name}' "
-                            f"at line {line}, col {col} — did you mean `var {name} <- ...`?"
+                            f"cannot reassign undeclared variable '{shown}' "
+                            f"at line {line}, col {col} — did you mean `var {shown} <- ...`?"
                         )
 
             case IndexAssign(obj, index, value):
@@ -1935,7 +1951,7 @@ class Interpreter:
             arg_vals.append(av)
         if len(arg_vals) != len(fn.params):
             raise RuntimeError_(
-                f"call to '{fn.name}': expected {_arity_str(len(fn.params), len(fn.params))} but got {len(arg_vals)}")
+                f"call to '{_user_name(fn.name)}': expected {_arity_str(len(fn.params), len(fn.params))} but got {len(arg_vals)}")
 
         call_env = Environment(parent=fn.closure, is_fn_root=True)
         for pi, (param, val) in enumerate(zip(fn.params, arg_vals)):
@@ -2361,12 +2377,12 @@ def _rename_module(stmts: list, mod_name: str) -> list:
     top_names = _collect_top_names(stmts)
     for s in stmts:
         if isinstance(s, FnDecl):
-            s.name = f"__mod_{mod_name}__{s.name}"
+            s.name = _mangle_top_name(mod_name, s.name)
             scope = set(s.params)
             for body_stmt in s.body:
                 _mod_rewrite_stmt(body_stmt, top_names, scope, mod_name)
         elif isinstance(s, Assignment):
-            s.name = f"__mod_{mod_name}__{s.name}"
+            s.name = _mangle_top_name(mod_name, s.name)
             _mod_rewrite(s.expr, top_names, set(), mod_name)
     return stmts
 
@@ -3052,7 +3068,7 @@ def _check_totality(stmts) -> list:
             return    # declared nullable: mixed paths are legal
         if has_val and (has_bare or not _paths_return(body)):
             errors.append(
-                f"'{name}' returns a value on some paths but "
+                f"'{_user_name(name)}' returns a value on some paths but "
                 f"none on others; annotate ': T | none' or "
                 f"return on every path")
 

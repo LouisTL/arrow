@@ -1,0 +1,8 @@
+// EXPECT: check_fail
+//ERR: modules/badalias.arrow:3:1: circular type alias 'Loop'
+//ERR: modules/badalias.arrow:5:18: type 'Ok' expects 1 type argument but got 2
+//ERR: 2 type error(s)
+
+// A type name error in a module names the module's file on both hosts.
+import "modules/badalias" as bad;
+print(1);

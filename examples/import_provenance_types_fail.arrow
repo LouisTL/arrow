@@ -1,0 +1,12 @@
+// EXPECT: type_fail
+//ERR: modules/badtypes.arrow:2:1: type mismatch: 'limit' annotated as int but assigned str
+//ERR: modules/badtypes.arrow:3:26: return type mismatch in 'double': declared int but returning str
+//ERR: modules/badtypes.arrow:4:37: call to 'double': expected 1 argument but got 2
+//ERR: modules/badtypes.arrow:5:1: 'sign' returns a value on some paths but none on others
+//ERR: import_provenance_types_fail.arrow:12:17: call to 'double': argument 1 expected int but got str
+//ERR: 5 type error(s)
+
+// A type error names the file its statement is in, and a module's
+// function or variable by the name written in the module.
+import "modules/badtypes" as bad;
+print(bad.double("x"));
