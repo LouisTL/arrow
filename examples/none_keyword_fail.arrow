@@ -1,0 +1,22 @@
+// EXPECT: check_fail
+//ERR: 'none' is a keyword and cannot be used as a variable name
+//ERR: 'none' is a keyword and cannot be used as a function name
+//ERR: 'none' is a keyword and cannot be used as a parameter name
+//ERR: 'none' is a keyword and cannot be used as a loop variable name
+//ERR: 'none' is a keyword and cannot be used as a type name
+//ERR: 'none' is a keyword and cannot be used as a type parameter name
+//ERR: 'none' is a keyword and cannot be used as a field name
+//ERR: 11 parse error(s)
+
+// `none` is a value, a type and a match arm, never a name.
+var none <- 2;
+fn none() { return 1; }
+fn g(none) { return 1; }
+var h <- (none) => 1;
+for (none in [1, 2]) { print(1); }
+type none <- {a: int};
+type Box<none> <- {v: int};
+var p <- {none: 1};
+print(q.none);
+var r: m.none <- 1;
+none <- 5;

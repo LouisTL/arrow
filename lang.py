@@ -26,6 +26,7 @@ class TokenType(Enum):
     STRING    = auto()
     IDENT     = auto()
     BOOL      = auto()
+    NONE      = auto()
 
     PLUS      = auto()  # +
     MINUS     = auto()  # -
@@ -90,7 +91,7 @@ KEYWORDS = {
     "if": TokenType.IF, "else": TokenType.ELSE, "while": TokenType.WHILE,
     "for": TokenType.FOR, "in": TokenType.IN,
     "print": TokenType.PRINT, "fn": TokenType.FN, "return": TokenType.RETURN,
-    "true": TokenType.BOOL, "false": TokenType.BOOL,
+    "true": TokenType.BOOL, "false": TokenType.BOOL, "none": TokenType.NONE,
     "import": TokenType.IMPORT,
     "var": TokenType.VAR,
 }
@@ -691,6 +692,8 @@ class Parser:
                     self._eat(TokenType.COLON)
                     self._skip_type_ann()
             self._eat(TokenType.RBRACE)
+        elif self._current().type == TokenType.NONE:
+            self.pos += 1
         else:
             ntok = self._current()
             name = self._eat_name("type").value
@@ -972,6 +975,9 @@ class Parser:
                     fnames.append(self._eat_name("field").value); self._eat(TokenType.COLON); self._skip_type_ann()
             self._eat(TokenType.RBRACE)
             return "struct", fnames
+        if t == TokenType.NONE:
+            self.pos += 1
+            return "none", None
         ntok = self._current()
         name = self._eat_name("type").value
         if self._current().type == TokenType.DOT:
@@ -1219,11 +1225,10 @@ class Parser:
         if tok.type == TokenType.BOOL:
             self.pos += 1
             return BoolLit(tok.value)
+        if tok.type == TokenType.NONE:
+            self.pos += 1
+            return NoneLit()
         if tok.type == TokenType.IDENT:
-            if tok.value == "none":
-                # `none` is the none-literal, not a name.
-                self.pos += 1
-                return NoneLit()
             self.pos += 1
             return Identifier(tok.value)
 
