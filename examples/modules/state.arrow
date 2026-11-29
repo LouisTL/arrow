@@ -1,0 +1,47 @@
+// Fixture for the import tests: functions that assign the module's own
+// variables, next to locals, binders and pattern fields with their names.
+type Ok <- {count: int};
+type Err <- {err: str};
+
+var count <- 0;
+var label <- "start";
+
+fn bump(): int {
+    count <- count + 1;
+    return count;
+}
+fn rename(to: str) { label <- to; }
+fn describe(): str { return label + ":" + count; }
+
+fn local_var(): int {
+    var count <- 100;
+    count <- count + 1;
+    return count;
+}
+fn local_in_block(inner: bool): int {
+    if (inner) {
+        var count <- 50;
+        return count;
+    }
+    return count;
+}
+fn arm_binder(v: int | str): int {
+    match (v) {
+        count: int => { return count; }
+        s: str => { return 0; }
+    }
+    return 0;
+}
+fn arm_binder_value(v: int | str): int {
+    return match (v) { count: int => count * 2, s: str => 0 };
+}
+fn pattern_field(r: Ok | Err): int {
+    match (r) {
+        Ok => { return count; }
+        Err => { return 0; }
+    }
+    return 0;
+}
+fn pattern_field_value(r: Ok | Err): int {
+    return match (r) { Ok => count + 1, Err => 0 };
+}

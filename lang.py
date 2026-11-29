@@ -2272,9 +2272,34 @@ def _collect_top_names(stmts: list) -> set:
     return names
 
 
+def _arm_names(arm, scrutinee) -> set:
+    """The names an arm introduces for its body or value: its binder, and
+    the fields of a struct pattern when the matched value is bound (to the
+    binder or to a variable scrutinee)."""
+    if arm.ptype_kind == "_":
+        return set()
+    names = set()
+    if arm.name is not None:
+        names.add(arm.name)
+    if (arm.name is not None or isinstance(scrutinee, Identifier)) \
+            and arm.ptype_kind == "struct" and arm.pfields is not None:
+        names.update(arm.pfields)
+    return names
+
+
+def _mod_rewrite_block(stmts: list, top_names: set, scope: set, mod_name: str):
+    """Rewrite a block: a `var` hides the top-level name for the statements
+    after it, until the block ends."""
+    local = set(scope)
+    for s in stmts:
+        _mod_rewrite(s, top_names, local, mod_name)
+        if isinstance(s, Assignment) and s.is_decl:
+            local.add(s.name)
+
+
 def _mod_rewrite(node, top_names: set, scope: set, mod_name: str):
-    """Mutate `node` in place — rewrite Identifier references to top-level
-    names (not shadowed by `scope`) to their mangled form."""
+    """Mutate `node` in place — rewrite the reads and the assignment targets
+    that name a top-level name (not hidden by `scope`) to its mangled form."""
     if isinstance(node, Identifier):
         if node.name in top_names and node.name not in scope:
             node.name = f"__mod_{mod_name}__{node.name}"
@@ -2309,18 +2334,20 @@ def _mod_rewrite(node, top_names: set, scope: set, mod_name: str):
     if isinstance(node, ArrowFn):
         sub = scope | set(node.params)
         if isinstance(node.body, list):
-            for s in node.body:
-                _mod_rewrite_stmt(s, top_names, sub, mod_name)
+            _mod_rewrite_block(node.body, top_names, sub, mod_name)
         else:
             _mod_rewrite(node.body, top_names, sub, mod_name)
         return
     if isinstance(node, MatchExpr):
         _mod_rewrite(node.scrutinee, top_names, scope, mod_name)
         for arm in node.arms:
-            _mod_rewrite(arm.value, top_names, scope, mod_name)
+            _mod_rewrite(arm.value, top_names,
+                         scope | _arm_names(arm, node.scrutinee), mod_name)
         return
     if isinstance(node, Assignment):
         _mod_rewrite(node.expr, top_names, scope, mod_name)
+        if not node.is_decl and node.name in top_names and node.name not in scope:
+            node.name = f"__mod_{mod_name}__{node.name}"
         return
     if isinstance(node, ReturnStmt):
         if node.expr is not None:
@@ -2332,30 +2359,25 @@ def _mod_rewrite(node, top_names: set, scope: set, mod_name: str):
     if isinstance(node, MatchStmt):
         _mod_rewrite(node.scrutinee, top_names, scope, mod_name)
         for arm in node.arms:
-            for s in arm.body:
-                _mod_rewrite_stmt(s, top_names, scope, mod_name)
+            _mod_rewrite_block(arm.body, top_names,
+                               scope | _arm_names(arm, node.scrutinee), mod_name)
         return
     if isinstance(node, IfStmt):
         _mod_rewrite(node.condition, top_names, scope, mod_name)
-        for s in node.then_body:
-            _mod_rewrite_stmt(s, top_names, scope, mod_name)
+        _mod_rewrite_block(node.then_body, top_names, scope, mod_name)
         if node.else_body:
-            for s in node.else_body:
-                _mod_rewrite_stmt(s, top_names, scope, mod_name)
+            _mod_rewrite_block(node.else_body, top_names, scope, mod_name)
         return
     if isinstance(node, WhileStmt):
         _mod_rewrite(node.condition, top_names, scope, mod_name)
-        for s in node.body:
-            _mod_rewrite_stmt(s, top_names, scope, mod_name)
+        _mod_rewrite_block(node.body, top_names, scope, mod_name)
         return
     if isinstance(node, ForInStmt):
         _mod_rewrite(node.iterable, top_names, scope, mod_name)
-        for s in node.body:
-            _mod_rewrite_stmt(s, top_names, scope | {node.var_name}, mod_name)
+        _mod_rewrite_block(node.body, top_names, scope | {node.var_name}, mod_name)
         return
     if isinstance(node, Block):
-        for s in node.statements:
-            _mod_rewrite_stmt(s, top_names, scope, mod_name)
+        _mod_rewrite_block(node.statements, top_names, scope, mod_name)
         return
     if isinstance(node, IndexAssign):
         _mod_rewrite(node.obj, top_names, scope, mod_name)
@@ -2369,18 +2391,12 @@ def _mod_rewrite(node, top_names: set, scope: set, mod_name: str):
     # Literals — nothing to do
 
 
-def _mod_rewrite_stmt(s, top_names: set, scope: set, mod_name: str):
-    _mod_rewrite(s, top_names, scope, mod_name)
-
-
 def _rename_module(stmts: list, mod_name: str) -> list:
     top_names = _collect_top_names(stmts)
     for s in stmts:
         if isinstance(s, FnDecl):
             s.name = _mangle_top_name(mod_name, s.name)
-            scope = set(s.params)
-            for body_stmt in s.body:
-                _mod_rewrite_stmt(body_stmt, top_names, scope, mod_name)
+            _mod_rewrite_block(s.body, top_names, set(s.params), mod_name)
         elif isinstance(s, Assignment):
             s.name = _mangle_top_name(mod_name, s.name)
             _mod_rewrite(s.expr, top_names, set(), mod_name)

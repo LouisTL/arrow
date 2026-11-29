@@ -1,0 +1,28 @@
+// EXPECT: ok
+//OUT: 1
+//OUT: 2
+//OUT: named:2
+//OUT: 101
+//OUT: 50
+//OUT: 2
+//OUT: 7
+//OUT: 14
+//OUT: 9
+//OUT: 10
+//OUT: 2
+
+// A module's functions assign the module's own variables. A local, an arm
+// binder or a pattern field with the name of one is its own variable.
+import "modules/state" as st;
+print(st.bump());
+print(st.bump());
+st.rename("named");
+print(st.describe());
+print(st.local_var());
+print(st.local_in_block(true));
+print(st.local_in_block(false));
+print(st.arm_binder(7));
+print(st.arm_binder_value(7));
+print(st.pattern_field({count: 9}));
+print(st.pattern_field_value({count: 9}));
+print(st.count);

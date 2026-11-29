@@ -365,14 +365,27 @@ fn written_name(n: str): str {
     return n;
 }
 
-// Walk a stmt list rewriting Identifier and CallExpr-callee references to
-// top-level names in this module to their mangled form. Tracks a scope of
-// parameter / local-variable names that should NOT be rewritten because
-// they shadow the top-level binding.
+fn scope_and(scope: [str], names: [str]): [str] {
+    var sub: [str] <- [];
+    var i <- 0;
+    while (i < len(scope)) { push(sub, scope[i]); i <- i + 1; }
+    i <- 0;
+    while (i < len(names)) { push(sub, names[i]); i <- i + 1; }
+    return sub;
+}
+
+// Walk a block rewriting the reads and the assignment targets that name a
+// top-level name of this module to its mangled form. `scope` holds the
+// parameters and locals that hide such a name; a `var` joins them for the
+// statements after it, until the block ends.
 fn mod_rewrite_stmts(stmts, top_names: [str], scope: [str], mod_name: str): int {
+    var inner: [str] <- [];
+    var k <- 0;
+    while (k < len(scope)) { push(inner, scope[k]); k <- k + 1; }
     var i <- 0;
     while (i < len(stmts)) {
-        mod_rewrite_stmt(stmts[i], top_names, scope, mod_name);
+        mod_rewrite_stmt(stmts[i], top_names, inner, mod_name);
+        if (stmts[i].node = "Assignment" && stmts[i].is_decl) { push(inner, stmts[i].name); }
         i <- i + 1;
     }
     return 0;
@@ -381,6 +394,9 @@ fn mod_rewrite_stmts(stmts, top_names: [str], scope: [str], mod_name: str): int 
 fn mod_rewrite_stmt(s, top_names: [str], scope: [str], mod_name: str): int {
     if (s.node = "Assignment") {
         mod_rewrite_expr(s.expr, top_names, scope, mod_name);
+        if (!s.is_decl && name_in(top_names, s.name) && !name_in(scope, s.name)) {
+            s.name <- "__mod_" + mod_name + "__" + s.name;
+        }
         return 0;
     }
     if (s.node = "ReturnStmt") {
@@ -400,7 +416,10 @@ fn mod_rewrite_stmt(s, top_names: [str], scope: [str], mod_name: str): int {
     if (s.node = "MatchStmt") {
         mod_rewrite_expr(s.scrutinee, top_names, scope, mod_name);
         var mi <- 0;
-        while (mi < len(s.arms)) { mod_rewrite_stmts(s.arms[mi].body, top_names, scope, mod_name); mi <- mi + 1; }
+        while (mi < len(s.arms)) {
+            mod_rewrite_stmts(s.arms[mi].body, top_names, scope_and(scope, match_arm_names(s.arms[mi], s.scrutinee, false)), mod_name);
+            mi <- mi + 1;
+        }
         return 0;
     }
     if (s.node = "WhileStmt") {
@@ -451,7 +470,10 @@ fn mod_rewrite_expr(e, top_names: [str], scope: [str], mod_name: str): int {
     if (e.node = "MatchExpr") {
         mod_rewrite_expr(e.scrutinee, top_names, scope, mod_name);
         var mxi <- 0;
-        while (mxi < len(e.arms)) { mod_rewrite_expr(e.arms[mxi].value, top_names, scope, mod_name); mxi <- mxi + 1; }
+        while (mxi < len(e.arms)) {
+            mod_rewrite_expr(e.arms[mxi].value, top_names, scope_and(scope, match_arm_names(e.arms[mxi], e.scrutinee, true)), mod_name);
+            mxi <- mxi + 1;
+        }
         return 0;
     }
     if (e.node = "Identifier") {
@@ -2823,6 +2845,19 @@ fn match_bind_name(arm, scrutinee): str {
     if (arm.name != "") { return arm.name; }
     if (scrutinee.node = "Identifier") { return scrutinee.name; }
     return "";
+}
+// The names an arm introduces: its binder and, with_fields, the fields of
+// a struct pattern. A match expression binds the fields for the arm's
+// value; a match statement declares them at the start of the arm's body.
+fn match_arm_names(arm, scrutinee, with_fields: bool): [str] {
+    var names: [str] <- [];
+    if (arm.wild) { return names; }
+    if (arm.name != "") { push(names, arm.name); }
+    if (with_fields && (arm.name != "" || scrutinee.node = "Identifier") && arm.ptype.kind = "struct_lit") {
+        var fi <- 0;
+        while (fi < len(arm.ptype.fields)) { push(names, arm.ptype.fields[fi].name); fi <- fi + 1; }
+    }
+    return names;
 }
 // Index of member type `mt` within the union's normalized members (-1 if none).
 // This is the runtime tag value for that member.
@@ -9528,12 +9563,9 @@ fn sr_bind(scopes, name: str) {
     return 0;
 }
 fn sr_arm_binders(scopes, arm, scrutinee, with_fields: bool) {
-    if (arm.wild) { return 0; }
-    if (arm.name != "") { sr_bind(scopes, arm.name); }
-    if (with_fields && (arm.name != "" || scrutinee.node = "Identifier") && arm.ptype.kind = "struct_lit") {
-        var fi <- 0;
-        while (fi < len(arm.ptype.fields)) { sr_bind(scopes, arm.ptype.fields[fi].name); fi <- fi + 1; }
-    }
+    var names <- match_arm_names(arm, scrutinee, with_fields);
+    var i <- 0;
+    while (i < len(names)) { sr_bind(scopes, names[i]); i <- i + 1; }
     return 0;
 }
 fn sr_expr(e, scopes, counts: [{name: str, n: int}]) {
