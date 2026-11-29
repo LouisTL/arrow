@@ -1,0 +1,8 @@
+// Fixture for the import tests: names that the importing file also uses
+// for its own locals, arm binders and pattern fields.
+type Pair <- {a: int, b: int};
+
+fn area(p: Pair): int { return p.a * p.b; }
+
+var unit <- {a: 1, b: 1};
+var scale <- 3;

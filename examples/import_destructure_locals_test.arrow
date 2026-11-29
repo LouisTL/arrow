@@ -1,0 +1,65 @@
+// EXPECT: ok
+//OUT: 4
+//OUT: 6
+//OUT: 4
+//OUT: 6
+//OUT: 6
+//OUT: 20
+//OUT: 5
+//OUT: 20
+//OUT: 7
+//OUT: 10
+//OUT: 6
+//OUT: 4
+
+// A local, an arm binder or a pattern field with the name of a destructured
+// import is its own variable; everywhere else the name is the import.
+import "modules/measure" {area, unit, scale};
+
+type Sq <- {area: int};
+type No <- {why: str};
+
+fn binder_value(v: int | str): int {
+    return match (v) { area: int => area + 1, s: str => area({a: 2, b: 3}) };
+}
+fn binder_stmt(v: int | str): int {
+    match (v) {
+        area: int => { return area + 1; }
+        s: str => { return area({a: 2, b: 3}); }
+    }
+    return 0;
+}
+fn field_value(q: Sq | No): int {
+    return match (q) { Sq => area + 1, No => area({a: 4, b: 5}) };
+}
+fn field_stmt(q: Sq | No): int {
+    match (q) {
+        Sq => { return area; }
+        No => { return area({a: 4, b: 5}); }
+    }
+    return 0;
+}
+fn local_var(): int {
+    var area <- area({a: 2, b: 3});
+    return area + 1;
+}
+fn loop_var(): int {
+    var acc <- 0;
+    for (scale in [scale, scale + 1]) { acc <- acc + scale; }
+    return acc + scale;
+}
+fn second(f, g) { return g; }
+
+print(binder_value(3));
+print(binder_value("s"));
+print(binder_stmt(3));
+print(binder_stmt("s"));
+print(field_value({area: 5}));
+print(field_value({why: "x"}));
+print(field_stmt({area: 5}));
+print(field_stmt({why: "x"}));
+print(local_var());
+print(loop_var());
+var chosen <- second((area) => area, area);
+print(chosen({a: 2, b: 3}));
+print(unit.a + scale);

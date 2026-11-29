@@ -979,11 +979,7 @@ fn bindr_stmt(s, bnames: [str], bmang: [str], scope: [str], label: str, errs): i
         bindr_expr(s.scrutinee, bnames, bmang, scope, label, errs);
         var mi <- 0;
         while (mi < len(s.arms)) {
-            var a1: [str] <- [];
-            var i5 <- 0;
-            while (i5 < len(scope)) { push(a1, scope[i5]); i5 <- i5 + 1; }
-            if (s.arms[mi].name != "") { push(a1, s.arms[mi].name); }
-            bindr_stmts(s.arms[mi].body, bnames, bmang, a1, label, errs);
+            bindr_stmts(s.arms[mi].body, bnames, bmang, scope_and(scope, match_arm_names(s.arms[mi], s.scrutinee, false)), label, errs);
             mi <- mi + 1;
         }
         return 0;
@@ -1044,7 +1040,10 @@ fn bindr_expr(e, bnames: [str], bmang: [str], scope: [str], label: str, errs): i
     if (e.node = "MatchExpr") {
         bindr_expr(e.scrutinee, bnames, bmang, scope, label, errs);
         var mi <- 0;
-        while (mi < len(e.arms)) { bindr_expr(e.arms[mi].value, bnames, bmang, scope, label, errs); mi <- mi + 1; }
+        while (mi < len(e.arms)) {
+            bindr_expr(e.arms[mi].value, bnames, bmang, scope_and(scope, match_arm_names(e.arms[mi], e.scrutinee, true)), label, errs);
+            mi <- mi + 1;
+        }
         return 0;
     }
     return 0;

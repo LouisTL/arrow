@@ -2287,119 +2287,126 @@ def _arm_names(arm, scrutinee) -> set:
     return names
 
 
-def _mod_rewrite_block(stmts: list, top_names: set, scope: set, mod_name: str):
-    """Rewrite a block: a `var` hides the top-level name for the statements
-    after it, until the block ends."""
+def _rewrite_block(stmts: list, new_names: dict, scope: set, on_assign):
+    """Rewrite a block: a `var` hides its name for the statements after it,
+    until the block ends."""
     local = set(scope)
     for s in stmts:
-        _mod_rewrite(s, top_names, local, mod_name)
+        _rewrite_names(s, new_names, local, on_assign)
         if isinstance(s, Assignment) and s.is_decl:
             local.add(s.name)
 
 
-def _mod_rewrite(node, top_names: set, scope: set, mod_name: str):
-    """Mutate `node` in place — rewrite the reads and the assignment targets
-    that name a top-level name (not hidden by `scope`) to its mangled form."""
+def _rewrite_names(node, new_names: dict, scope: set, on_assign):
+    """Mutate `node` in place: a read of a name in `new_names` that `scope`
+    does not hide takes its new name, and on_assign(node) handles an
+    assignment to such a name. Imports use it for a module's own top-level
+    names (the target is renamed too) and for the names a file imports by
+    destructuring (assigning one is an error)."""
     if isinstance(node, Identifier):
-        if node.name in top_names and node.name not in scope:
-            node.name = f"__mod_{mod_name}__{node.name}"
+        if node.name in new_names and node.name not in scope:
+            node.name = new_names[node.name]
         return
     if isinstance(node, BinOp):
-        _mod_rewrite(node.left, top_names, scope, mod_name)
-        _mod_rewrite(node.right, top_names, scope, mod_name)
+        _rewrite_names(node.left, new_names, scope, on_assign)
+        _rewrite_names(node.right, new_names, scope, on_assign)
         return
     if isinstance(node, UnaryOp):
-        _mod_rewrite(node.operand, top_names, scope, mod_name)
+        _rewrite_names(node.operand, new_names, scope, on_assign)
         return
     if isinstance(node, CallExpr):
-        _mod_rewrite(node.callee, top_names, scope, mod_name)
+        _rewrite_names(node.callee, new_names, scope, on_assign)
         for a in node.args:
-            _mod_rewrite(a, top_names, scope, mod_name)
+            _rewrite_names(a, new_names, scope, on_assign)
         return
     if isinstance(node, IndexExpr):
-        _mod_rewrite(node.obj, top_names, scope, mod_name)
-        _mod_rewrite(node.index, top_names, scope, mod_name)
+        _rewrite_names(node.obj, new_names, scope, on_assign)
+        _rewrite_names(node.index, new_names, scope, on_assign)
         return
     if isinstance(node, DotExpr):
-        _mod_rewrite(node.obj, top_names, scope, mod_name)
+        _rewrite_names(node.obj, new_names, scope, on_assign)
         return
     if isinstance(node, ArrayLit):
         for e in node.elements:
-            _mod_rewrite(e, top_names, scope, mod_name)
+            _rewrite_names(e, new_names, scope, on_assign)
         return
     if isinstance(node, StructLit):
         for _, v in node.fields:
-            _mod_rewrite(v, top_names, scope, mod_name)
+            _rewrite_names(v, new_names, scope, on_assign)
         return
-    if isinstance(node, ArrowFn):
+    if isinstance(node, (FnDecl, ArrowFn)):
         sub = scope | set(node.params)
         if isinstance(node.body, list):
-            _mod_rewrite_block(node.body, top_names, sub, mod_name)
+            _rewrite_block(node.body, new_names, sub, on_assign)
         else:
-            _mod_rewrite(node.body, top_names, sub, mod_name)
+            _rewrite_names(node.body, new_names, sub, on_assign)
         return
     if isinstance(node, MatchExpr):
-        _mod_rewrite(node.scrutinee, top_names, scope, mod_name)
+        _rewrite_names(node.scrutinee, new_names, scope, on_assign)
         for arm in node.arms:
-            _mod_rewrite(arm.value, top_names,
-                         scope | _arm_names(arm, node.scrutinee), mod_name)
+            _rewrite_names(arm.value, new_names,
+                           scope | _arm_names(arm, node.scrutinee), on_assign)
         return
     if isinstance(node, Assignment):
-        _mod_rewrite(node.expr, top_names, scope, mod_name)
-        if not node.is_decl and node.name in top_names and node.name not in scope:
-            node.name = f"__mod_{mod_name}__{node.name}"
+        _rewrite_names(node.expr, new_names, scope, on_assign)
+        if not node.is_decl and node.name in new_names and node.name not in scope:
+            on_assign(node)
         return
     if isinstance(node, ReturnStmt):
         if node.expr is not None:
-            _mod_rewrite(node.expr, top_names, scope, mod_name)
+            _rewrite_names(node.expr, new_names, scope, on_assign)
         return
     if isinstance(node, PrintStmt):
-        _mod_rewrite(node.expr, top_names, scope, mod_name)
+        _rewrite_names(node.expr, new_names, scope, on_assign)
         return
     if isinstance(node, MatchStmt):
-        _mod_rewrite(node.scrutinee, top_names, scope, mod_name)
+        _rewrite_names(node.scrutinee, new_names, scope, on_assign)
         for arm in node.arms:
-            _mod_rewrite_block(arm.body, top_names,
-                               scope | _arm_names(arm, node.scrutinee), mod_name)
+            _rewrite_block(arm.body, new_names,
+                           scope | _arm_names(arm, node.scrutinee), on_assign)
         return
     if isinstance(node, IfStmt):
-        _mod_rewrite(node.condition, top_names, scope, mod_name)
-        _mod_rewrite_block(node.then_body, top_names, scope, mod_name)
+        _rewrite_names(node.condition, new_names, scope, on_assign)
+        _rewrite_block(node.then_body, new_names, scope, on_assign)
         if node.else_body:
-            _mod_rewrite_block(node.else_body, top_names, scope, mod_name)
+            _rewrite_block(node.else_body, new_names, scope, on_assign)
         return
     if isinstance(node, WhileStmt):
-        _mod_rewrite(node.condition, top_names, scope, mod_name)
-        _mod_rewrite_block(node.body, top_names, scope, mod_name)
+        _rewrite_names(node.condition, new_names, scope, on_assign)
+        _rewrite_block(node.body, new_names, scope, on_assign)
         return
     if isinstance(node, ForInStmt):
-        _mod_rewrite(node.iterable, top_names, scope, mod_name)
-        _mod_rewrite_block(node.body, top_names, scope | {node.var_name}, mod_name)
+        _rewrite_names(node.iterable, new_names, scope, on_assign)
+        _rewrite_block(node.body, new_names, scope | {node.var_name}, on_assign)
         return
     if isinstance(node, Block):
-        _mod_rewrite_block(node.statements, top_names, scope, mod_name)
+        _rewrite_block(node.statements, new_names, scope, on_assign)
         return
     if isinstance(node, IndexAssign):
-        _mod_rewrite(node.obj, top_names, scope, mod_name)
-        _mod_rewrite(node.index, top_names, scope, mod_name)
-        _mod_rewrite(node.value, top_names, scope, mod_name)
+        _rewrite_names(node.obj, new_names, scope, on_assign)
+        _rewrite_names(node.index, new_names, scope, on_assign)
+        _rewrite_names(node.value, new_names, scope, on_assign)
         return
     if isinstance(node, DotAssign):
-        _mod_rewrite(node.obj, top_names, scope, mod_name)
-        _mod_rewrite(node.value, top_names, scope, mod_name)
+        _rewrite_names(node.obj, new_names, scope, on_assign)
+        _rewrite_names(node.value, new_names, scope, on_assign)
         return
     # Literals — nothing to do
 
 
 def _rename_module(stmts: list, mod_name: str) -> list:
-    top_names = _collect_top_names(stmts)
+    new_names = {n: f"__mod_{mod_name}__{n}" for n in _collect_top_names(stmts)}
+
+    def rename_target(node):
+        node.name = new_names[node.name]
+
     for s in stmts:
         if isinstance(s, FnDecl):
             s.name = _mangle_top_name(mod_name, s.name)
-            _mod_rewrite_block(s.body, top_names, set(s.params), mod_name)
+            _rewrite_block(s.body, new_names, set(s.params), rename_target)
         elif isinstance(s, Assignment):
             s.name = _mangle_top_name(mod_name, s.name)
-            _mod_rewrite(s.expr, top_names, set(), mod_name)
+            _rewrite_names(s.expr, new_names, set(), rename_target)
     return stmts
 
 
@@ -2746,55 +2753,6 @@ def _walk_types(node, view, seen):
         _walk_types(v, view, seen)
 
 
-def _binder_names(node):
-    """Names a node introduces into its own scope (for shadow tracking)."""
-    if isinstance(node, Assignment) and node.is_decl:
-        return [node.name]
-    if isinstance(node, (FnDecl, ArrowFn)):
-        return list(node.params or [])
-    if isinstance(node, (MatchArm, MatchExprArm)) and node.name:
-        return [node.name]
-    if isinstance(node, ForInStmt):
-        return [node.var_name]
-    return []
-
-
-def _bind_rewrite(node, bindmap, scope, errors, label):
-    """Rewrite bare Identifier reads of destructured imports to their
-    mangled targets, respecting local shadowing; reject writes."""
-    if node is None or isinstance(node, (str, int, float, bool)):
-        return
-    if isinstance(node, list):
-        for x in node:
-            _bind_rewrite(x, bindmap, scope, errors, label)
-        return
-    if isinstance(node, Assignment):
-        if node.name in bindmap and node.name not in scope and not node.is_decl:
-            errors.append(f"{label}:{node.line}:{node.col}: "
-                          f"import error: cannot assign to imported '{node.name}'")
-    if isinstance(node, DotExpr):
-        # Namespace heads stay; only recurse below them.
-        _bind_rewrite(node.obj, bindmap, scope, errors, label)
-        return
-    inner = scope | set(_binder_names(node))
-    for owner, fname, v in _ast_children(node):
-        if isinstance(v, Identifier) and v.name in bindmap and v.name not in inner:
-            setattr(owner, fname, Identifier(name=bindmap[v.name]))
-        elif isinstance(v, list):
-            sub = list(inner)
-            block = []
-            for i, x in enumerate(v):
-                if isinstance(x, Identifier) and x.name in bindmap                         and x.name not in set(sub):
-                    v[i] = Identifier(name=bindmap[x.name])
-                else:
-                    _bind_rewrite(x, bindmap, set(sub), errors, label)
-                for b in _binder_names(x):
-                    sub.append(b)
-                block.append(x)
-        else:
-            _bind_rewrite(v, bindmap, inner, errors, label)
-
-
 def _collect_ns_refs(node, acc, seen):
     """Collect (namespace, field) for every DotExpr whose head is a bare
     Identifier — validated against module export sets before mangling."""
@@ -2921,6 +2879,7 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
         imported_types = {}
         bindmap = {}
         bind_src = {}
+        file_errors = []
         for (rp, ns, items, iline, icol) in edges:
             if rp is None:
                 continue
@@ -2933,17 +2892,17 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
                 is_val = orig in rec["values"]
                 is_typ = orig in rec["types"]
                 if not is_val and not is_typ:
-                    errors.append(f"{label}:{iline}:{icol}: import error: "
-                                  f"'{orig}' not found in module {rec['label']}")
+                    file_errors.append(f"{label}:{iline}:{icol}: import error: "
+                                       f"'{orig}' not found in module {rec['label']}")
                     continue
                 key = (rp, orig)
                 if bound in bind_src and bind_src[bound] != key:
-                    errors.append(f"{label}:{iline}:{icol}: import error: "
-                                  f"'{bound}' already imported from {records[bind_src[bound][0]]['label']}")
+                    file_errors.append(f"{label}:{iline}:{icol}: import error: "
+                                       f"'{bound}' already imported from {records[bind_src[bound][0]]['label']}")
                     continue
                 if bound in own_decls or bound in types:
-                    errors.append(f"{label}:{iline}:{icol}: import error: "
-                                  f"'{bound}' collides with a declaration in this file")
+                    file_errors.append(f"{label}:{iline}:{icol}: import error: "
+                                       f"'{bound}' collides with a declaration in this file")
                     continue
                 bind_src[bound] = key
                 if is_typ:
@@ -2954,8 +2913,18 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
                          views_by_label, shared_memo)
         views_by_label[label] = view
         pending_walks.append((stmts_list, view))
+        pending_refs.append((label, stmts_list, bindmap, edges, ns_tables, file_errors))
+
+    def file_refs(label, stmts_list, bindmap, edges, ns_tables, file_errors):
+        """Runs once the types of every file have resolved: by then an
+        arm's pattern fields are known, and they can hide an import. A
+        file's import errors stay together, after those of file_pass."""
+        def reject_assign(node):
+            file_errors.append(f"{label}:{node.line}:{node.col}: "
+                               f"import error: cannot assign to imported '{node.name}'")
+
         if bindmap:
-            _bind_rewrite(stmts_list, bindmap, set(), errors, label)
+            _rewrite_block(stmts_list, bindmap, set(), reject_assign)
         # Namespace member validation (values or types both count as found).
         refs = []
         _collect_ns_refs(stmts_list, refs, set())
@@ -2970,12 +2939,14 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
                     break
             rec = records.get(rp)
             if rec and field not in rec["values"] and field not in rec["types"]:
-                errors.append(f"{label}: import error: "
-                              f"'{field}' not found in module {rec['label']}")
+                file_errors.append(f"{label}: import error: "
+                                   f"'{field}' not found in module {rec['label']}")
+        errors.extend(file_errors)
 
     views_by_label = {}
     shared_memo = {}
     pending_walks = []
+    pending_refs = []
     for rp, rec in records.items():
         file_pass(rec["label"], rec["stmts"], rec["types"], rec["edges"],
                   rec["values"])
@@ -2983,6 +2954,8 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
               _collect_top_names(filtered_main))
     for _wstmts, _wview in pending_walks:
         _walk_types(_wstmts, _wview, set())
+    for _refs in pending_refs:
+        file_refs(*_refs)
     for rp, rec in records.items():
         _check_type_uses(rec["uses"], rec["types"], views_by_label[rec["label"]])
     _check_type_uses(main_uses or [], main_types, views_by_label[main_path])
