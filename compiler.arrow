@@ -8643,9 +8643,10 @@ fn ir_emit_stmt(b, stmt): int {
         //                                     it shouldn't happen here.)
         //
         // At the top-level synthetic frame (__main_logic), top-level vars
-        // ARE the globals, so both forms route to @g_x.
+        // ARE the globals, so both forms route to @g_x — unless a match
+        // arm has given the name a local slot for the arm's body.
         var is_top_level <- (b.func.name = "__main_logic");
-        if (is_top_level && is_global(stmt.name)) {
+        if (is_top_level && is_global(stmt.name) && !ir_has_local_slot(b, stmt.name)) {
             ir_push_inst(b.cur_block, ii_store(v, ir_reg("@g_" + stmt.name, T.mk_int())));
         } else {
             if (stmt.is_decl) {

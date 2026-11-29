@@ -1,0 +1,78 @@
+// EXPECT: ok
+//OUT: 4
+//OUT: 100
+//OUT: 3
+//OUT: 100
+//OUT: ab
+//OUT: 7
+//OUT: {side: 9}
+//OUT: 10
+//OUT: a!
+//OUT: 20
+//OUT: 12
+//OUT: 12
+//OUT: 4
+//OUT: 4
+
+// An assignment to an arm's binder writes the binder, outside a function
+// as inside one: the matched variable and a global of the binder's name
+// keep their values.
+var n <- 100;
+fn global_n(): int { return n; }
+
+var v: int | str <- 3;
+match (v) {
+    n: int => { n <- n + 1; print(n); print(global_n()); }
+    s: str => { print(0); }
+}
+print(v);
+print(n);
+
+var w: int | str <- "a";
+match (w) {
+    k: int => { print(0); }
+    s: str => { s <- s + "b"; print(s); }
+}
+
+type Sq <- {side: int};
+type No <- {why: str};
+var q: Sq | No <- {side: 5};
+match (q) {
+    s: Sq => { s.side <- 9; s <- {side: 7}; print(s.side); }
+    e: No => { print(0); }
+}
+print(q);
+
+var xs: [int | str] <- [1, "a", 2];
+for (x in xs) {
+    match (x) {
+        i: int => { i <- i * 10; print(i); }
+        t: str => { t <- t + "!"; print(t); }
+    }
+}
+
+match (v) {
+    a: int => {
+        match (q) {
+            b: Sq => { a <- a + b.side; print(a); }
+            c: No => { print(0); }
+        }
+        print(a);
+    }
+    s: str => { print(0); }
+}
+
+// Without a binder, the arm reads back what it assigns to the matched variable.
+match (v) {
+    int => { v <- v + 1; print(v); }
+    str => { print(0); }
+}
+
+fn inside(u: int | str): int {
+    match (u) {
+        n: int => { n <- n + 1; return n; }
+        s: str => { return 0; }
+    }
+    return 0;
+}
+print(inside(3));
