@@ -1,0 +1,127 @@
+// EXPECT: ok
+//OUT: 4
+//OUT: a!
+//OUT: 4
+//OUT: 14
+//OUT: 14
+//OUT: 3
+//OUT: 4
+//OUT: 4
+//OUT: 4
+//OUT: 10
+//OUT: -1
+//OUT: 20
+//OUT: 8
+//OUT: 3
+//OUT: 2
+//OUT: 4
+//OUT: 3
+//OUT: 7
+//OUT: 13
+//OUT: 10
+
+// An arrow fn reads and assigns the names of the match arm it is written
+// in — the binder, the matched variable, a pattern field — and shares
+// them with the arm.
+type Sq <- {side: int};
+type No <- {why: str};
+fn apply(g: () => int): int { return g(); }
+
+fn reads(v: int | str) {
+    match (v) {
+        n: int => { var get <- () => n + 1; print(get()); }
+        s: str => { var get <- () => s + "!"; print(get()); }
+    }
+}
+reads(3);
+reads("a");
+
+fn shares(v: int | str) {
+    match (v) {
+        n: int => {
+            var bump <- () => { n <- n + 1; return n; };
+            var get <- () => n;
+            print(bump());
+            n <- n + 10;
+            print(get());
+            print(n);
+        }
+        s: str => { print(0); }
+    }
+    print(v);
+}
+shares(3);
+
+fn make(v: int | str): () => int {
+    match (v) {
+        n: int => { return () => n + 1; }
+        s: str => { return () => str_len(s); }
+    }
+    return () => 0;
+}
+var first <- make(3);
+var second <- make("abcd");
+print(first());
+print(second());
+print(first());
+
+// Each pass through an arm has its own binder.
+fn each_its_own(xs: [int | str]): [() => int] {
+    var fns: [() => int] <- [];
+    for (x in xs) {
+        match (x) {
+            n: int => { var g: () => int <- () => n * 10; push(fns, g); }
+            s: str => { var g: () => int <- () => 0 - 1; push(fns, g); }
+        }
+    }
+    return fns;
+}
+var mixed: [int | str] <- [1, "a", 2];
+var made <- each_its_own(mixed);
+for (g in made) { print(g()); }
+
+fn in_expression(q: Sq | No, v: int | str): int {
+    return match (v) {
+        n: int => match (q) { Sq => apply(() => side + n), No => apply(() => n) },
+        s: str => apply(() => str_len(s))
+    };
+}
+print(in_expression({side: 5}, 3));
+print(in_expression({why: "x"}, 3));
+print(in_expression({why: "x"}, "ab"));
+
+fn without_binder(v: int | str): int {
+    match (v) {
+        int => { var get <- () => v + 1; return get(); }
+        str => { var get <- () => str_len(v); return get(); }
+    }
+    return 0;
+}
+print(without_binder(3));
+print(without_binder("abc"));
+
+fn nested(v: int | str, w: int | str) {
+    match (v) {
+        n: int => {
+            match (w) {
+                m: int => { var outer <- () => { var inner <- () => n + m; return inner(); }; print(outer()); }
+                s: str => { print(0); }
+            }
+        }
+        s: str => { print(0); }
+    }
+}
+nested(3, 4);
+
+// Outside a function.
+var top: int | str <- 3;
+match (top) {
+    n: int => {
+        var get <- () => n;
+        n <- n + 10;
+        print(get());
+    }
+    s: str => { print(0); }
+}
+var square: Sq | No <- {side: 5};
+print(match (square) { s: Sq => apply(() => s.side + side), e: No => 0 });

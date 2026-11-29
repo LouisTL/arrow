@@ -2786,7 +2786,7 @@ fn arm_destructure_scope_declare(scopes, ptype) {
         while (i < len(ptype.fields)) { scope_declare(scopes, ptype.fields[i].name); i <- i + 1; }
     }
 }
-fn arm_destructure_emit_bind(b, bn, ptype) {
+fn arm_destructure_emit_bind(b, bn, ptype, arm_nodes) {
     var pre <- len(b.locals);
     var saves <- [];
     if (ptype.kind = "struct_lit") {
@@ -2797,7 +2797,6 @@ fn arm_destructure_emit_bind(b, bn, ptype) {
             var fval <- ir_emit_expr(b, dot);
             var fslot <- ir_fresh_tmp(b, "mxfd");
             ir_push_inst(b.func.blocks[0], ii_alloca(fslot, T.mk_int()));
-            ir_push_inst(b.cur_block, ii_store(fval, ir_reg(fslot, T.mk_int())));
             var swapped <- false;
             var swap_i <- 0;
             var sreg <- "";
@@ -2815,6 +2814,7 @@ fn arm_destructure_emit_bind(b, bn, ptype) {
             } else {
                 push(b.locals, {name: fnm, reg: fslot, boxed: false});
             }
+            ir_arm_store(b, fnm, fslot, fval, arm_nodes);
             var svt <- get_var_type(fnm);
             set_var_type(fnm, ptype.fields[i].type);
             push(saves, {name: fnm, swapped: swapped, swap_i: swap_i, sreg: sreg, sbox: sbox, svt: svt});
@@ -6594,6 +6594,20 @@ fn ir_has_local_slot(b, name: str): bool {
     return false;
 }
 
+// Gives a match arm's name its value for the arm. An arrow fn receives
+// the variables it captures as boxes, so the slot holds a box when an
+// arrow fn inside the arm reads or assigns the name.
+fn ir_arm_store(b, name: str, slot: str, v, arm_nodes) {
+    if (var_exists(ir_find_my_captured_locals(b, arm_nodes), name)) {
+        var box_tmp <- ir_fresh_tmp(b, "box");
+        ir_push_inst(b.cur_block, ii_box_alloc(box_tmp));
+        ir_push_inst(b.cur_block, ii_store(ir_reg(box_tmp, T.mk_int()), ir_reg(slot, T.mk_int())));
+        ir_mark_boxed(b, name);
+    }
+    ir_emit_store_to_slot(b, slot, name, v);
+    return 0;
+}
+
 // Map an Arrow BinOp comparison op to the LLVM icmp predicate suffix.
 fn ir_cmp_op(op: str): str {
     if (op = "=")  { return "eq"; }
@@ -6859,7 +6873,6 @@ fn ir_emit_expr(b, nd) {
                 ir_push_inst(b.cur_block, ii_union_payload(payload, cell));
                 var slot <- ir_fresh_tmp(b, "mxbind");
                 ir_push_inst(b.func.blocks[0], ii_alloca(slot, T.mk_int()));
-                ir_push_inst(b.cur_block, ii_store(ir_reg(payload, arm.ptype), ir_reg(slot, T.mk_int())));
                 var li <- 0;
                 var found <- false;
                 while (li < len(b.locals)) {
@@ -6876,9 +6889,11 @@ fn ir_emit_expr(b, nd) {
                     add_idx <- len(b.locals);
                     push(b.locals, {name: bn, reg: slot, boxed: false});
                 }
+                var arm_nodes <- [arm.value];
+                ir_arm_store(b, bn, slot, ir_reg(payload, arm.ptype), arm_nodes);
                 saved_vt <- get_var_type(bn);
                 set_var_type(bn, arm.ptype);
-                fld_rec <- arm_destructure_emit_bind(b, bn, arm.ptype);
+                fld_rec <- arm_destructure_emit_bind(b, bn, arm.ptype, arm_nodes);
             }
             // Coerce the arm value into the result type (3c).
             var av <- ir_coerce_slot_value(b, arm.value, R);
@@ -8797,7 +8812,6 @@ fn ir_emit_stmt(b, stmt): int {
                 ir_push_inst(b.cur_block, ii_union_payload(payload, cell));
                 var slot <- ir_fresh_tmp(b, "mbind");
                 ir_push_inst(b.func.blocks[0], ii_alloca(slot, T.mk_int()));
-                ir_push_inst(b.cur_block, ii_store(ir_reg(payload, arm.ptype), ir_reg(slot, T.mk_int())));
                 var li <- 0;
                 var found <- false;
                 while (li < len(b.locals)) {
@@ -8814,6 +8828,7 @@ fn ir_emit_stmt(b, stmt): int {
                     add_idx <- len(b.locals);
                     push(b.locals, {name: bn, reg: slot, boxed: false});
                 }
+                ir_arm_store(b, bn, slot, ir_reg(payload, arm.ptype), arm.body);
                 saved_vt <- get_var_type(bn);
                 set_var_type(bn, arm.ptype);
             }
