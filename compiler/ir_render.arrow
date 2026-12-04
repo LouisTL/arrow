@@ -319,30 +319,34 @@ fn ir_render_inst(inst): str {
 
     if (op = "array_new") {
         // operands = [elem0, elem1, ...]
-        // Layout: [len (i64), cap (i64), e0 (i64), e1 (i64), ...]
-        // Allocate cap = max(n, 4096) slots; only fill the first n.
+        // An array value is the address of a header [len, cap, slots] that
+        // never moves; slots is the address of the elements, which
+        // @arrow_push may move. The header comes from the arena and the
+        // elements from malloc, so that realloc can move them.
         var n <- len(inst.operands);
-        var cap <- n;
-        if (cap < 4096) { cap <- 4096; }
-        var total <- 2 + cap;
-        var bytes <- total * 8;
-        var s <- inst.dst + ".sz = mul i64 " + bytes + ", 1\n";
-        s <- s + "  " + inst.dst + ".p = call ptr @malloc(i64 " + bytes + ")\n";
-        s <- s + "  store i64 " + n + ", ptr " + inst.dst + ".p\n";
-        s <- s + "  " + inst.dst + ".cp = getelementptr i64, ptr " + inst.dst + ".p, i64 1\n";
-        s <- s + "  store i64 " + cap + ", ptr " + inst.dst + ".cp\n";
+        var s <- inst.dst + ".h = call ptr @arena_alloc(i64 24)\n";
+        s <- s + "  store i64 " + n + ", ptr " + inst.dst + ".h\n";
+        s <- s + "  " + inst.dst + ".cp = getelementptr i64, ptr " + inst.dst + ".h, i64 1\n";
+        s <- s + "  store i64 " + n + ", ptr " + inst.dst + ".cp\n";
+        s <- s + "  " + inst.dst + ".dp = getelementptr i64, ptr " + inst.dst + ".h, i64 2\n";
+        if (n = 0) {
+            s <- s + "  store ptr null, ptr " + inst.dst + ".dp\n";
+        } else {
+            var bytes <- n * 8;
+            s <- s + "  " + inst.dst + ".p = call ptr @malloc(i64 " + bytes + ")\n";
+            s <- s + "  store ptr " + inst.dst + ".p, ptr " + inst.dst + ".dp\n";
+        }
         var i <- 0;
         while (i < n) {
-            var slot <- i + 2;
-            s <- s + "  " + inst.dst + ".ep" + i + " = getelementptr i64, ptr " + inst.dst + ".p, i64 " + slot + "\n";
+            s <- s + "  " + inst.dst + ".ep" + i + " = getelementptr i64, ptr " + inst.dst + ".p, i64 " + i + "\n";
             s <- s + "  store i64 " + ir_render_operand(inst.operands[i]) + ", ptr " + inst.dst + ".ep" + i + "\n";
             i <- i + 1;
         }
-        s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".p to i64";
+        s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".h to i64";
         return s;
     }
     if (op = "array_len") {
-        // The array's len is the first slot. Cast i64→ptr, load i64.
+        // len is the first word of the array's header. Cast i64→ptr, load i64.
         var s <- inst.dst + ".p = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n";
         s <- s + "  " + inst.dst + " = load i64, ptr " + inst.dst + ".p";
         return s;
@@ -358,7 +362,7 @@ fn ir_render_inst(inst): str {
         return "call void @arrow_index_set(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ", i64 " + ir_render_operand(inst.operands[2]) + ")";
     }
     if (op = "array_push") {
-        // operands = [arr, val]; runtime call returns updated arr pointer (realloc may move it).
+        // operands = [arr, val]; the runtime call returns arr.
         return inst.dst + " = call i64 @arrow_push(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ")";
     }
     if (op = "array_concat") {

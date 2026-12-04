@@ -1,0 +1,67 @@
+// EXPECT: ok
+//OUT: 0: 0/0 1/1 3/6 3/6 4/26 held 0/0 field 1/1
+//OUT: 4000: 177/197266 5/2894 684/741715 3/1355 17/29123 held 17/29123 field 684/741715
+//OUT: 8000: 0/0 48/70863 3/1295 30/53325 30/53325 held 30/53325 field 30/53325
+//OUT: 12000: 6/3557 98/211137 133/277341 0/0 136/291537 held 98/211137 field 6/3557
+//OUT: 16000: 1/741 136/329423 136/329423 114/227560 136/329423 held 2/1405 field 114/227560
+//OUT: 20000: 559/1628334 5/22096 1/588 555/1610404 0/0 held 5/22096 field 287/835108
+
+// Many random pushes, pops, stores, `+` and reassignments over arrays that
+// several names share: the slots of an enclosing array, a variable and a
+// struct field.
+
+var seed <- 12345;
+fn rnd(n: int): int {
+    seed <- (seed * 1103515245 + 12345) % 2147483648;
+    return (seed / 65536) % n;
+}
+fn total(xs: [int]): int {
+    var t <- 0;
+    for (x in xs) { t <- t + x; }
+    return t;
+}
+fn empty(): [int] { var e: [int] <- []; return e; }
+fn add(xs: [int], v: int) { push(xs, v); }
+
+var arrs: [[int]] <- [empty(), [1], [1, 2, 3], empty(), [5, 6, 7, 8]];
+var held: [int] <- arrs[0];
+var holder <- {items: arrs[1]};
+
+fn report(step: int) {
+    var line <- "" + step + ":";
+    for (xs in arrs) { line <- line + " " + len(xs) + "/" + total(xs); }
+    print(line + " held " + len(held) + "/" + total(held) + " field " + len(holder.items) + "/" + total(holder.items));
+}
+
+var step <- 0;
+while (step < 20000) {
+    var k <- rnd(5);
+    var op <- rnd(100);
+    if (op < 45) {
+        push(arrs[k], rnd(1000));
+    } else if (op < 55) {
+        add(arrs[k], step);
+    } else if (op < 70) {
+        if (len(arrs[k]) > 0) { var gone <- pop(arrs[k]); }
+    } else if (op < 85) {
+        if (len(arrs[k]) > 0) { arrs[k][rnd(len(arrs[k]))] <- rnd(1000); }
+    } else if (op < 88) {
+        arrs[k] <- arrs[rnd(5)];
+    } else if (op < 90) {
+        var j <- rnd(5);
+        if (len(arrs[k]) + len(arrs[j]) < 3000) { arrs[k] <- arrs[k] + arrs[j]; }
+    } else if (op < 92) {
+        arrs[k] <- empty();
+    } else if (op < 94) {
+        held <- arrs[k];
+    } else if (op < 96) {
+        holder.items <- arrs[k];
+    } else if (op < 98) {
+        push(held, rnd(1000));
+    } else {
+        push(holder.items, rnd(1000));
+    }
+    if (step % 4000 = 0) { report(step); }
+    step <- step + 1;
+}
+report(step);

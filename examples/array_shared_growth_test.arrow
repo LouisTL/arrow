@@ -1,0 +1,114 @@
+// EXPECT: ok
+//OUT: 5001
+//OUT: 42
+//OUT: 7
+//OUT: 4999
+//OUT: 5001
+//OUT: 5
+//OUT: 5001
+//OUT: 5001
+//OUT: 5000
+//OUT: 5001
+//OUT: 4999
+//OUT: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+//OUT: 8
+//OUT: 8
+//OUT: 17
+//OUT: 8
+//OUT: ["x", "y", "z"]
+//OUT: 12497542
+//OUT: 1
+//OUT: 2
+//OUT: [[1], [2, 3]]
+
+// An array is one value however many names refer to it and however much it
+// grows: a second variable, the caller's variable, a struct field, an
+// enclosing array, a captured variable and an `any` variable all see every
+// push, and a write through one name shows through the others.
+
+fn grow(xs: [int], n: int) {
+    var i <- 0;
+    while (i < n) { push(xs, i); i <- i + 1; }
+}
+
+// Two arrays grow in turn so that each of them has to move in memory.
+fn grow_both(xs: [int], ys: [int], n: int) {
+    var i <- 0;
+    while (i < n) { push(xs, i); push(ys, i + 1); i <- i + 1; }
+}
+
+var a <- [1];
+var b <- a;
+var other <- [7];
+grow_both(a, other, 5000);
+print(len(b));
+b[0] <- 42;
+print(a[0]);
+print(other[0]);
+print(b[5000]);
+
+var items <- [1];
+var holder <- {items: items};
+var spare <- [7];
+var i <- 0;
+while (i < 5000) { push(holder.items, i); push(spare, i); i <- i + 1; }
+print(len(items));
+items[0] <- 5;
+print(holder.items[0]);
+
+var inner <- [1];
+var outer <- [inner, [7]];
+i <- 0;
+while (i < 5000) { push(outer[0], i); push(outer[1], i); i <- i + 1; }
+print(len(inner));
+print(len(outer[0]));
+
+fn counter(): (int) => int {
+    var seen: [int] <- [];
+    var unseen: [int] <- [];
+    return (v) => { push(seen, v); push(unseen, v); return len(seen); };
+}
+var count <- counter();
+var last <- 0;
+i <- 0;
+while (i < 5000) { last <- count(i); i <- i + 1; }
+print(last);
+
+var typed: [int] <- [1];
+var dyn: any <- typed;
+var filler: [int] <- [7];
+grow_both(typed, filler, 5000);
+print(len(dyn));
+print(dyn[5000]);
+
+var from_empty: [int] <- [];
+var same <- from_empty;
+grow(from_empty, 9);
+print(same);
+print(pop(same));
+print(len(from_empty));
+var joined <- from_empty + same;
+push(joined, 100);
+print(len(joined));
+print(len(from_empty));
+
+var names <- keys({x: 1, y: 2});
+var also_names <- names;
+push(names, "z");
+print(also_names);
+
+var total <- 0;
+for (v in b) { total <- total + v; }
+print(total);
+
+// The array a push goes to is evaluated once.
+var calls <- 0;
+var box: {items: [int]} <- {items: [1]};
+fn get(): {items: [int]} { calls <- calls + 1; return box; }
+push(get().items, 2);
+print(calls);
+var rows: [[int]] <- [[1], [2]];
+fn pick(): int { calls <- calls + 1; return 1; }
+push(rows[pick()], 3);
+print(calls);
+print(rows);
