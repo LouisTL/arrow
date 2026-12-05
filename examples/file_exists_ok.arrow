@@ -1,8 +1,11 @@
 // EXPECT: ok
 //OUT: true
 //OUT: false
+//OUT: false
 
-// file_exists is the probe companion to read_file's missing-file trap.
-// README.md is a tracked file at the repo root, where the suite runs.
+// file_exists says whether read_file would give the text: not for a
+// missing path, not for a directory. README.md is a tracked file at the
+// repo root, where the suite runs.
 print(file_exists("README.md"));
 print(file_exists("definitely_missing_file.xyz"));
+print(file_exists("examples"));

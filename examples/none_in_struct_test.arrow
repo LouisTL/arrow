@@ -1,0 +1,25 @@
+// EXPECT: ok
+//OUT: {ok: none}
+//OUT: none
+//OUT: true
+//OUT: {v: none, w: [none, 1]}
+//OUT: [1, none]
+//OUT: true
+//OUT: {a: none, b: 1}
+
+// none inside a struct or an array prints as none and compares as none.
+
+type Ok<T> <- {ok: T};
+
+var o: Ok<none> <- {ok: none};
+print(o);
+print(o.ok);
+print(o.ok = none);
+var maybe: int | none <- none;
+var holder <- {v: maybe, w: [none, 1]};
+print(holder);
+var mixed: [int | none] <- [1, none];
+print(mixed);
+var pair <- {a: none, b: 1};
+print(pair.a = none);
+print(pair);

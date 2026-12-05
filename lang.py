@@ -1496,7 +1496,7 @@ def _builtin_check(val, want: str):
 
 _BUILTIN_RET_KINDS = {
     "len": "int", "push": "int", "pop": "any", "keys": "array",
-    "read_file": "str", "write_file": "int", "append_file": "int",
+    "read_file": "union_none", "write_file": "bool", "append_file": "bool",
     "input": "str", "exec_cmd": "int", "args": "any",
     "char_code": "int", "from_char_code": "str", "substring": "str",
     "char_at": "str", "str_len": "int", "file_exists": "bool",
@@ -2168,23 +2168,26 @@ class Interpreter:
         elif name == "read_file":
             arity(1, 1)
             path = arg(0, "str")
-            # A missing (or unopenable) file is a runtime error — same
-            # family as division by zero and out-of-bounds indexing, and
-            # byte-identical to the native @arrow_read_file trap:
-            # `Error: cannot read file: <path>` on stdout, exit 1.
-            # Probing for optional files is file_exists()'s job (the
-            # import resolver's search-path fallback uses it).
+            # none when the file cannot be read: missing, a directory, no
+            # permission.
             try:
                 # newline="": no CRLF translation on read — byte-faithful
                 # to the native fopen("rb") helper on every platform.
                 with open(path, encoding="utf-8", newline="") as f:
                     return f.read()
             except Exception:
-                raise RuntimeError_(f"cannot read file: {path}")
+                return None
 
         elif name == "file_exists":
             arity(1, 1)
-            return os.path.isfile(arg(0, "str"))
+            path = arg(0, "str")
+            # True when read_file would give the text.
+            try:
+                with open(path, "rb") as f:
+                    f.read(1)
+                return True
+            except OSError:
+                return False
 
         elif name == "write_file":
             arity(2, 2)
@@ -2194,9 +2197,10 @@ class Interpreter:
                 # newline="": \n stays \n on Windows — matches the
                 # native fopen("wb") helper byte-for-byte.
                 with open(path, "w", encoding="utf-8", newline="") as f:
-                    return f.write(content)
-            except Exception as e:
-                raise RuntimeError_(f"Error writing file: {e}")
+                    f.write(content)
+                return True
+            except Exception:
+                return False
 
         elif name == "append_file":
             arity(2, 2)
@@ -2206,9 +2210,10 @@ class Interpreter:
                 # newline="": \n stays \n on Windows — matches the
                 # native fopen("ab") helper byte-for-byte.
                 with open(path, "a", encoding="utf-8", newline="") as f:
-                    return f.write(content)
-            except Exception as e:
-                raise RuntimeError_(f"Error appending to file: {e}")
+                    f.write(content)
+                return True
+            except Exception:
+                return False
 
         elif name == "input":
             arity(0, 1)

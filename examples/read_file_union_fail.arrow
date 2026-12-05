@@ -1,0 +1,14 @@
+// EXPECT: type_fail
+//ERR: cannot use union value of type str | none as an argument to 'str_len'; narrow it to a single type first
+//ERR: type mismatch: 's' annotated as str but assigned str | none
+//ERR: type mismatch: 'k' annotated as int but assigned bool
+//ERR: cannot use union value of type str | none in arithmetic or comparison; narrow it to a single type first
+//ERR: 4 type error(s)
+
+// read_file gives str | none and write_file a bool: a use that needs the
+// text takes it from a match.
+
+var n <- str_len(read_file("a.txt"));
+var s: str <- read_file("a.txt");
+var k: int <- write_file("a.txt", "x");
+print(read_file("a.txt") + "!");

@@ -29,7 +29,9 @@ write_file("test_output.txt", "Overwritten!");
 print(read_file("test_output.txt"));
 
 // File length
-var data <- read_file("test_output.txt");
-print(len(data));
+match (read_file("test_output.txt")) {
+    data: str => { print(len(data)); }
+    missing: none => { print("missing"); }
+}
 
 print("Done!");

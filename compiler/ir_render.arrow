@@ -486,10 +486,9 @@ fn ir_render_inst(inst): str {
         return inst.dst + " = call i64 @arrow_substring(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ", i64 " + ir_render_operand(inst.operands[2]) + ")";
     }
     if (op = "read_file") {
-        // operand = path (i64 holding ptr); helper returns a ptr.
+        // operand = path (i64 holding ptr); the helper returns a str | none cell.
         var s <- inst.dst + ".p = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n";
-        s <- s + "  " + inst.dst + ".r = call ptr @arrow_read_file(ptr " + inst.dst + ".p)\n";
-        s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".r to i64";
+        s <- s + "  " + inst.dst + " = call i64 @arrow_read_file(ptr " + inst.dst + ".p)";
         return s;
     }
     if (op = "file_exists") {

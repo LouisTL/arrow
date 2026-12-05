@@ -1,0 +1,23 @@
+// Arrow Lang — std/fs
+//
+// Files. A failure comes back in the result; nothing here stops the
+// program.
+
+import "result" {Result};
+
+fn read(path: str): Result<str> {
+    return match (read_file(path)) {
+        text: str => {ok: text},
+        missing: none => {err: "cannot read file: " + path}
+    };
+}
+
+fn write(path: str, text: str): Result<none> {
+    if (write_file(path, text)) { return {ok: none}; }
+    return {err: "cannot write file: " + path};
+}
+
+fn append(path: str, text: str): Result<none> {
+    if (append_file(path, text)) { return {ok: none}; }
+    return {err: "cannot write file: " + path};
+}

@@ -1,0 +1,25 @@
+// Arrow Lang — std/result
+//
+// What a function that can fail gives back: the value, or the reason
+// there is none.
+
+type Ok<T> <- {ok: T};
+type Err <- {err: str};
+type Result<T> <- Ok<T> | Err;
+
+fn is_ok<T>(r: Result<T>): bool {
+    return match (r) { Ok<T> => true, Err => false };
+}
+
+fn unwrap_or<T>(r: Result<T>, fallback: T): T {
+    return match (r) { v: Ok<T> => v.ok, Err => fallback };
+}
+
+fn map<T, U>(r: Result<T>, f: (T) => U): Result<U> {
+    return match (r) { v: Ok<T> => {ok: f(v.ok)}, e: Err => e };
+}
+
+fn and_then<T, U>(r: Result<T>, f: (T) => Result<U>): Result<U> {
+    match (r) { v: Ok<T> => { return f(v.ok); } Err => { } }
+    return r;
+}

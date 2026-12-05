@@ -1,0 +1,70 @@
+// EXPECT: ok
+//OUT: 7
+//OUT: not a digit: x
+//OUT: true
+//OUT: false
+//OUT: 7
+//OUT: 0
+//OUT: {ok: 40}
+//OUT: {err: "not a digit: x"}
+//OUT: {ok: 4}
+//OUT: {err: "odd"}
+//OUT: {err: "not a digit: x"}
+//OUT: true
+//OUT: -1
+//OUT: ok 5
+//OUT: err not a digit: x
+//OUT: not a result
+//OUT: {ok: 9}
+//OUT: {err: "made by hand"}
+//OUT: ok 1
+//OUT: err not a digit: x
+
+// std/result: a Result is matched or handed to the helpers; code without
+// annotations passes one along, matches it and hands it back.
+
+import "std/result" {Result, Ok, Err, is_ok, unwrap_or, map, and_then};
+import "std/result" as res;
+
+fn parse_digit(s: str): Result<int> {
+    if (str_len(s) != 1) { return {err: "not one character: " + s}; }
+    var code <- char_code(s);
+    if (code < 48 || code > 57) { return {err: "not a digit: " + s}; }
+    return {ok: code - 48};
+}
+fn half(n: int): Result<int> {
+    if (n % 2 != 0) { return {err: "odd"}; }
+    return {ok: n / 2};
+}
+fn pass(v) { return v; }
+fn describe(r): str {
+    match (r) { v: Ok<int> => { return "ok " + v.ok; } e: Err => { return "err " + e.err; } }
+    return "not a result";
+}
+
+match (parse_digit("7")) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+var bad <- parse_digit("x");
+match (bad) { Ok<int> => { print(ok); } Err => { print(err); } }
+print(is_ok(parse_digit("7")));
+print(is_ok(bad));
+print(unwrap_or(parse_digit("7"), 0));
+print(unwrap_or(bad, 0));
+print(map(parse_digit("4"), (n) => n * 10));
+print(map(bad, (n) => n * 10));
+print(and_then(parse_digit("8"), half));
+print(and_then(parse_digit("7"), half));
+print(and_then(bad, half));
+
+print(is_ok(pass(parse_digit("3"))));
+print(unwrap_or(pass(bad), -1));
+print(describe(parse_digit("5")));
+print(describe(pass(bad)));
+print(describe("text"));
+var kept: Result<int> <- pass(parse_digit("9"));
+print(kept);
+var named: res.Result<int> <- pass({err: "made by hand"});
+print(named);
+var all <- [];
+push(all, parse_digit("1"));
+push(all, bad);
+for (r in all) { print(describe(r)); }

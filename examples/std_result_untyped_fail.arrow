@@ -1,0 +1,13 @@
+// EXPECT: runtime_fail
+//OUT: true
+//ERR: Error: struct fits no member of the union
+
+// A value that is not a Result stops the program where one is expected,
+// also when untyped code hands it over.
+
+import "std/result" {Result, Ok, Err, is_ok};
+
+fn pass(v) { return v; }
+print(is_ok(pass({ok: 1})));
+print(is_ok(pass({ok: 1, err: "both"})));
+print("unreachable");

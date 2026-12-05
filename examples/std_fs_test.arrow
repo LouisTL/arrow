@@ -1,0 +1,44 @@
+// EXPECT: ok
+//OUT: {ok: none}
+//OUT: {ok: none}
+//OUT: one
+//OUT: two
+//OUT: true
+//OUT: {err: "cannot read file: definitely_missing_file.xyz"}
+//OUT: {err: "cannot read file: examples"}
+//OUT: {err: "cannot write file: definitely_missing_dir/out.txt"}
+//OUT: {err: "cannot write file: definitely_missing_dir/out.txt"}
+//OUT: {err: "cannot write file: examples"}
+//OUT: nothing
+//OUT: none
+//OUT: none
+//OUT: true
+//OUT: false
+//OUT: false
+//OUT: true
+//OUT: false
+
+// std/fs: read, write and append give a Result; the builtins under them
+// give none or false. A missing path and a directory are failures.
+
+import "std/result" {Result, Ok, Err, is_ok, unwrap_or};
+import "std/fs" as fs;
+
+print(fs.write("test_output.txt", "one\n"));
+print(fs.append("test_output.txt", "two"));
+match (fs.read("test_output.txt")) { v: Ok<str> => { print(v.ok); } e: Err => { print(e.err); } }
+print(is_ok(fs.read("examples/std_fs_test.arrow")));
+print(fs.read("definitely_missing_file.xyz"));
+print(fs.read("examples"));
+print(fs.write("definitely_missing_dir/out.txt", "x"));
+print(fs.append("definitely_missing_dir/out.txt", "x"));
+print(fs.write("examples", "x"));
+print(unwrap_or(fs.read("definitely_missing_file.xyz"), "nothing"));
+
+print(read_file("definitely_missing_file.xyz"));
+print(read_file("examples"));
+print(write_file("test_output.txt", ""));
+print(read_file("test_output.txt") = none);
+print(append_file("definitely_missing_dir/out.txt", "x"));
+print(file_exists("test_output.txt"));
+print(file_exists("examples"));

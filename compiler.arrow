@@ -2228,6 +2228,11 @@ fn cv_expr(nd, work, vars: [str]) {
 // Returns {reg, type} where type is "int" or "str"
 
 // Check if an AST expression node is known to be a string
+// What read_file gives: the text, or none when the file cannot be read.
+fn read_file_type() {
+    return T.mk_union(T.union_normalize([T.mk_str(), {kind: "none"}]));
+}
+
 fn is_str_expr(nd): bool {
     if (nd.node = "StringLit") { return true; }
     // Note: DotExpr used to return true here as a blanket heuristic ("struct fields
@@ -2249,7 +2254,6 @@ fn is_str_expr(nd): bool {
             if (nm = "from_char_code") { return true; }
             if (nm = "substring") { return true; }
             if (nm = "input") { return true; }
-            if (nm = "read_file") { return true; }
         }
     }
     return false;
@@ -2607,10 +2611,10 @@ fn typeof_expr(nd): any {
             if (nm = "from_char_code") { return T.mk_str(); }
             if (nm = "substring") { return T.mk_str(); }
             if (nm = "input") { return T.mk_str(); }
-            if (nm = "read_file") { return T.mk_str(); }
+            if (nm = "read_file") { return read_file_type(); }
             if (nm = "file_exists") { return T.mk_bool(); }
-            if (nm = "write_file") { return T.mk_int(); }
-            if (nm = "append_file") { return T.mk_int(); }
+            if (nm = "write_file") { return T.mk_bool(); }
+            if (nm = "append_file") { return T.mk_bool(); }
             if (nm = "exec_cmd") { return T.mk_int(); }
             if (nm = "exit") { return {kind: "none"}; }
             if (nm = "int") { return T.mk_int(); }
@@ -4833,7 +4837,6 @@ fn emit_trap_helpers() {
     emit("@.rt.oob = private constant [47 x i8] c\"Error: Index %lld out of bounds (length %lld)\\0A\\00\"");
     emit("@.rt.div0 = private constant [25 x i8] c\"Error: Division by zero\\0A\\00\"");
     emit("@.rt.mod0 = private constant [23 x i8] c\"Error: Modulo by zero\\0A\\00\"");
-    emit("@.rt.rdfail = private constant [29 x i8] c\"Error: cannot read file: %s\\0A\\00\"");
     emit("define i64 @arrow_index_get(i64 %arr.i, i64 %idx) {");
     emit("entry:");
     emit("  %h = inttoptr i64 %arr.i to ptr");
@@ -5651,52 +5654,75 @@ fn emit_strcat_helper() {
 // ── Emit read_file helper ───────────────
 
 fn emit_read_file_helper() {
-    emit("define ptr @arrow_read_file(ptr %path) {");
+    // The result is a str | none cell: none when the file does not open or
+    // its first read fails, as a directory's does on the systems that open
+    // one.
+    emit("define i64 @arrow_read_file(ptr %path) {");
     emit("entry:");
+    emit("  %probe = alloca i8");
+    emit("  %cell = call ptr @arena_alloc(i64 16)");
+    emit("  %payload = getelementptr i64, ptr %cell, i64 1");
     emit("  %fp = call ptr @fopen(ptr %path, ptr @.str.rb)");
     emit("  %fpv = ptrtoint ptr %fp to i64");
     emit("  %is_null = icmp eq i64 %fpv, 0");
-    emit("  br i1 %is_null, label %fail, label %ok");
-    // Missing/unopenable file: trap — `Error: cannot read file: <path>`,
-    // exit 1 — same family as OOB and div-by-zero. Probing for optional
-    // files is file_exists()'s job (the import resolver uses it).
-    emit("fail:");
-    emit("  call i32 (ptr, ...) @printf(ptr @.rt.rdfail, ptr %path)");
-    emit("  call void @exit(i32 1)");
-    emit("  unreachable");
-    emit("ok:");
+    emit("  br i1 %is_null, label %none, label %opened");
+    emit("opened:");
+    emit("  call i64 @fread(ptr %probe, i64 1, i64 1, ptr %fp)");
+    emit("  %err = call i32 @ferror(ptr %fp)");
+    emit("  %unreadable = icmp ne i32 %err, 0");
+    emit("  br i1 %unreadable, label %closed, label %sized");
+    emit("sized:");
     emit("  call i32 @fseek(ptr %fp, i64 0, i32 2)");
     emit("  %size = call i64 @ftell(ptr %fp)");
+    emit("  %unsized = icmp slt i64 %size, 0");
+    emit("  br i1 %unsized, label %closed, label %read");
+    emit("read:");
     emit("  call i32 @fseek(ptr %fp, i64 0, i32 0)");
     emit("  %bufsz = add i64 %size, 1");
     emit("  %buf = call ptr @malloc(i64 %bufsz)");
-    emit("  call i64 @fread(ptr %buf, i64 1, i64 %size, ptr %fp)");
-    emit("  %endp = getelementptr i8, ptr %buf, i64 %size");
+    emit("  %got = call i64 @fread(ptr %buf, i64 1, i64 %size, ptr %fp)");
+    emit("  %endp = getelementptr i8, ptr %buf, i64 %got");
     emit("  store i8 0, ptr %endp");
     emit("  call i32 @fclose(ptr %fp)");
-    emit("  ret ptr %buf");
+    emit("  %bufv = ptrtoint ptr %buf to i64");
+    emit("  store i64 3, ptr %cell");
+    emit("  store i64 %bufv, ptr %payload");
+    emit("  br label %done");
+    emit("closed:");
+    emit("  call i32 @fclose(ptr %fp)");
+    emit("  br label %none");
+    emit("none:");
+    emit("  store i64 9, ptr %cell");
+    emit("  store i64 0, ptr %payload");
+    emit("  br label %done");
+    emit("done:");
+    emit("  %cellv = ptrtoint ptr %cell to i64");
+    emit("  ret i64 %cellv");
     emit("}");
     emit("");
 }
 
 // ── Emit file_exists helper ─────────────
 //
-// Probe companion to read_file's trap semantics: 1 if fopen("rb")
-// succeeds (then closed), else 0. Corner: on Linux fopen("rb") on a
-// directory succeeds, where the interpreter's os.path.isfile is false
-// — documented deviation, not worth an extra syscall dance.
+// 1 when read_file would give the text: the file opens for reading and
+// its first read does not fail.
 
 fn emit_file_exists_helper() {
     emit("define i64 @arrow_file_exists(i64 %path.i) {");
     emit("entry:");
+    emit("  %probe = alloca i8");
     emit("  %path = inttoptr i64 %path.i to ptr");
     emit("  %fp = call ptr @fopen(ptr %path, ptr @.str.rb)");
     emit("  %fpv = ptrtoint ptr %fp to i64");
     emit("  %is_null = icmp eq i64 %fpv, 0");
-    emit("  br i1 %is_null, label %no, label %yes");
-    emit("yes:");
+    emit("  br i1 %is_null, label %no, label %opened");
+    emit("opened:");
+    emit("  call i64 @fread(ptr %probe, i64 1, i64 1, ptr %fp)");
+    emit("  %err = call i32 @ferror(ptr %fp)");
     emit("  call i32 @fclose(ptr %fp)");
-    emit("  ret i64 1");
+    emit("  %readable = icmp eq i32 %err, 0");
+    emit("  %r = zext i1 %readable to i64");
+    emit("  ret i64 %r");
     emit("no:");
     emit("  ret i64 0");
     emit("}");
@@ -5717,8 +5743,12 @@ fn emit_write_file_helper() {
     emit("ok:");
     emit("  %slen = call i64 @strlen(ptr %content)");
     emit("  %written = call i64 @fwrite(ptr %content, i64 1, i64 %slen, ptr %fp)");
-    emit("  call i32 @fclose(ptr %fp)");
-    emit("  ret i64 %written");
+    emit("  %shut = call i32 @fclose(ptr %fp)");
+    emit("  %all = icmp eq i64 %written, %slen");
+    emit("  %flushed = icmp eq i32 %shut, 0");
+    emit("  %done = and i1 %all, %flushed");
+    emit("  %r = zext i1 %done to i64");
+    emit("  ret i64 %r");
     emit("}");
     emit("");
 }
@@ -5735,8 +5765,12 @@ fn emit_append_file_helper() {
     emit("ok:");
     emit("  %slen = call i64 @strlen(ptr %content)");
     emit("  %written = call i64 @fwrite(ptr %content, i64 1, i64 %slen, ptr %fp)");
-    emit("  call i32 @fclose(ptr %fp)");
-    emit("  ret i64 %written");
+    emit("  %shut = call i32 @fclose(ptr %fp)");
+    emit("  %all = icmp eq i64 %written, %slen");
+    emit("  %flushed = icmp eq i32 %shut, 0");
+    emit("  %done = and i1 %all, %flushed");
+    emit("  %r = zext i1 %done to i64");
+    emit("  ret i64 %r");
     emit("}");
     emit("");
 }
@@ -6095,6 +6129,15 @@ fn emit_input_helper() {
 //  MAIN — Read, lex, parse, compile, write, run clang
 // ═══════════════════════════════════════════
 
+// The text of a file, "" when it cannot be read.
+fn read_text(path: str): str {
+    match (read_file(path)) {
+        text: str => { return text; }
+        missing: none => { return ""; }
+    }
+    return "";
+}
+
 // Detect platform: try "cmd /c exit 0" which only works on Windows; otherwise
 // check whether `uname -s` reports Darwin to identify macOS (which has its own
 // stdio symbol naming — __stdinp instead of stdin).
@@ -6109,13 +6152,7 @@ if (rc_detect = 0) {
     // Probe for macOS via uname; redirect output to a temp file so we don't
     // pollute stdout, then read it back.
     exec_cmd("uname -s > /tmp/.arrow_uname 2>/dev/null");
-    // read_file traps on a missing file, so guard the probe: if the shell
-    // redirect could not create the file (e.g. unwritable /tmp), fall
-    // through with "" exactly as the old empty-read contract did.
-    var uname_out <- "";
-    if (file_exists("/tmp/.arrow_uname")) {
-        uname_out <- read_file("/tmp/.arrow_uname");
-    }
+    var uname_out <- read_text("/tmp/.arrow_uname");
     if (str_len(uname_out) >= 6) {
         if (substring(uname_out, 0, 6) = "Darwin") {
             is_mac[0] <- 1;
@@ -6438,10 +6475,10 @@ fn ii_from_char_code(dst: str, n)   { return ir_inst("from_char_code", dst, T.mk
 fn ii_substring(dst: str, s: Val, st, ed) { return ir_inst("substring", dst, T.mk_str(), [s, st, ed], false); }
 
 // IO ops — each calls into the corresponding arrow_* runtime helper.
-fn ii_read_file(dst: str, path: Val)     { return ir_inst("read_file",   dst, T.mk_str(), [path], false); }
+fn ii_read_file(dst: str, path: Val)     { return ir_inst("read_file",   dst, read_file_type(), [path], false); }
 fn ii_file_exists(dst: str, path: Val)   { return ir_inst("file_exists", dst, T.mk_bool(), [path], false); }
-fn ii_write_file(dst: str, p: Val, c: Val)    { return ir_inst("write_file",  dst, T.mk_int(), [p, c], false); }
-fn ii_append_file(dst: str, p: Val, c: Val)   { return ir_inst("append_file", dst, T.mk_int(), [p, c], false); }
+fn ii_write_file(dst: str, p: Val, c: Val)    { return ir_inst("write_file",  dst, T.mk_bool(), [p, c], false); }
+fn ii_append_file(dst: str, p: Val, c: Val)   { return ir_inst("append_file", dst, T.mk_bool(), [p, c], false); }
 fn ii_exec_cmd(dst: str, c: Val)         { return ir_inst("exec_cmd",    dst, T.mk_int(), [c], false); }
 fn ii_input(dst: str)               { return ir_inst("input",       dst, T.mk_str(), [],   false); }
 fn ii_input_with_prompt(dst: str, p) { return ir_inst("input",       dst, T.mk_str(), [p],  false); }
@@ -7274,7 +7311,7 @@ fn ir_emit_expr(b, nd) {
             var arg <- ir_emit_arg_want(b, nd.args[0], 3);
             var tmp <- ir_fresh_tmp(b, "rf");
             ir_push_inst(b.cur_block, ii_read_file(tmp, arg));
-            return ir_reg(tmp, T.mk_str());
+            return ir_reg(tmp, read_file_type());
         }
         if (nm = "file_exists") {
             var arg <- ir_emit_arg_want(b, nd.args[0], 3);
@@ -7287,14 +7324,14 @@ fn ir_emit_expr(b, nd) {
             var carg <- ir_emit_arg_want(b, nd.args[1], 3);
             var tmp <- ir_fresh_tmp(b, "wf");
             ir_push_inst(b.cur_block, ii_write_file(tmp, parg, carg));
-            return ir_reg(tmp, T.mk_int());
+            return ir_reg(tmp, T.mk_bool());
         }
         if (nm = "append_file") {
             var parg <- ir_emit_arg_want(b, nd.args[0], 3);
             var carg <- ir_emit_arg_want(b, nd.args[1], 3);
             var tmp <- ir_fresh_tmp(b, "af");
             ir_push_inst(b.cur_block, ii_append_file(tmp, parg, carg));
-            return ir_reg(tmp, T.mk_int());
+            return ir_reg(tmp, T.mk_bool());
         }
         if (nm = "exec_cmd") {
             var arg <- ir_emit_arg_want(b, nd.args[0], 3);
@@ -7475,7 +7512,7 @@ fn ir_emit_expr(b, nd) {
         if (dft.kind = "any") {
             return ir_reg(tmp, T.mk_any());
         }
-        if (dft.kind = "int" || dft.kind = "str" || dft.kind = "bool" || dft.kind = "float" || dft.kind = "array" || dft.kind = "struct" || dft.kind = "struct_lit" || dft.kind = "fn") {
+        if (dft.kind = "int" || dft.kind = "str" || dft.kind = "bool" || dft.kind = "float" || dft.kind = "array" || dft.kind = "struct" || dft.kind = "struct_lit" || dft.kind = "fn" || dft.kind = "none") {
             var dcheck <- ir_unwrap_any_checked(b, ir_reg(tmp, T.mk_any()), T.mk_any(), any_want_of(dft));
             return ir_reg(dcheck.name, dft);
         }
@@ -8161,6 +8198,10 @@ fn ir_emit_lit(b, text: str): int {
 }
 
 fn ir_emit_format_value(b, val, t, top_level: bool): int {
+    if (t.kind = "none" && !top_level) {
+        ir_emit_lit(b, "none");
+        return 0;
+    }
     if (t.kind = "none") {
         var nsid <- ir_mod_add_str(b.mod, "none");
         var nptr <- ir_fresh_tmp(b, "pn");
@@ -9765,6 +9806,7 @@ fn llvm_emit_preamble() {
     emit("declare i64 @fwrite(ptr, i64, i64, ptr)");
     emit("declare i32 @fseek(ptr, i64, i32)");
     emit("declare i64 @ftell(ptr)");
+    emit("declare i32 @ferror(ptr)");
     emit("declare ptr @fgets(ptr, i32, ptr)");
     if (is_win[0] = 1) {
         emit("declare ptr @__acrt_iob_func(i32)");
@@ -10306,7 +10348,14 @@ if (args() > 0) {
         }
     }
 
-    var source <- read_file(input_file);
+    var source <- "";
+    match (read_file(input_file)) {
+        text: str => { source <- text; }
+        missing: none => {
+            print("Error: cannot read file: " + input_file);
+            exit(1);
+        }
+    }
 
     toks <- lex.tokenize(source);
     pos[0] <- 0;
@@ -10359,8 +10408,7 @@ if (args() > 0) {
         pop(work_dirs);
 
         // Resolve the path: relative to importer first, then the directory
-        // containing the arrow executable (where std/ lives). Probe with
-        // file_exists before reading — read_file traps on missing files.
+        // containing the arrow executable (where std/ lives).
         var resolved_path <- item.path;
         if (!file_exists(resolved_path)) {
             var exe_dir <- dirname(args(-1));
@@ -10369,10 +10417,7 @@ if (args() > 0) {
                 resolved_path <- fb_path;
             }
         }
-        var sub_src <- "";
-        if (file_exists(resolved_path)) {
-            sub_src <- read_file(resolved_path);
-        }
+        var sub_src <- read_text(resolved_path);
         if (len(sub_src) > 0) {
             if (item.owner < 0) { main_edges[item.eidx].path <- resolved_path; }
             else { rec_edges[item.owner][item.eidx].path <- resolved_path; }
