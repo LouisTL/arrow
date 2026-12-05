@@ -1,6 +1,12 @@
-// EXPECT: type_fail
-//ERR: cannot store a union value into any; match it and store the member
+// EXPECT: runtime_fail
+//OUT: 5
+//ERR: Error: expected str in any, got int
+
+// A union value stored into any keeps the kind of the member it holds: a
+// use at another kind fails when the program runs.
 
 var u: int|str <- 5;
 var a: any <- u;
+print(a);
+var s: str <- a;
 print("unreachable");

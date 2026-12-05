@@ -1,0 +1,81 @@
+// EXPECT: ok
+//OUT: {ok: 1}
+//OUT: {err: "neg"}
+//OUT: x
+//OUT: x
+//OUT: {ok: 7}
+//OUT: {ok: 11}
+//OUT: {r: {ok: 12}, note: "x"}
+//OUT: 2
+//OUT: neg
+//OUT: ok
+//OUT: ok
+//OUT: err
+//OUT: [{err: "neg"}, {err: "neg"}, {ok: 5}]
+//OUT: 5
+//OUT: 9
+//OUT: [{ok: 8}, "x", {err: "neg"}]
+//OUT: C
+//OUT: s
+
+// A union value goes wherever any value goes: an untyped parameter, an
+// any variable, a type parameter, an array of any, a push. Coming back
+// into a union, it is the member it was or the member it looks like.
+
+type Ok<T> <- {ok: T};
+type Err <- {err: str};
+type Result<T> <- Ok<T> | Err;
+type A <- {a: int};
+type B <- {b: str};
+type C <- {c: bool};
+
+fn parse(n: int): Result<int> { if (n < 0) { return {err: "neg"}; } return {ok: n}; }
+fn show(x) { print(x); }
+fn same(x) { return x; }
+fn first(xs) { return xs[0]; }
+fn put(xs, v) { xs[0] <- v; }
+fn apply(f, v) { return f(v); }
+fn id<T>(x: T): T { return x; }
+fn kind_of(r: Result<int>): str {
+    match (r) { v: Ok<int> => { return "ok"; } e: Err => { return "err"; } }
+    return "?";
+}
+
+show(parse(1));
+show(parse(-1));
+var u: int | str <- "x";
+show(u);
+var a: any <- u;
+print(a);
+a <- parse(7);
+print(a);
+print(same(parse(11)));
+var held <- {r: parse(12), note: u};
+show(held);
+
+match (id(parse(2))) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+match (id(parse(-2))) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+var back: Result<int> <- id(parse(3));
+print(kind_of(back));
+print(apply(kind_of, parse(10)));
+print(apply(kind_of, parse(-10)));
+
+var rs: [Result<int>] <- [parse(4), parse(-4)];
+push(rs, parse(5));
+rs[0] <- parse(-6);
+print(rs);
+match (rs[2]) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+put(rs, parse(9));
+match (rs[0]) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+
+var anys: [any] <- [parse(8), u];
+push(anys, parse(-8));
+print(anys);
+
+var bc: B | C <- {c: true};
+var abc: [A | B | C] <- [{a: 1}];
+put(abc, bc);
+match (abc[0]) { x: A => { print("A"); } y: B => { print("B"); } z: C => { print("C"); } }
+var bcs: [B | C] <- [{b: "s"}];
+put(abc, first(bcs));
+match (abc[0]) { x: A => { print("A"); } y: B => { print(y.b); } z: C => { print("C"); } }

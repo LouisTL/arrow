@@ -3525,14 +3525,17 @@ fn match_eff_covered(covered: [bool], ms, i: int, seen_lits: [str]): bool {
     if (ms[i].kind = "bool" && name_in(seen_lits, "bool:true") && name_in(seen_lits, "bool:false")) { return true; }
     return false;
 }
-// Every element of an array-of-union literal must be a concrete member of
-// the union; it is wrapped into that union at construction (see ir_emit_stmt).
+// Every element of an array-of-union literal must be a member of the
+// union, or a union value whose members all are; it is stored as that
+// union's value at construction (see ir_emit_stmt).
 fn check_array_union_elements(ln, col, ut, lit) {
     var i <- 0;
     while (i < len(lit.elements)) {
         var et <- typeof_expr(lit.elements[i]);
         if (et.kind = "union") {
-            report_error(ln, col, "array element cannot itself yield a union (" + T.type_str(et) + "); each element must be a concrete member of " + T.type_str(ut));
+            if (!T.types_compat(ut, et)) {
+                report_error(ln, col, "array element " + T.type_str(et) + " does not fit " + T.type_str(ut));
+            }
         } else {
             if (union_member_index(ut, et) = -1) {
                 report_error(ln, col, T.type_str(et) + " is not a member of " + T.type_str(ut));
@@ -3752,6 +3755,8 @@ fn check_stmt(s) {
                     if (union_member_index(ibt.elem, ivt) = -1) {
                         report_error(expr_pos_line(s.obj), expr_pos_col(s.obj), T.type_str(ivt) + " is not a member of the array element type " + T.type_str(ibt.elem));
                     }
+                } else if (!T.types_compat(ibt.elem, ivt)) {
+                    report_error(expr_pos_line(s.obj), expr_pos_col(s.obj), "type mismatch: array element is " + T.type_str(ibt.elem) + " but assigned " + T.type_str(ivt));
                 }
             } else if (ibt.elem.kind != "any" && ibt.elem.kind != "") {
                 if (!T.types_compat(ibt.elem, ivt)) {
@@ -4036,6 +4041,8 @@ fn check_expr(e) {
                     if (union_member_index(pat0.elem, pvt) = -1) {
                         report_error(e.line, e.col, T.type_str(pvt) + " is not a member of the array element type " + T.type_str(pat0.elem));
                     }
+                } else if (!T.types_compat(pat0.elem, pvt)) {
+                    report_error(e.line, e.col, "type mismatch: pushed " + T.type_str(pvt) + " to array of " + T.type_str(pat0.elem));
                 }
             }
             // Conformance for concrete element types: the pushed value must
@@ -4096,8 +4103,9 @@ fn check_expr(e) {
                     j <- j + 1;
                 }
             } else {
-                // No resolved user/arrow fn: this is a builtin call. No builtin
-                // accepts a union argument — reject before it reaches codegen.
+                // No resolved user/arrow fn: this is a builtin call. A builtin
+                // takes a union value only where it takes any value (the
+                // value of a push).
                 var bs <- builtin_sig(e.callee.name);
                 if (bs != false) {
                     var blo: int <- bs.lo;
@@ -4123,7 +4131,14 @@ fn check_expr(e) {
                 }
                 var jb <- 0;
                 while (jb < len(e.args)) {
-                    check_no_union(e.args[jb], "as an argument to '" + user_name(e.callee.name) + "'");
+                    var takes_any <- false;
+                    if (bs != false) {
+                        var psig: str <- bs.sig;
+                        if (jb < str_len(psig)) { takes_any <- char_at(psig, jb) = "?"; }
+                    }
+                    if (!takes_any) {
+                        check_no_union(e.args[jb], "as an argument to '" + user_name(e.callee.name) + "'");
+                    }
                     jb <- jb + 1;
                 }
             }
@@ -5130,44 +5145,53 @@ fn emit_dyn_helpers() {
     emit("  unreachable");
     emit("}");
     emit("");
-    // Does %cell hold the array or fn member at %place? Yes when it was
-    // stored as that member, and when it was stored as no member: nothing
-    // in an array or a fn tells two such members apart, so the first arm
-    // of its kind takes it.
-    emit("define i64 @arrow_union_is(i64 %cell, i64 %tag, i64 %place) {");
+    // Does %cell hold the array or fn member that %word names (see
+    // union_word)? Yes when it was stored as that member. No when it was
+    // stored as another member of the same union. A cell stored as a
+    // member of no union, or of another one, came through code that knows
+    // no types: nothing in an array or a fn tells two such members apart,
+    // so the first arm of its kind takes it.
+    emit("define i64 @arrow_union_is(i64 %cell, i64 %tag, i64 %word) {");
     emit("entry:");
     emit("  %p = inttoptr i64 %cell to ptr");
     emit("  %t = load i64, ptr %p");
     emit("  %kind = icmp eq i64 %t, %tag");
-    emit("  br i1 %kind, label %word, label %no");
-    emit("word:");
+    emit("  br i1 %kind, label %word1, label %no");
+    emit("word1:");
     emit("  %mp = getelementptr i64, ptr %p, i64 2");
     emit("  %m = load i64, ptr %mp");
-    emit("  %same = icmp eq i64 %m, %place");
-    emit("  %none = icmp eq i64 %m, 0");
-    emit("  %held = or i1 %same, %none");
-    emit("  %r = zext i1 %held to i64");
-    emit("  ret i64 %r");
+    emit("  %same = icmp eq i64 %m, %word");
+    emit("  br i1 %same, label %yes, label %other");
+    emit("other:");
+    emit("  %mu = lshr i64 %m, 8");
+    emit("  %wu = lshr i64 %word, 8");
+    emit("  %sibling = icmp eq i64 %mu, %wu");
+    emit("  br i1 %sibling, label %no, label %yes");
+    emit("yes:");
+    emit("  ret i64 1");
     emit("no:");
     emit("  ret i64 0");
     emit("}");
     emit("");
-    // The same for a struct member: a struct stored as no member is that
-    // member when %like says it has the member's fields.
-    emit("define i64 @arrow_union_is_struct(i64 %cell, i64 %place, ptr %like) {");
+    // The same for a struct member, except that a struct that came
+    // through code that knows no types is that member when %like says it
+    // has the member's fields.
+    emit("define i64 @arrow_union_is_struct(i64 %cell, i64 %word, ptr %like) {");
     emit("entry:");
     emit("  %p = inttoptr i64 %cell to ptr");
     emit("  %t = load i64, ptr %p");
     emit("  %kind = icmp eq i64 %t, 5");
-    emit("  br i1 %kind, label %word, label %no");
-    emit("word:");
+    emit("  br i1 %kind, label %word1, label %no");
+    emit("word1:");
     emit("  %mp = getelementptr i64, ptr %p, i64 2");
     emit("  %m = load i64, ptr %mp");
-    emit("  %same = icmp eq i64 %m, %place");
+    emit("  %same = icmp eq i64 %m, %word");
     emit("  br i1 %same, label %yes, label %other");
     emit("other:");
-    emit("  %none = icmp eq i64 %m, 0");
-    emit("  br i1 %none, label %look, label %no");
+    emit("  %mu = lshr i64 %m, 8");
+    emit("  %wu = lshr i64 %word, 8");
+    emit("  %sibling = icmp eq i64 %mu, %wu");
+    emit("  br i1 %sibling, label %no, label %look");
     emit("look:");
     emit("  %pp = getelementptr i64, ptr %p, i64 1");
     emit("  %s = load i64, ptr %pp");
@@ -5229,26 +5253,18 @@ fn emit_dyn_helpers() {
     emit("  ret i64 0");
     emit("}");
     emit("");
-    // %cur unless %cell holds the member (%tag, %from), a negative %from
-    // standing for any recorded member of that tag; then a cell with place
-    // %to. A cell stored as no member stays so.
+    // %cur, unless %cell was stored as the member that %from names: then
+    // a cell for the same value stored as the member that %to names.
     emit("define i64 @arrow_union_retag(i64 %cell, i64 %cur, i64 %tag, i64 %from, i64 %to) {");
     emit("entry:");
     emit("  %p = inttoptr i64 %cell to ptr");
     emit("  %t = load i64, ptr %p");
     emit("  %kind = icmp eq i64 %t, %tag");
-    emit("  br i1 %kind, label %word, label %keep");
-    emit("word:");
+    emit("  br i1 %kind, label %word1, label %keep");
+    emit("word1:");
     emit("  %mp = getelementptr i64, ptr %p, i64 2");
     emit("  %m = load i64, ptr %mp");
-    emit("  %done = icmp eq i64 %m, %to");
-    emit("  br i1 %done, label %keep, label %held");
-    emit("held:");
-    emit("  %same = icmp eq i64 %m, %from");
-    emit("  %anyw = icmp slt i64 %from, 0");
-    emit("  %rec = icmp ne i64 %m, 0");
-    emit("  %anyrec = and i1 %anyw, %rec");
-    emit("  %hit = or i1 %same, %anyrec");
+    emit("  %hit = icmp eq i64 %m, %from");
     emit("  br i1 %hit, label %make, label %keep");
     emit("make:");
     emit("  %pp = getelementptr i64, ptr %p, i64 1");
@@ -8256,9 +8272,9 @@ fn any_want_of(t): int {
 }
 
 // A cell is [tag, payload]. A cell that holds an array, a struct or a fn
-// has a third word: which member of its union the value was stored as, 0
-// when it was not stored as a member of a union. Only these three kinds
-// can be the kind of two members of one union.
+// has a third word: which member of which union the value was stored as
+// (union_word), 0 when it was not stored as a member of a union. Only
+// these three kinds can be the kind of two members of one union.
 fn cell_has_member_word(tag: int): bool {
     return tag = any_tag_of("array") || tag = any_tag_of("struct") || tag = any_tag_of("fn");
 }
@@ -8271,14 +8287,10 @@ fn ir_push_cell(block, dst: str, tag: int, payload, member: int): int {
     return 0;
 }
 
-// Wrap a value into a cell, keyed by its static type. An any value
-// already is a cell. A union value is not stored into any.
+// Wrap a value into a cell, keyed by its static type. An any value and a
+// union value already are cells.
 fn ir_wrap_any(b, vreg, st): Val {
-    if (st.kind = "any") { return vreg; }
-    if (st.kind = "union") {
-        report_error(0, 0, "cannot store a union value into any; match it and store the member");
-        return vreg;
-    }
+    if (st.kind = "any" || st.kind = "union") { return vreg; }
     var dst <- ir_fresh_tmp(b, "aw");
     ir_push_cell(b.cur_block, dst, any_tag_of(st.kind), vreg, 0);
     return ir_reg(dst, T.mk_any());
@@ -8409,10 +8421,47 @@ fn ir_union_none_ret(b, ut): Val {
 // A union value is an any cell: its tag is the kind of the member it
 // holds, so a reader that only knows `any` sees the right value. Members
 // of one union that share a tag (two structs, two arrays, two fns) are
-// told apart by the cell's third word: the member's place in the
-// normalized union, counted from 1. Result<int> and the Result<T> of a
-// generic function have their members at the same places, so a cell
-// crosses between them unchanged.
+// told apart by the cell's third word: the union's number and the
+// member's place in the normalized union, counted from 1.
+//
+// Unions get the same number when their members are alike up to the
+// types inside them: the same kinds in the same order, structs with the
+// same field names. Result<int> and the Result<T> of a generic function
+// are such a pair, so a cell crosses between them unchanged. A cell that
+// untyped code carried into another union has a number that union does
+// not know, and is matched by looking at the value.
+var union_numbers <- [];
+fn union_number(ut): int {
+    var ms <- T.union_normalize(ut.members);
+    var alike <- "";
+    var i <- 0;
+    while (i < len(ms)) {
+        if (ms[i].kind = "struct_lit") {
+            alike <- alike + "{";
+            var j <- 0;
+            while (j < len(ms[i].fields)) {
+                alike <- alike + ms[i].fields[j].name + ",";
+                j <- j + 1;
+            }
+            alike <- alike + "}|";
+        } else {
+            alike <- alike + ms[i].kind + "|";
+        }
+        i <- i + 1;
+    }
+    i <- 0;
+    while (i < len(union_numbers)) {
+        if (union_numbers[i] = alike) { return i + 1; }
+        i <- i + 1;
+    }
+    push(union_numbers, alike);
+    return len(union_numbers);
+}
+// The third word of a cell stored as the member at place idx of union ut.
+fn union_word(ut, idx: int): int {
+    if (idx < 0) { return 0; }
+    return union_number(ut) * 256 + idx + 1;
+}
 fn union_tag_count(ms, tag: int): int {
     var n <- 0;
     var i <- 0;
@@ -8431,7 +8480,7 @@ fn ir_union_wrap(b, val, member_type, union_type): Val {
         report_error(0, 0, "cannot widen a value of unknown type (any) into union " + T.type_str(union_type) + "; give the source a concrete member type");
     }
     var dst <- ir_fresh_tmp(b, "umk");
-    ir_push_cell(b.cur_block, dst, any_want_of(member_type), val, union_member_index(union_type, member_type) + 1);
+    ir_push_cell(b.cur_block, dst, any_want_of(member_type), val, union_word(union_type, union_member_index(union_type, member_type)));
     return ir_reg(dst, union_type);
 }
 
@@ -8447,24 +8496,27 @@ fn union_places_agree(fms, tms): bool {
     return true;
 }
 
-// A union value stored at another union type keeps its cell, unless the
-// member it holds has another place there: then the cell is rebuilt with
-// that place, 0 when it is no member there.
+// A union value stored at another union type keeps its cell when the two
+// unions have the same number and places. Otherwise a cell stored as a
+// member of the first union is rebuilt as the member it is in the second
+// one, or as no member when the second union has none for it.
 fn ir_union_into(b, cell, from_t, to_t): Val {
     var fms <- T.union_normalize(from_t.members);
     var tms <- T.union_normalize(to_t.members);
-    if (union_places_agree(fms, tms)) { return cell; }
+    var same_places <- union_places_agree(fms, tms);
+    if (same_places && union_number(from_t) = union_number(to_t)) { return cell; }
     var cur <- cell;
     var i <- 0;
     while (i < len(fms)) {
         var tag <- any_want_of(fms[i]);
-        if (union_tag_count(tms, tag) > 1) {
-            var from_place <- -1;
-            if (union_tag_shared(fms, i)) { from_place <- i + 1; }
-            var to_place <- union_member_index(to_t, fms[i]) + 1;
-            if (from_place != to_place) {
+        if (cell_has_member_word(tag)) {
+            var d <- i;
+            if (!same_places) { d <- union_member_index(to_t, fms[i]); }
+            var from_word <- union_word(from_t, i);
+            var to_word <- union_word(to_t, d);
+            if (from_word != to_word) {
                 var moved <- ir_fresh_tmp(b, "uinto");
-                ir_push_inst(b.cur_block, ii_call(moved, T.mk_int(), "arrow_union_retag", [cell, cur, ir_const_int(tag), ir_const_int(from_place), ir_const_int(to_place)]));
+                ir_push_inst(b.cur_block, ii_call(moved, T.mk_int(), "arrow_union_retag", [cell, cur, ir_const_int(tag), ir_const_int(from_word), ir_const_int(to_word)]));
                 cur <- ir_reg(moved, to_t);
             }
         }
@@ -8551,6 +8603,9 @@ fn ir_ensure_struct_like(m, st): str {
 }
 
 // Sets dst to whether the cell holds the member at place idx of union ut.
+// A member that shares its tag with another one is told by the cell's
+// third word; a cell without this union's number there is matched by
+// looking at the value.
 fn ir_union_is(b, dst: str, cell, ut, idx: int): int {
     var ms <- T.union_normalize(ut.members);
     if (idx < 0 || idx >= len(ms)) {
@@ -8561,9 +8616,9 @@ fn ir_union_is(b, dst: str, cell, ut, idx: int): int {
         var held <- ir_fresh_tmp(b, "uis");
         if (ms[idx].kind = "struct_lit") {
             var like <- ir_const_str_raw(ir_ensure_struct_like(b.mod, ms[idx]));
-            ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_union_is_struct", [cell, ir_const_int(idx + 1), like]));
+            ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_union_is_struct", [cell, ir_const_int(union_word(ut, idx)), like]));
         } else {
-            ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_union_is", [cell, ir_const_int(any_want_of(ms[idx])), ir_const_int(idx + 1)]));
+            ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_union_is", [cell, ir_const_int(any_want_of(ms[idx])), ir_const_int(union_word(ut, idx))]));
         }
         ir_push_inst(b.cur_block, ii_icmp(dst, "ne", ir_reg(held, T.mk_int()), ir_const_int(0)));
         return 0;

@@ -1,22 +1,22 @@
 // EXPECT: type_fail
 //ERR: exactly matching [union] argument
-//ERR: cannot itself yield a union
+//ERR: array element int | bool does not fit int | str
 //ERR: bool is not a member of int | str
 //ERR: is not a member of the array element type
 //ERR: exactly matching [union] source
 
 // All the ways a [union] array rejects unsound values: no implicit widening of
-// a [int] argument, elements must be concrete members (not themselves unions),
-// literal/push elements must be members, and reassignment requires an exactly
-// matching [union] source.
+// a [int] argument, an element that is a union value must fit the element
+// type, literal/push elements must be members, and reassignment requires an
+// exactly matching [union] source.
 
 // (1) passing a [int] array where [int | str] is expected — no implicit widening
 fn f1(items: [int | str]): int { return 0; }
 var zs1: [int] <- [1, 2];
 print(f1(zs1));
 
-// (2) an element may not itself be a union value
-var u1: int | str <- 5;
+// (2) an element that is a union value with a member the array does not take
+var u1: int | bool <- 5;
 var xs1: [int | str] <- [u1, 1];
 print(len(xs1));
 
