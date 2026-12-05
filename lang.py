@@ -329,6 +329,8 @@ class Assignment:
     col: int = 0
     type_kind: str = ""  # annotation kind head ("" = unannotated)
     type_sig: Any = None  # (param kinds, return kind) when the annotation is a fn type
+    type_spec: Any = None   # the annotation as written (see _parse_type_kind)
+    type_tests: Any = None  # union annotation: its members as tests (see union_tests)
 
 @dataclass
 class PrintStmt:
@@ -403,6 +405,10 @@ class FnDecl:
     tparams: list = None
     param_sigs: list = None    # per-param fn signature, None unless the param is fn-typed
     ret_sig: Any = None        # fn signature of the return, None unless fn-typed
+    param_specs: list = None   # per-param annotation as written
+    ret_spec: Any = None
+    param_tests: list = None   # per-param union tests, None unless the param is a union
+    ret_tests: Any = None
 
 @dataclass
 class ArrowFn:
@@ -412,6 +418,10 @@ class ArrowFn:
     param_sigs: list = None    # per-param fn signature, None unless the param is fn-typed
     ret_sig: Any = None        # fn signature of the return, None unless fn-typed
     ret_kind: str = ""     # return annotation kind head
+    param_specs: list = None   # per-param annotation as written
+    ret_spec: Any = None
+    param_tests: list = None   # per-param union tests, None unless the param is a union
+    ret_tests: Any = None
 
 @dataclass
 class ReturnStmt:
@@ -747,15 +757,17 @@ class Parser:
         ident_tok = self._eat_name("variable")
         name = ident_tok.value
         tkind = ""
+        tspec = None
         if typed:
             # ': type' on a reassignment — kind head retained for the runtime check.
             self._eat(TokenType.COLON)
             tkind = self._type_ann_kind()
+            tspec = self._ann_spec
         self._eat(TokenType.ARROW)
         expr = self._expression()
         self._eat(TokenType.SEMI)
         return Assignment(name, expr, is_decl=False, line=ident_tok.line, col=ident_tok.col,
-                          type_kind=tkind)
+                          type_kind=tkind, type_spec=tspec)
 
     def _var_decl(self) -> Assignment:
         var_tok = self._eat(TokenType.VAR)
@@ -765,9 +777,11 @@ class Parser:
         # retained for the runtime kind check at this declaration edge.
         tkind = ""
         tsig = None
+        tspec = None
         if self._current().type == TokenType.COLON:
             self._eat(TokenType.COLON)
             tkind = self._type_ann_kind()
+            tspec = self._ann_spec
             if tkind == "fn":
                 tsig = self._last_fn_sig
         self._eat(TokenType.ARROW)
@@ -775,7 +789,7 @@ class Parser:
         self._eat(TokenType.SEMI)
         # Track at the `var` keyword position so error messages point there.
         return Assignment(name, expr, is_decl=True, line=var_tok.line, col=var_tok.col,
-                          type_kind=tkind, type_sig=tsig)
+                          type_kind=tkind, type_sig=tsig, type_spec=tspec)
 
     def _print_stmt(self) -> PrintStmt:
         self._eat(TokenType.PRINT)
@@ -857,25 +871,30 @@ class Parser:
         for tp in tparams:
             self.type_uses.append(TypeUse("<param>" + tp, [], ftok.line, ftok.col))
         params, pkinds, psigs = self._param_list()
+        pspecs = self._param_specs
         # Optional return type annotation — kind head retained for the return check.
         rkind = ""
         rsig = None
+        rspec = None
         if self._current().type == TokenType.COLON:
             self._eat(TokenType.COLON)
             rkind = self._type_ann_kind()
+            rspec = self._ann_spec
             if rkind == "fn":
                 rsig = self._last_fn_sig
         body = self._block()
         self._tparams = self._tparams[len(tparams):]
         return FnDecl(name, params, body.statements,
                       param_kinds=pkinds, ret_kind=rkind, tparams=tparams,
-                      param_sigs=psigs, ret_sig=rsig)
+                      param_sigs=psigs, ret_sig=rsig,
+                      param_specs=pspecs, ret_spec=rspec)
 
     def _param_list(self) -> tuple[list[str], list[str], list]:
         self._eat(TokenType.LPAREN)
         params = []
         kinds = []
         sigs = []
+        specs = []
 
         def param():
             params.append(self._eat_name("parameter").value)
@@ -885,9 +904,11 @@ class Parser:
             if self._current().type == TokenType.COLON:
                 self._eat(TokenType.COLON)
                 kinds.append(self._type_ann_kind())
+                specs.append(self._ann_spec)
                 sigs.append(self._last_fn_sig if kinds[-1] == "fn" else None)
             else:
                 kinds.append("")
+                specs.append(None)
                 sigs.append(None)
 
         if self._current().type != TokenType.RPAREN:
@@ -895,6 +916,7 @@ class Parser:
             while self._match(TokenType.COMMA):
                 param()
         self._eat(TokenType.RPAREN)
+        self._param_specs = specs
         return params, kinds, sigs
 
     def _type_decl(self) -> TypeDecl:
@@ -1174,12 +1196,15 @@ class Parser:
 
     def _arrow_fn(self) -> ArrowFn:
         params, pkinds, psigs = self._param_list()
+        pspecs = self._param_specs
         # Optional return type annotation — kind head retained for the return check.
         rkind = ""
         rsig = None
+        rspec = None
         if self._current().type == TokenType.COLON:
             self._eat(TokenType.COLON)
             rkind = self._type_ann_kind()
+            rspec = self._ann_spec
             if rkind == "fn":
                 rsig = self._last_fn_sig
         self._eat(TokenType.FAT_ARROW)
@@ -1187,12 +1212,14 @@ class Parser:
             body = self._block()
             return ArrowFn(params, body.statements,
                            param_kinds=pkinds, ret_kind=rkind,
-                           param_sigs=psigs, ret_sig=rsig)
+                           param_sigs=psigs, ret_sig=rsig,
+                           param_specs=pspecs, ret_spec=rspec)
         else:
             expr = self._expression()
             return ArrowFn(params, expr,
                            param_kinds=pkinds, ret_kind=rkind,
-                           param_sigs=psigs, ret_sig=rsig)
+                           param_sigs=psigs, ret_sig=rsig,
+                           param_specs=pspecs, ret_spec=rspec)
 
     def _or_expr(self):
         left = self._and_expr()
@@ -1419,6 +1446,36 @@ def _any_check(val, want: str):
     raise RuntimeError_(f"expected {want} in any, got {got}")
 
 
+_KIND_ORDER = ("int", "float", "bool", "str", "array", "struct", "fn", "none")
+
+
+def _union_check(val, tests):
+    """Runtime check where a union is expected: the value must be one of
+    the members, told by looking at it — its kind, and for a struct its
+    field names and the kinds of its field values. tests comes from
+    _TypeView.union_tests; None means any value fits. The messages match
+    the native ones byte-for-byte once main() prefixes 'Error: '."""
+    if tests is None:
+        return
+    got = _value_kind(val)
+    if got == "opaque":
+        return
+    kinds = set()
+    for kind, pfields, pfield_kinds in tests:
+        kinds.add(kind)
+        if kind != got:
+            continue
+        if pfields is None:
+            return
+        if set(pfields) == set(val.fields().keys()) \
+                and _field_kinds_fit(pfield_kinds, val.fields()):
+            return
+    if got in kinds:
+        raise RuntimeError_(f"{got} fits no member of the union")
+    want = " or ".join(k for k in _KIND_ORDER if k in kinds)
+    raise RuntimeError_(f"expected {want} in any, got {got}")
+
+
 def _arity_str(lo: int, hi: int) -> str:
     if lo == hi:
         return "1 argument" if lo == 1 else f"{lo} arguments"
@@ -1554,6 +1611,7 @@ class Environment:
         # Reassignments through assign() re-check against the owning
         # scope's recorded kind, mirroring the native declared-slot rule.
         self.kinds: dict[str, str] = {}
+        self.tests: dict[str, Any] = {}
         self.parent = parent
         # Function-boundary marker: assignment walks up looking for an
         # existing binding to mutate, but stops at a function root so it
@@ -1570,7 +1628,7 @@ class Environment:
             return self.parent.get(name)
         raise RuntimeError_(f"Undefined variable '{_user_name(name)}'")
 
-    def declare(self, name: str, value: Any, kind: str = ""):
+    def declare(self, name: str, value: Any, kind: str = "", tests=None):
         # Always create a fresh binding in the *current* scope. Error if a
         # name with the same identifier already exists in this same scope
         # (catches accidental redeclaration). Outer-scope bindings of the
@@ -1580,6 +1638,8 @@ class Environment:
         self.vars[name] = value
         if kind != "":
             self.kinds[name] = kind
+        if tests is not None:
+            self.tests[name] = tests
 
     def assign(self, name: str, value: Any) -> bool:
         # Walk all the way up to find an existing binding. No function
@@ -1595,6 +1655,8 @@ class Environment:
                 k = env.kinds.get(name, "")
                 if k != "":
                     _any_check(value, k)
+                if env.tests:
+                    _union_check(value, env.tests.get(name))
                 env.vars[name] = value
                 return True
             env = env.parent
@@ -1637,7 +1699,8 @@ def _adopt_sig(fnval, sig):
 class Function:
     def __init__(self, name: str, params: list[str], body: Any, closure: Environment,
                  param_kinds: list | None = None, ret_kind: str = "",
-                 param_sigs: list | None = None, ret_sig=None):
+                 param_sigs: list | None = None, ret_sig=None,
+                 param_tests: list | None = None, ret_tests=None):
         self.name = name
         self.params = params
         self.body = body
@@ -1648,6 +1711,8 @@ class Function:
         self.ret_kind = ret_kind
         self.param_sigs = param_sigs if param_sigs is not None else []
         self.ret_sig = ret_sig
+        self.param_tests = param_tests if param_tests is not None else []
+        self.ret_tests = ret_tests
 
     def __repr__(self):
         return f"<fn {_user_name(self.name)}({', '.join(self.params)})>"
@@ -1719,6 +1784,8 @@ class Interpreter:
                     # native trap byte-for-byte.
                     if node.type_kind != "":
                         _any_check(val, node.type_kind)
+                    if node.type_tests is not None:
+                        _union_check(val, node.type_tests)
                     # `var x <- expr;` — fresh binding in current scope.
                     # Redeclaration in the same scope is an error.
                     dk = node.type_kind
@@ -1732,7 +1799,7 @@ class Interpreter:
                             # name to kind "none".
                             dk = "none"
                     try:
-                        self.env.declare(name, val, dk)
+                        self.env.declare(name, val, dk, node.type_tests)
                     except RuntimeError_ as e:
                         # Re-raise with position info for better diagnostics.
                         raise RuntimeError_(f"{e} at line {line}, col {col}")
@@ -1749,6 +1816,8 @@ class Interpreter:
                     # recorded at declaration, whichever scope owns it.
                     if node.type_kind != "":
                         _any_check(val, node.type_kind)
+                    if node.type_tests is not None:
+                        _union_check(val, node.type_tests)
                     if not self.env.assign(name, val):
                         shown = _user_name(name)
                         raise RuntimeError_(
@@ -1858,7 +1927,9 @@ class Interpreter:
                                             param_kinds=node.param_kinds,
                                             ret_kind=node.ret_kind,
                                             param_sigs=node.param_sigs,
-                                            ret_sig=node.ret_sig))
+                                            ret_sig=node.ret_sig,
+                                            param_tests=node.param_tests,
+                                            ret_tests=node.ret_tests))
 
             case ReturnStmt(expr):
                 raise ReturnSignal(self._eval(expr) if expr is not None else None,
@@ -1963,7 +2034,9 @@ class Interpreter:
                                 param_kinds=node.param_kinds,
                                 ret_kind=node.ret_kind,
                                 param_sigs=node.param_sigs,
-                                ret_sig=node.ret_sig)
+                                ret_sig=node.ret_sig,
+                                param_tests=node.param_tests,
+                                ret_tests=node.ret_tests)
 
             case CallExpr(callee, args):
                 return self._eval_call(callee, args)
@@ -2009,12 +2082,15 @@ class Interpreter:
         # native per-argument coercion order at the call site.
         pkinds = fn.param_kinds
         psigs = fn.param_sigs
+        ptests = fn.param_tests
         arg_vals = []
         for ai, a in enumerate(args):
             av = self._eval(a)
             if isinstance(a, ArrowFn) and ai < len(psigs) and psigs[ai] is not None:
                 _adopt_sig(av, psigs[ai])
             _any_check(av, pkinds[ai] if ai < len(pkinds) else "")
+            if ai < len(ptests):
+                _union_check(av, ptests[ai])
             arg_vals.append(av)
         if len(arg_vals) != len(fn.params):
             raise RuntimeError_(
@@ -2026,7 +2102,8 @@ class Interpreter:
             # a same-named binding in the enclosing closure scope. The
             # annotation kind rides along so body reassignments re-check.
             call_env.declare(param, val,
-                             pkinds[pi] if pi < len(pkinds) else "")
+                             pkinds[pi] if pi < len(pkinds) else "",
+                             ptests[pi] if pi < len(ptests) else None)
 
         prev_env = self.env
         self.env = call_env
@@ -2050,6 +2127,8 @@ class Interpreter:
             # checked unwrap at the return slot. A body that falls off
             # the end yields None, which maps to opaque and passes.
             _any_check(result, fn.ret_kind)
+        if fn.ret_tests is not None:
+            _union_check(result, fn.ret_tests)
         return result
 
     def _eval_builtin(self, name: str, args: list) -> Any:
@@ -2727,6 +2806,43 @@ class _TypeView:
             return owner.struct_field_kinds(decl.rhs_spec[0], env2, depth + 1)
         return None
 
+    def union_tests(self, spec, env=None, args=None, depth=0):
+        """The members of a union type spec as tests on a value: one
+        (kind, field names, field -> kinds) per member, field names None
+        when the kind alone decides. None when any value fits.
+        env: type parameter -> kinds; args: type parameter -> the
+        (spec, view, env, args) of the argument it stands for."""
+        env = env or {}
+        args = args or {}
+        out = []
+        for m in spec:
+            if isinstance(m, str):
+                if m == "any":
+                    return None
+                sub = [(m, None, None)]
+            elif m[0] == "struct":
+                sub = [("struct", [f for f, _ in m[1]],
+                        {f: self.spec_kinds(fs, env, depth) for f, fs in m[1]})]
+            elif m[0] == "param":
+                bound = args.get(m[1])
+                if bound is None:
+                    return None
+                aspec, aview, aenv, aargs = bound
+                sub = aview.union_tests(aspec, aenv, aargs, depth + 1)
+            elif m[0] == "group":
+                sub = self.union_tests(m[1], env, args, depth)
+            else:
+                owner, decl, env2 = self._enter_alias(m, env, depth)
+                if decl is None:
+                    return None
+                args2 = {tp: (m[2][i], self, env, args)
+                         for i, tp in enumerate(decl.tparams or []) if i < len(m[2])}
+                sub = owner.union_tests(decl.rhs_spec, env2, args2, depth + 1)
+            if sub is None:
+                return None
+            out.extend(sub)
+        return out
+
     def alias_fn_sig(self, name, depth=0):
         """The signature of a fn type reached through alias names, or None."""
         _, decl = self._decl_for(name)
@@ -2815,6 +2931,15 @@ def _check_type_uses(uses, own_types, view):
                     f"{view.label}:{decl.line}:{decl.col}: type parameter '{tp}' shadows a type")
 
 
+def _union_tests_of(view, spec):
+    """The tests for an annotation that is a union once its alias names
+    are expanded; None for any other annotation."""
+    if spec is None:
+        return None
+    tests = view.union_tests(spec)
+    return tests if tests is not None and len(tests) > 1 else None
+
+
 def _walk_types(node, view, seen):
     """Resolve every stored annotation/arm kind under node, in place."""
     if node is None or isinstance(node, (str, int, float, bool)):
@@ -2838,6 +2963,7 @@ def _walk_types(node, view, seen):
                 node.type_sig = view.alias_fn_sig(tname)
         if node.type_sig is not None:
             node.type_sig = view.resolve_sig(node.type_sig)
+        node.type_tests = _union_tests_of(view, node.type_spec)
     if isinstance(node, (FnDecl, ArrowFn)):
         if node.param_kinds:
             sigs = list(node.param_sigs) if node.param_sigs else [None] * len(node.param_kinds)
@@ -2852,6 +2978,9 @@ def _walk_types(node, view, seen):
                 if sigs[i] is not None:
                     sigs[i] = view.resolve_sig(sigs[i])
             node.param_sigs = sigs
+            if node.param_specs:
+                tests = [_union_tests_of(view, sp) for sp in node.param_specs]
+                node.param_tests = tests if any(t is not None for t in tests) else None
         if node.ret_kind not in _RESERVED_KINDS:
             rname = node.ret_kind
             nk, ok = view.ann_kind(rname)
@@ -2862,6 +2991,7 @@ def _walk_types(node, view, seen):
                 node.ret_sig = view.alias_fn_sig(rname)
         if node.ret_sig is not None:
             node.ret_sig = view.resolve_sig(node.ret_sig)
+        node.ret_tests = _union_tests_of(view, node.ret_spec)
     if isinstance(node, (MatchArm, MatchExprArm)):
         if node.pspec is not None:
             node.pfield_kinds = view.struct_field_kinds(node.pspec)

@@ -1,0 +1,15 @@
+// EXPECT: runtime_fail
+//OUT: {b: "s"}
+//ERR: Error: struct fits no member of the union
+
+// A struct of unknown type must be one of the union's struct members:
+// here {a: "s"} has the field name of A but not an int in it.
+
+type A <- {a: int};
+type B <- {b: str};
+
+fn id(v) { return v; }
+fn make(v): A | B { return id(v); }
+print(make({b: "s"}));
+print(make({a: "s"}));
+print("unreachable");

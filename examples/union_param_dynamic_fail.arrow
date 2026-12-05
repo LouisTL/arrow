@@ -1,0 +1,14 @@
+// EXPECT: runtime_fail
+//OUT: A
+//ERR: Error: expected struct in any, got int
+
+// A function reached through a value checks a union parameter too.
+
+type A <- {a: int};
+type B <- {b: str};
+
+fn name_of(w: A | B): str { match (w) { x: A => { return "A"; } y: B => { return "B"; } } return "?"; }
+fn apply(f, v) { return f(v); }
+print(apply(name_of, {a: 1}));
+print(apply(name_of, 5));
+print("unreachable");

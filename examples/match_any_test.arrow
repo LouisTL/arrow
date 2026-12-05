@@ -1,0 +1,82 @@
+// EXPECT: ok
+//OUT: zero
+//OUT: int
+//OUT: greeting
+//OUT: str
+//OUT: yes
+//OUT: bool
+//OUT: float
+//OUT: A
+//OUT: B
+//OUT: no arm
+//OUT: no arm
+//OUT: array
+//OUT: array
+//OUT: fn
+//OUT: none
+//OUT: 5
+//OUT: 1
+//OUT: other
+//OUT: int
+//OUT: str
+//OUT: other
+//OUT: no arm ran
+
+// A match on a value of unknown type: the value goes to the first arm it
+// fits. A struct fits an arm that has exactly its field names, each
+// field holding a kind the field's type allows; an array or a fn fits
+// the first arm of its kind.
+
+type A <- {a: int};
+type B <- {b: str};
+
+fn id(v) { return v; }
+fn kind(v): str {
+    match (v) {
+        0 => { return "zero"; }
+        n: int => { return "int"; }
+        "hi" => { return "greeting"; }
+        s: str => { return "str"; }
+        true => { return "yes"; }
+        b: bool => { return "bool"; }
+        f: float => { return "float"; }
+        x: A => { return "A"; }
+        y: B => { return "B"; }
+        xs: [int] => { return "array"; }
+        g: (int) => int => { return "fn"; }
+        none => { return "none"; }
+    }
+    return "no arm";
+}
+fn pick<T>(x: T): str {
+    match (x) { n: int => { return "int"; } s: str => { return "str"; } _ => { return "other"; } }
+    return "?";
+}
+
+print(kind(0));
+print(kind(7));
+print(kind("hi"));
+print(kind("yo"));
+print(kind(true));
+print(kind(false));
+print(kind(1.5));
+print(kind({a: 1}));
+print(kind({b: "s"}));
+print(kind({a: "not an int"}));
+print(kind({a: 1, extra: 2}));
+print(kind([1, 2]));
+print(kind(["a"]));
+print(kind((k: int): int => k));
+print(kind(none));
+
+var v <- id({a: 5});
+match (v) { A => { print(a); } B => { print(b); } }
+var w <- match (id("s")) { n: int => n + 1, s: str => str_len(s), _ => -1 };
+print(w);
+var q <- match (id(2.5)) { n: int => "int", s: str => "str", _ => "other" };
+print(q);
+print(pick(1));
+print(pick("a"));
+print(pick([1]));
+match (id(3)) { s: str => { print("str"); } }
+print("no arm ran");

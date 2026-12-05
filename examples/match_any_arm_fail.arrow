@@ -1,0 +1,19 @@
+// EXPECT: type_fail
+//ERR: duplicate match arm for int
+//ERR: an arm of a match on an any value names one type, got IntOrStr
+//ERR: matching an expression requires a binding name (use 'name: int')
+//ERR: unreachable literal pattern: int is already fully covered by an earlier arm
+//ERR: match requires a union value, got int
+//ERR: 5 type error(s)
+
+// The arms of a match on a value of unknown type: one type each, no type
+// twice, a name when an expression is matched.
+
+type IntOrStr <- int | str;
+
+fn id(v) { return v; }
+match (id(1)) { n: int => { print(1); } m: int => { print(2); } }
+match (id(1)) { n: IntOrStr => { print(1); } }
+match (id(1)) { int => { print(1); } }
+match (id(1)) { n: int => { print(1); } 0 => { print(2); } }
+match (5) { n: int => { print(n); } }

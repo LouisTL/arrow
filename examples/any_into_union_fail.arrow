@@ -1,0 +1,12 @@
+// EXPECT: runtime_fail
+//OUT: 1
+//ERR: Error: expected int or str in any, got bool
+
+// A value of unknown type that is none of the union's kinds stops the
+// program where the union is expected, here at a parameter.
+
+fn id(v) { return v; }
+fn size(n: int | str): int { return 1; }
+print(size(id("s")));
+print(size(id(true)));
+print("unreachable");

@@ -1,0 +1,90 @@
+// EXPECT: ok
+//OUT: B
+//OUT: A
+//OUT: A
+//OUT: B
+//OUT: A
+//OUT: B
+//OUT: A
+//OUT: B
+//OUT: 3
+//OUT: true
+//OUT: text
+//OUT: 2
+//OUT: 42
+//OUT: true
+//OUT: false
+//OUT: 4
+//OUT: none
+//OUT: A
+//OUT: A
+//OUT: 1
+//OUT: B
+//OUT: B
+
+// A value of unknown type goes where a union is expected when it is one
+// of the members, told by looking at it: at a declaration, a
+// reassignment, a parameter, a return, and in a function reached through
+// a value.
+
+type A <- {a: int};
+type B <- {b: str};
+type Either <- A | B;
+type Point <- {x: int, y: int};
+type Opt<T> <- T | none;
+type Ok<T> <- {ok: T};
+type Err <- {err: str};
+type Result<T> <- Ok<T> | Err;
+
+fn id(v) { return v; }
+fn apply(f, v) { return f(v); }
+fn name_of(w: Either): str { match (w) { x: A => { return "A"; } y: B => { return "B"; } } return "?"; }
+fn as_either(v): Either { return v; }
+fn is_ok<T>(r: Result<T>): bool { match (r) { v: Ok<T> => { return true; } e: Err => { return false; } } return false; }
+fn first_or_none<T>(xs: [T]): T | none { if (len(xs) = 0) { return none; } return xs[0]; }
+
+var s: Either <- id({b: "s"});
+print(name_of(s));
+s <- id({a: 3});
+print(name_of(s));
+print(name_of(id({a: 1})));
+print(name_of(as_either(id({b: "t"}))));
+
+var lam <- (v): Either => v;
+print(name_of(lam(id({a: 2}))));
+var show <- (w: Either): str => name_of(w);
+print(show(id({b: "u"})));
+print(apply(show, {a: 4}));
+print(apply(name_of, {b: "v"}));
+
+var o: Opt<Point> <- id({x: 1, y: 2});
+match (o) { p: Point => { print(p.x + p.y); } none => { print("none"); } }
+o <- id(none);
+print(o = none);
+
+var n: int | str | none <- id("text");
+match (n) { i: int => { print(i); } t: str => { print(t); } none => { print("none"); } }
+var xs: [int] | none <- id([1, 2]);
+match (xs) { ys: [int] => { print(len(ys)); } none => { print("none"); } }
+var f: ((int) => int) | none <- id((k: int): int => k + 1);
+match (f) { g: (int) => int => { print(g(41)); } none => { print("none"); } }
+
+print(is_ok(id({ok: 1})));
+print(is_ok(id({err: "e"})));
+var nums: [int] <- [4, 5];
+var empty: [int] <- [];
+print(first_or_none(nums));
+print(first_or_none(empty));
+
+var back: Either <- id(s);
+print(name_of(back));
+var wide: A | B | none <- id(s);
+match (wide) { x: A => { print("A"); } y: B => { print("B"); } none => { print("none"); } }
+var m <- match (n) { i: int => id(i), t: str => 1, none => 2 };
+print(m);
+
+var items: [Either] <- [id({a: 5})];
+push(items, id({b: "p"}));
+items[0] <- id({b: "q"});
+print(name_of(items[0]));
+print(name_of(items[1]));
