@@ -428,17 +428,16 @@ fn ir_render_inst(inst): str {
         return inst.dst + " = call i64 @arrow_keys(i64 " + ir_render_operand(inst.operands[0]) + ")";
     }
     if (op = "union_new") {
-        // operands = [tag, payload]; a 2-word arena cell [tag, payload].
-        var s <- inst.dst + ".p = call ptr @arena_alloc(i64 16)\n";
-        s <- s + "  store i64 " + ir_render_operand(inst.operands[0]) + ", ptr " + inst.dst + ".p\n";
-        s <- s + "  " + inst.dst + ".pp = getelementptr i64, ptr " + inst.dst + ".p, i64 1\n";
-        s <- s + "  store i64 " + ir_render_operand(inst.operands[1]) + ", ptr " + inst.dst + ".pp\n";
-        s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".p to i64";
-        return s;
+        // operands = [tag, payload]; a new cell that its builder holds,
+        // or one that is never freed (extra).
+        var maker <- "@arrow_cell2";
+        if (inst.extra = true) { maker <- "@arrow_cell2_kept"; }
+        return inst.dst + " = call i64 " + maker + "(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ")";
     }
     if (op = "union_tag") {
         var s <- inst.dst + ".p = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n";
-        s <- s + "  " + inst.dst + " = load i64, ptr " + inst.dst + ".p";
+        s <- s + "  " + inst.dst + ".half = load i32, ptr " + inst.dst + ".p\n";
+        s <- s + "  " + inst.dst + " = zext i32 " + inst.dst + ".half to i64";
         return s;
     }
     if (op = "union_payload") {
@@ -448,15 +447,10 @@ fn ir_render_inst(inst): str {
         return s;
     }
     if (op = "union_cell") {
-        // operands = [tag, payload, member]; a 3-word arena cell.
-        var s <- inst.dst + ".p = call ptr @arena_alloc(i64 24)\n";
-        s <- s + "  store i64 " + ir_render_operand(inst.operands[0]) + ", ptr " + inst.dst + ".p\n";
-        s <- s + "  " + inst.dst + ".pp = getelementptr i64, ptr " + inst.dst + ".p, i64 1\n";
-        s <- s + "  store i64 " + ir_render_operand(inst.operands[1]) + ", ptr " + inst.dst + ".pp\n";
-        s <- s + "  " + inst.dst + ".mp = getelementptr i64, ptr " + inst.dst + ".p, i64 2\n";
-        s <- s + "  store i64 " + ir_render_operand(inst.operands[2]) + ", ptr " + inst.dst + ".mp\n";
-        s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".p to i64";
-        return s;
+        // operands = [tag, payload, member]; as union_new.
+        var maker <- "@arrow_cell3";
+        if (inst.extra = true) { maker <- "@arrow_cell3_kept"; }
+        return inst.dst + " = call i64 " + maker + "(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ", i64 " + ir_render_operand(inst.operands[2]) + ")";
     }
 
     // ── Cluster-3 string + IO ops ──
