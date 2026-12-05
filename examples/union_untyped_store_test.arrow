@@ -1,0 +1,51 @@
+// EXPECT: ok
+//OUT: s
+//OUT: 7
+//OUT: [{b: "s"}, {a: 7}]
+//OUT: t
+//OUT: s
+//OUT: 4
+//OUT: 2
+//OUT: s!
+//OUT: end
+
+// A value that untyped code stores where a union is expected is matched
+// by what it holds: its field names and the kinds of its field values.
+
+type A <- {a: int};
+type B <- {b: str};
+type Ok<T> <- {ok: T};
+
+fn put(xs, v) { xs[0] <- v; }
+fn add(xs, v) { push(xs, v); }
+fn setv(o, v) { o.v <- v; }
+
+var ys: [A | B] <- [{a: 1}];
+put(ys, {b: "s"});
+match (ys[0]) { x: A => { print("A"); } y: B => { print(y.b); } }
+add(ys, {a: 7});
+match (ys[1]) { x: A => { print(x.a); } y: B => { print("B"); } }
+print(ys);
+
+var o: {v: A | B} <- {v: {a: 1}};
+setv(o, {b: "t"});
+match (o.v) { x: A => { print("A"); } y: B => { print(y.b); } }
+
+var rs: [Ok<int> | Ok<str>] <- [{ok: 1}];
+put(rs, {ok: "s"});
+match (rs[0]) { i: Ok<int> => { print("int"); } s: Ok<str> => { print(s.ok); } }
+put(rs, {ok: 3});
+match (rs[0]) { i: Ok<int> => { print(i.ok + 1); } s: Ok<str> => { print("str"); } }
+
+var one: {v: A} <- {v: {a: 2}};
+var two: {v: A | B} <- one;
+match (two.v) { x: A => { print(x.a); } y: B => { print("B"); } }
+
+var wide: A | B | none <- ys[0];
+match (wide) { x: A => { print("A"); } y: B => { print(y.b + "!"); } none => { print("none"); } }
+
+put(ys, {c: 1});
+match (ys[0]) { x: A => { print("A"); } y: B => { print("B"); } }
+put(ys, 5);
+match (ys[0]) { x: A => { print("A"); } y: B => { print("B"); } }
+print("end");

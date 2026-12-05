@@ -5130,7 +5130,11 @@ fn emit_dyn_helpers() {
     emit("  unreachable");
     emit("}");
     emit("");
-    emit("define i64 @arrow_union_is(i64 %cell, i64 %tag, i64 %member) {");
+    // Does %cell hold the array or fn member at %place? Yes when it was
+    // stored as that member, and when it was stored as no member: nothing
+    // in an array or a fn tells two such members apart, so the first arm
+    // of its kind takes it.
+    emit("define i64 @arrow_union_is(i64 %cell, i64 %tag, i64 %place) {");
     emit("entry:");
     emit("  %p = inttoptr i64 %cell to ptr");
     emit("  %t = load i64, ptr %p");
@@ -5139,15 +5143,95 @@ fn emit_dyn_helpers() {
     emit("word:");
     emit("  %mp = getelementptr i64, ptr %p, i64 2");
     emit("  %m = load i64, ptr %mp");
-    emit("  %same = icmp eq i64 %m, %member");
-    emit("  %r = zext i1 %same to i64");
+    emit("  %same = icmp eq i64 %m, %place");
+    emit("  %none = icmp eq i64 %m, 0");
+    emit("  %held = or i1 %same, %none");
+    emit("  %r = zext i1 %held to i64");
     emit("  ret i64 %r");
     emit("no:");
     emit("  ret i64 0");
     emit("}");
     emit("");
+    // The same for a struct member: a struct stored as no member is that
+    // member when %like says it has the member's fields.
+    emit("define i64 @arrow_union_is_struct(i64 %cell, i64 %place, ptr %like) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell to ptr");
+    emit("  %t = load i64, ptr %p");
+    emit("  %kind = icmp eq i64 %t, 5");
+    emit("  br i1 %kind, label %word, label %no");
+    emit("word:");
+    emit("  %mp = getelementptr i64, ptr %p, i64 2");
+    emit("  %m = load i64, ptr %mp");
+    emit("  %same = icmp eq i64 %m, %place");
+    emit("  br i1 %same, label %yes, label %other");
+    emit("other:");
+    emit("  %none = icmp eq i64 %m, 0");
+    emit("  br i1 %none, label %look, label %no");
+    emit("look:");
+    emit("  %pp = getelementptr i64, ptr %p, i64 1");
+    emit("  %s = load i64, ptr %pp");
+    emit("  %r = call i64 %like(i64 %s)");
+    emit("  ret i64 %r");
+    emit("yes:");
+    emit("  ret i64 1");
+    emit("no:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_struct_count_is(i64 %s, i64 %n) {");
+    emit("entry:");
+    emit("  %sp = inttoptr i64 %s to ptr");
+    emit("  %count = load i64, ptr %sp");
+    emit("  %eq = icmp eq i64 %count, %n");
+    emit("  %r = zext i1 %eq to i64");
+    emit("  ret i64 %r");
+    emit("}");
+    emit("");
+    // Does struct %s have a field %name whose cell has a tag of %mask (bit
+    // t set for tag t)? An opaque cell fits every mask.
+    emit("define i64 @arrow_struct_field_fits(i64 %s, ptr %name, i64 %mask) {");
+    emit("entry:");
+    emit("  %sp = inttoptr i64 %s to ptr");
+    emit("  %count = load i64, ptr %sp");
+    emit("  br label %cond");
+    emit("cond:");
+    emit("  %i = phi i64 [0, %entry], [%i1, %next]");
+    emit("  %more = icmp slt i64 %i, %count");
+    emit("  br i1 %more, label %body, label %miss");
+    emit("body:");
+    emit("  %ns1 = add i64 1, %count");
+    emit("  %ns2 = add i64 %ns1, %i");
+    emit("  %nsp = getelementptr i64, ptr %sp, i64 %ns2");
+    emit("  %ni = load i64, ptr %nsp");
+    emit("  %np = inttoptr i64 %ni to ptr");
+    emit("  %cmp = call i32 @strcmp(ptr %np, ptr %name)");
+    emit("  %eq = icmp eq i32 %cmp, 0");
+    emit("  br i1 %eq, label %found, label %next");
+    emit("next:");
+    emit("  %i1 = add i64 %i, 1");
+    emit("  br label %cond");
+    emit("found:");
+    emit("  %vs = add i64 %i, 1");
+    emit("  %vp = getelementptr i64, ptr %sp, i64 %vs");
+    emit("  %cell = load i64, ptr %vp");
+    emit("  %cp = inttoptr i64 %cell to ptr");
+    emit("  %tag = load i64, ptr %cp");
+    emit("  %sh = and i64 %tag, 63");
+    emit("  %bit = lshr i64 %mask, %sh");
+    emit("  %one = and i64 %bit, 1");
+    emit("  %fits = icmp ne i64 %one, 0");
+    emit("  %opq = icmp eq i64 %tag, 7");
+    emit("  %ok = or i1 %fits, %opq");
+    emit("  %r = zext i1 %ok to i64");
+    emit("  ret i64 %r");
+    emit("miss:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
     // %cur unless %cell holds the member (%tag, %from), a negative %from
-    // standing for any member of that tag; then a cell with place %to.
+    // standing for any recorded member of that tag; then a cell with place
+    // %to. A cell stored as no member stays so.
     emit("define i64 @arrow_union_retag(i64 %cell, i64 %cur, i64 %tag, i64 %from, i64 %to) {");
     emit("entry:");
     emit("  %p = inttoptr i64 %cell to ptr");
@@ -5162,7 +5246,9 @@ fn emit_dyn_helpers() {
     emit("held:");
     emit("  %same = icmp eq i64 %m, %from");
     emit("  %anyw = icmp slt i64 %from, 0");
-    emit("  %hit = or i1 %same, %anyw");
+    emit("  %rec = icmp ne i64 %m, 0");
+    emit("  %anyrec = and i1 %anyw, %rec");
+    emit("  %hit = or i1 %same, %anyrec");
     emit("  br i1 %hit, label %make, label %keep");
     emit("make:");
     emit("  %pp = getelementptr i64, ptr %p, i64 1");
@@ -6105,7 +6191,9 @@ fn ir_module() {
         // higher-order references to the same fn share one shim. Needed for
         // passing regular FnDecls as values (e.g. apply(add, 10, 20)) where
         // the call-site expects a closure pair calling convention.
-        shimmed_fns: []
+        shimmed_fns: [],
+        // One entry for each arrow_like_<n> function (ir_ensure_struct_like).
+        like_fns: []
     };
 }
 
@@ -8385,6 +8473,83 @@ fn ir_union_into(b, cell, from_t, to_t): Val {
     return cur;
 }
 
+// Adds to tags the tags a cell of static type t can have; false when any
+// tag fits (any, a type parameter).
+fn collect_tags(t, tags): bool {
+    if (t.kind = "union") {
+        var i <- 0;
+        while (i < len(t.members)) {
+            if (!collect_tags(t.members[i], tags)) { return false; }
+            i <- i + 1;
+        }
+        return true;
+    }
+    var tag <- any_want_of(t);
+    if (tag = any_tag_of("")) { return false; }
+    var j <- 0;
+    while (j < len(tags)) {
+        if (tags[j] = tag) { return true; }
+        j <- j + 1;
+    }
+    push(tags, tag);
+    return true;
+}
+
+// The same as one number: bit t set for tag t, -1 when any tag fits.
+fn tag_mask(t): int {
+    var tags <- [];
+    if (!collect_tags(t, tags)) { return -1; }
+    var mask <- 0;
+    var i <- 0;
+    while (i < len(tags)) {
+        var bit <- 1;
+        var n <- tags[i];
+        while (n > 0) { bit <- bit * 2; n <- n - 1; }
+        mask <- mask + bit;
+        i <- i + 1;
+    }
+    return mask;
+}
+
+// The function that tells whether a struct has exactly the fields of
+// struct type st, each holding a kind its type allows. It decides the
+// member for a struct that was stored as no member of a union, the way
+// the interpreter decides it for every struct.
+fn ir_ensure_struct_like(m, st): str {
+    var fields <- "";
+    var i <- 0;
+    while (i < len(st.fields)) {
+        fields <- fields + st.fields[i].name + ":" + tag_mask(st.fields[i].type) + ",";
+        i <- i + 1;
+    }
+    i <- 0;
+    while (i < len(m.like_fns)) {
+        if (m.like_fns[i] = fields) { return "arrow_like_" + i; }
+        i <- i + 1;
+    }
+    var name <- "arrow_like_" + len(m.like_fns);
+    push(m.like_fns, fields);
+    var f <- ir_function(name, [{name: "s", type: T.mk_int()}], T.mk_int());
+    var bb <- ir_block("entry");
+    ir_fn_add_block(f, bb);
+    var s <- ir_reg("%s.arg", T.mk_int());
+    var all <- "%count";
+    ir_push_inst(bb, ii_call(all, T.mk_int(), "arrow_struct_count_is", [s, ir_const_int(len(st.fields))]));
+    i <- 0;
+    while (i < len(st.fields)) {
+        var fits <- "%fits" + i;
+        var fname <- ir_const_str(ir_mod_add_str(m, st.fields[i].name));
+        ir_push_inst(bb, ii_call(fits, T.mk_int(), "arrow_struct_field_fits", [s, fname, ir_const_int(tag_mask(st.fields[i].type))]));
+        var both <- "%all" + i;
+        ir_push_inst(bb, ii_mul(both, ir_reg(all, T.mk_int()), ir_reg(fits, T.mk_int())));
+        all <- both;
+        i <- i + 1;
+    }
+    ir_set_terminator(bb, ii_ret(ir_reg(all, T.mk_int())));
+    ir_mod_add_function(m, f);
+    return name;
+}
+
 // Sets dst to whether the cell holds the member at place idx of union ut.
 fn ir_union_is(b, dst: str, cell, ut, idx: int): int {
     var ms <- T.union_normalize(ut.members);
@@ -8394,7 +8559,12 @@ fn ir_union_is(b, dst: str, cell, ut, idx: int): int {
     }
     if (union_tag_shared(ms, idx)) {
         var held <- ir_fresh_tmp(b, "uis");
-        ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_union_is", [cell, ir_const_int(any_want_of(ms[idx])), ir_const_int(idx + 1)]));
+        if (ms[idx].kind = "struct_lit") {
+            var like <- ir_const_str_raw(ir_ensure_struct_like(b.mod, ms[idx]));
+            ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_union_is_struct", [cell, ir_const_int(idx + 1), like]));
+        } else {
+            ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_union_is", [cell, ir_const_int(any_want_of(ms[idx])), ir_const_int(idx + 1)]));
+        }
         ir_push_inst(b.cur_block, ii_icmp(dst, "ne", ir_reg(held, T.mk_int()), ir_const_int(0)));
         return 0;
     }

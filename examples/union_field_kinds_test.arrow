@@ -1,0 +1,42 @@
+// EXPECT: ok
+//OUT: s!
+//OUT: 2
+//OUT: int
+//OUT: {ok: 1}
+//OUT: int or str tag
+//OUT: bool tag
+//OUT: int
+//OUT: ok
+//OUT: err
+
+// Struct members of a union that have the same field names are told apart
+// by the kinds of the values their fields hold.
+
+type Ok<T> <- {ok: T};
+type Err <- {err: str};
+type Maybe<T> <- T | none;
+type Wrap<T> <- {v: Maybe<T>};
+
+fn name_of<T>(r: Ok<T> | Err): str {
+    match (r) { v: Ok<T> => { return "ok"; } e: Err => { return "err"; } }
+    return "?";
+}
+
+var a: Ok<int> | Ok<str> <- {ok: "s"};
+match (a) { i: Ok<int> => { print("int"); } s: Ok<str> => { print(s.ok + "!"); } }
+a <- {ok: 1};
+match (a) { i: Ok<int> => { print(i.ok + 1); } s: Ok<str> => { print("str"); } }
+var kind <- match (a) { i: Ok<int> => "int", s: Ok<str> => "str" };
+print(kind);
+print(a);
+
+var c: {tag: int | str} | {tag: bool} <- {tag: "t"};
+match (c) { x: {tag: bool} => { print("bool tag"); } y: {tag: int | str} => { print("int or str tag"); } }
+c <- {tag: true};
+match (c) { x: {tag: bool} => { print("bool tag"); } y: {tag: int | str} => { print("int or str tag"); } }
+
+var e: Wrap<int> | Wrap<str> <- {v: 4};
+match (e) { x: Wrap<str> => { print("str"); } y: Wrap<int> => { print("int"); } }
+
+print(name_of({ok: 2.5}));
+print(name_of({err: "bad"}));

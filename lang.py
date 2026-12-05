@@ -342,6 +342,8 @@ class MatchArm:
     lit_kind: str | None = None
     lit_val: Any = None
     pfields: list | None = None
+    pspec: Any = None           # the pattern's type as written (a spec member)
+    pfield_kinds: Any = None    # struct pattern: field -> kinds it holds, None = any
 
 @dataclass
 class MatchStmt:
@@ -356,6 +358,8 @@ class MatchExprArm:
     lit_kind: str | None = None
     lit_val: Any = None
     pfields: list | None = None
+    pspec: Any = None
+    pfield_kinds: Any = None
 
 @dataclass
 class MatchExpr:
@@ -443,6 +447,7 @@ class TypeDecl:
     tparams: list = None
     type_uses: list = None     # TypeUse records inside the right-hand side
     rhs_sig: Any = None        # (param kinds, return kind) for a fn type alias
+    rhs_spec: Any = None       # the right-hand side as written (a type spec)
 
 
 @dataclass
@@ -483,6 +488,12 @@ class Parser:
         self._panic = False
         self.type_uses: list = []      # every Name<...> written in this file
         self._tparams: list = []       # type parameters in scope
+        # The type last parsed, as written (see _parse_type_kind): one
+        # member, a whole annotation, one type argument, an argument list.
+        self._spec_member: Any = "any"
+        self._ann_spec: list = ["any"]
+        self._arg_spec: list = ["any"]
+        self._arg_specs: list = []
         self._last_fn_sig = None       # signature of the fn type parsed last
 
     def _record_error(self, msg: str, line: int, col: int):
@@ -718,11 +729,13 @@ class Parser:
         kind-level check does not cover. Type names (bare or one-dot
         qualified) pass through unresolved for the whole-program pass."""
         kind, _ = self._parse_type_kind()
+        self._ann_spec = [self._spec_member]
         if self._current().type == TokenType.PIPE:
             members = [kind]
             while self._match(TokenType.PIPE):
                 mk, _ = self._parse_type_kind()
                 members.append(mk)
+                self._ann_spec.append(self._spec_member)
             return "union_none" if "none" in members else "union"
         if kind in ("int", "float", "bool", "str", "array", "struct", "any", "fn"):
             return kind
@@ -896,10 +909,12 @@ class Parser:
         outer_uses, self.type_uses = self.type_uses, []
         self._tparams = tparams + self._tparams
         kind, pfields = self._parse_type_kind()
+        spec = [self._spec_member]
         sig = self._last_fn_sig if kind == "fn" else None
         if self._current().type == TokenType.PIPE:
             while self._match(TokenType.PIPE):
                 self._parse_type_kind()
+                spec.append(self._spec_member)
             kind, pfields = "union", None
             sig = None
         self._eat(TokenType.SEMI)
@@ -907,7 +922,7 @@ class Parser:
         uses, self.type_uses = self.type_uses, outer_uses
         return TypeDecl(name=name, rhs_kind=kind, rhs_pfields=pfields,
                         line=tok.line, col=tok.col, tparams=tparams,
-                        type_uses=uses, rhs_sig=sig)
+                        type_uses=uses, rhs_sig=sig, rhs_spec=spec)
 
     def _type_params(self) -> list:
         """`<A, B>` after a declared name; [] when absent."""
@@ -923,28 +938,52 @@ class Parser:
     def _type_args(self, name: str, line: int, col: int):
         """`<T1, T2>` after a type name in a type position; records the use."""
         args = []
+        specs = []
         if self._current().type == TokenType.LT:
             self._eat(TokenType.LT)
             args.append(self._type_arg())
+            specs.append(self._arg_spec)
             while self._match(TokenType.COMMA):
                 args.append(self._type_arg())
+                specs.append(self._arg_spec)
             self._eat(TokenType.GT)
         if args or name not in _RESERVED_KINDS:
             self.type_uses.append(TypeUse(name, args, line, col))
+        self._arg_specs = specs
 
     def _type_arg(self):
         """One type argument: a name (with its own arguments) or a
         composite; composites are consumed and contribute no name."""
         tok = self._current()
         kind, _ = self._parse_type_kind()
+        spec = [self._spec_member]
         while self._match(TokenType.PIPE):
             self._parse_type_kind()
+            spec.append(self._spec_member)
+        self._arg_spec = spec
         return kind
+
+    def _type_spec(self):
+        """Parse a type annotation (what _skip_type_ann accepts) and return
+        its spec: the list of its members as written, more than one for a
+        union. A member is a kind name ("int", "float", "bool", "str",
+        "none", "array", "struct", "fn", "any"), ("struct", [(field,
+        spec), ...]) for a struct type with its fields, ("param", name)
+        for a type parameter in scope, ("use", name, [spec, ...]) for a
+        type name with its arguments, or ("group", spec) for a type in
+        parentheses."""
+        self._parse_type_kind()
+        spec = [self._spec_member]
+        while self._match(TokenType.PIPE):
+            self._parse_type_kind()
+            spec.append(self._spec_member)
+        return spec
 
     def _parse_type_kind(self):
         """Parse a single (non-union) type for a match arm; return
         (kind, pfields). pfields is the list of field names for a struct
-        pattern (used for structural arm dispatch), else None."""
+        pattern (used for structural arm dispatch), else None. The type
+        as written is left in self._spec_member."""
         t = self._current().type
         if t == TokenType.LPAREN:
             self._eat(TokenType.LPAREN)
@@ -955,28 +994,34 @@ class Parser:
                     ptypes.append(self._type_ann_type())
             self._eat(TokenType.RPAREN)
             if len(ptypes) == 1 and self._current().type != TokenType.FAT_ARROW:
+                self._spec_member = ("group", self._ann_spec)
                 return _kind_head(ptypes[0]), None
             self._eat(TokenType.FAT_ARROW)
             rtype = self._type_ann_type()
             self._last_fn_sig = (ptypes, rtype)
+            self._spec_member = "fn"
             return "fn", None
         if t == TokenType.LBRACKET:
             self._eat(TokenType.LBRACKET)
             self._skip_type_ann()
             self._eat(TokenType.RBRACKET)
+            self._spec_member = "array"
             return "array", None
         if t == TokenType.LBRACE:
             self._eat(TokenType.LBRACE)
             fnames = []
+            fspecs = []
             if self._current().type != TokenType.RBRACE:
-                fnames.append(self._eat_name("field").value); self._eat(TokenType.COLON); self._skip_type_ann()
+                fnames.append(self._eat_name("field").value); self._eat(TokenType.COLON); fspecs.append(self._type_spec())
                 while self._match(TokenType.COMMA):
                     if self._current().type == TokenType.RBRACE: break
-                    fnames.append(self._eat_name("field").value); self._eat(TokenType.COLON); self._skip_type_ann()
+                    fnames.append(self._eat_name("field").value); self._eat(TokenType.COLON); fspecs.append(self._type_spec())
             self._eat(TokenType.RBRACE)
+            self._spec_member = ("struct", list(zip(fnames, fspecs)))
             return "struct", fnames
         if t == TokenType.NONE:
             self.pos += 1
+            self._spec_member = "none"
             return "none", None
         ntok = self._current()
         name = self._eat_name("type").value
@@ -985,16 +1030,22 @@ class Parser:
             name = name + "." + self._eat_name("type").value
         self._type_args(name, ntok.line, ntok.col)
         if name in self._tparams:
+            self._spec_member = ("param", name)
             return "any", None
+        if name in _CONCRETE_KINDS:
+            self._spec_member = name
+        else:
+            self._spec_member = ("use", name, self._arg_specs)
         return name, None
 
     def _parse_arm_pattern(self):
         """Parse one arm pattern (shared by statement and expression match).
-        Returns (ptype_kind, name, lit_kind, lit_val, pfields); does not consume `=>`."""
+        Returns (ptype_kind, name, lit_kind, lit_val, pfields, pspec); does not consume `=>`."""
         name = None
         lit_kind = None
         lit_val = None
         pfields = None
+        pspec = None
         cur = self._current()
         nxt_tok = self.tokens[self.pos + 1] if self.pos + 1 < len(self.tokens) else None
         nxt = nxt_tok.type if nxt_tok else None
@@ -1019,7 +1070,8 @@ class Parser:
                 name = self._eat(TokenType.IDENT).value
                 self._eat(TokenType.COLON)
             ptype_kind, pfields = self._parse_type_kind()
-        return ptype_kind, name, lit_kind, lit_val, pfields
+            pspec = self._spec_member
+        return ptype_kind, name, lit_kind, lit_val, pfields, pspec
 
     def _match_stmt(self) -> MatchStmt:
         self._eat(TokenType.MATCH)
@@ -1029,10 +1081,10 @@ class Parser:
         self._eat(TokenType.LBRACE)
         arms = []
         while self._current().type != TokenType.RBRACE:
-            ptype_kind, name, lit_kind, lit_val, pfields = self._parse_arm_pattern()
+            ptype_kind, name, lit_kind, lit_val, pfields, pspec = self._parse_arm_pattern()
             self._eat(TokenType.FAT_ARROW)
             body = self._block()
-            arms.append(MatchArm(ptype_kind, name, body.statements, lit_kind, lit_val, pfields))
+            arms.append(MatchArm(ptype_kind, name, body.statements, lit_kind, lit_val, pfields, pspec))
             self._match(TokenType.COMMA)
         self._eat(TokenType.RBRACE)
         return MatchStmt(scrutinee, arms)
@@ -1045,10 +1097,10 @@ class Parser:
         self._eat(TokenType.LBRACE)
         arms = []
         while self._current().type != TokenType.RBRACE:
-            ptype_kind, name, lit_kind, lit_val, pfields = self._parse_arm_pattern()
+            ptype_kind, name, lit_kind, lit_val, pfields, pspec = self._parse_arm_pattern()
             self._eat(TokenType.FAT_ARROW)
             value = self._expression()
-            arms.append(MatchExprArm(ptype_kind, name, value, lit_kind, lit_val, pfields))
+            arms.append(MatchExprArm(ptype_kind, name, value, lit_kind, lit_val, pfields, pspec))
             if self._current().type != TokenType.RBRACE:
                 self._eat(TokenType.COMMA)
         self._eat(TokenType.RBRACE)
@@ -1337,6 +1389,20 @@ def _value_kind(v) -> str:
     if isinstance(v, Struct): return "struct"
     if isinstance(v, Function): return "fn"
     return "opaque"
+
+
+def _field_kinds_fit(kinds, fields) -> bool:
+    """Does every field value have a kind its field's type allows?
+    kinds: field -> set of kinds, None when any kind fits."""
+    if not kinds:
+        return True
+    for fname, allowed in kinds.items():
+        if allowed is None:
+            continue
+        k = _value_kind(fields[fname])
+        if k != "opaque" and k not in allowed:
+            return False
+    return True
 
 
 def _any_check(val, want: str):
@@ -1822,11 +1888,11 @@ class Interpreter:
                 continue
             if arm.ptype_kind == kind:
                 if kind == "struct":
-                    # Distinct struct shapes are told apart by their exact
-                    # field-name set — the runtime analogue of the native tag
-                    # that encodes which struct member the value inhabits.
+                    # A struct arm takes a value that has exactly its field
+                    # names, each field holding a kind its type allows.
                     if isinstance(val, Struct) and arm.pfields is not None \
-                            and set(arm.pfields) == set(val.fields().keys()):
+                            and set(arm.pfields) == set(val.fields().keys()) \
+                            and _field_kinds_fit(arm.pfield_kinds, val.fields()):
                         return arm
                     continue
                 return arm
@@ -2606,6 +2672,61 @@ class _TypeView:
         self.memo[key] = (k, pf)
         return (k, pf)
 
+    def spec_kinds(self, spec, env, depth=0):
+        """The kinds a value of a type spec can have: a set, or None when
+        any kind fits (any, a type parameter left open, an unknown name).
+        env: type parameter -> kinds."""
+        out = set()
+        for m in spec:
+            ks = self._member_kinds(m, env, depth)
+            if ks is None:
+                return None
+            out |= ks
+        return frozenset(out)
+
+    def _member_kinds(self, m, env, depth):
+        if isinstance(m, str):
+            return None if m == "any" else frozenset([m])
+        if m[0] == "struct":
+            return frozenset(["struct"])
+        if m[0] == "param":
+            return env.get(m[1])
+        if m[0] == "group":
+            return self.spec_kinds(m[1], env, depth)
+        owner, decl, env2 = self._enter_alias(m, env, depth)
+        if decl is None:
+            return None
+        return owner.spec_kinds(decl.rhs_spec, env2, depth + 1)
+
+    def _enter_alias(self, m, env, depth):
+        """For a ("use", name, args) member: the view of the file that
+        declares the name, its declaration, and its parameters bound to
+        the kinds of the arguments."""
+        _, name, args = m
+        olabel, decl = self._decl_for(name)
+        if decl is None or decl.rhs_spec is None or depth > 32:
+            return self, None, {}
+        owner = self.views.get(olabel, self)
+        env2 = {}
+        for i, tp in enumerate(decl.tparams or []):
+            env2[tp] = self.spec_kinds(args[i], env, depth + 1) if i < len(args) else None
+        return owner, decl, env2
+
+    def struct_field_kinds(self, m, env=None, depth=0):
+        """For a spec member that is a struct type, directly or through
+        alias names: field -> kinds its values can have. None otherwise."""
+        env = env or {}
+        if isinstance(m, tuple) and m[0] == "struct":
+            return {fname: self.spec_kinds(fs, env, depth) for fname, fs in m[1]}
+        if isinstance(m, tuple) and m[0] == "group" and len(m[1]) == 1:
+            return self.struct_field_kinds(m[1][0], env, depth)
+        if isinstance(m, tuple) and m[0] == "use":
+            owner, decl, env2 = self._enter_alias(m, env, depth)
+            if decl is None or len(decl.rhs_spec) != 1:
+                return None
+            return owner.struct_field_kinds(decl.rhs_spec[0], env2, depth + 1)
+        return None
+
     def alias_fn_sig(self, name, depth=0):
         """The signature of a fn type reached through alias names, or None."""
         _, decl = self._decl_for(name)
@@ -2742,6 +2863,8 @@ def _walk_types(node, view, seen):
         if node.ret_sig is not None:
             node.ret_sig = view.resolve_sig(node.ret_sig)
     if isinstance(node, (MatchArm, MatchExprArm)):
+        if node.pspec is not None:
+            node.pfield_kinds = view.struct_field_kinds(node.pspec)
         if node.ptype_kind not in _RESERVED_KINDS                 and node.lit_kind is None:
             r = view.resolve_name(node.ptype_kind)
             if r is None:
