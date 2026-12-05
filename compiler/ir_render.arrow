@@ -337,28 +337,19 @@ fn ir_render_inst(inst): str {
         // operands = [elem0, elem1, ...]
         // An array value is the address of a header [len, cap, slots] that
         // never moves; slots is the address of the elements, which
-        // @arrow_push may move. The header comes from the arena and the
-        // elements from malloc, so that realloc can move them.
+        // @arrow_push may move (@arrow_array_new).
         var n <- len(inst.operands);
-        var s <- inst.dst + ".h = call ptr @arena_alloc(i64 24)\n";
-        s <- s + "  store i64 " + n + ", ptr " + inst.dst + ".h\n";
-        s <- s + "  " + inst.dst + ".cp = getelementptr i64, ptr " + inst.dst + ".h, i64 1\n";
-        s <- s + "  store i64 " + n + ", ptr " + inst.dst + ".cp\n";
+        var s <- inst.dst + " = call i64 @arrow_array_new(i64 " + n + ")";
+        if (n = 0) { return s; }
+        s <- s + "\n  " + inst.dst + ".h = inttoptr i64 " + inst.dst + " to ptr\n";
         s <- s + "  " + inst.dst + ".dp = getelementptr i64, ptr " + inst.dst + ".h, i64 2\n";
-        if (n = 0) {
-            s <- s + "  store ptr null, ptr " + inst.dst + ".dp\n";
-        } else {
-            var bytes <- n * 8;
-            s <- s + "  " + inst.dst + ".p = call ptr @malloc(i64 " + bytes + ")\n";
-            s <- s + "  store ptr " + inst.dst + ".p, ptr " + inst.dst + ".dp\n";
-        }
+        s <- s + "  " + inst.dst + ".p = load ptr, ptr " + inst.dst + ".dp";
         var i <- 0;
         while (i < n) {
-            s <- s + "  " + inst.dst + ".ep" + i + " = getelementptr i64, ptr " + inst.dst + ".p, i64 " + i + "\n";
-            s <- s + "  store i64 " + ir_render_operand(inst.operands[i]) + ", ptr " + inst.dst + ".ep" + i + "\n";
+            s <- s + "\n  " + inst.dst + ".ep" + i + " = getelementptr i64, ptr " + inst.dst + ".p, i64 " + i + "\n";
+            s <- s + "  store i64 " + ir_render_operand(inst.operands[i]) + ", ptr " + inst.dst + ".ep" + i;
             i <- i + 1;
         }
-        s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".h to i64";
         return s;
     }
     if (op = "array_len") {
@@ -392,15 +383,13 @@ fn ir_render_inst(inst): str {
         // extra = [{key: str, val: Value}, ...]; layout = [count, v0..v_{n-1}, name0..name_{n-1}]
         var fields <- inst.extra;
         var n <- len(fields);
-        var total <- 1 + n * 2;
-        var bytes <- total * 8;
-        var s <- inst.dst + ".p = call ptr @arena_alloc(i64 " + bytes + ")\n";
-        s <- s + "  store i64 " + n + ", ptr " + inst.dst + ".p\n";
+        var s <- inst.dst + " = call i64 @arrow_struct_new(i64 " + n + ")\n";
+        s <- s + "  " + inst.dst + ".p = inttoptr i64 " + inst.dst + " to ptr";
         var i <- 0;
         while (i < n) {
             var slot <- i + 1;
-            s <- s + "  " + inst.dst + ".vp" + i + " = getelementptr i64, ptr " + inst.dst + ".p, i64 " + slot + "\n";
-            s <- s + "  store i64 " + ir_render_operand(fields[i].val) + ", ptr " + inst.dst + ".vp" + i + "\n";
+            s <- s + "\n  " + inst.dst + ".vp" + i + " = getelementptr i64, ptr " + inst.dst + ".p, i64 " + slot + "\n";
+            s <- s + "  store i64 " + ir_render_operand(fields[i].val) + ", ptr " + inst.dst + ".vp" + i;
             i <- i + 1;
         }
         // Field names: each `key` is a plain Arrow string → must already be in the module's
@@ -409,12 +398,11 @@ fn ir_render_inst(inst): str {
         i <- 0;
         while (i < n) {
             var slot <- 1 + n + i;
-            s <- s + "  " + inst.dst + ".ni" + i + " = ptrtoint ptr " + ir_str_bytes(fields[i].key_id) + " to i64\n";
+            s <- s + "\n  " + inst.dst + ".ni" + i + " = ptrtoint ptr " + ir_str_bytes(fields[i].key_id) + " to i64\n";
             s <- s + "  " + inst.dst + ".np" + i + " = getelementptr i64, ptr " + inst.dst + ".p, i64 " + slot + "\n";
-            s <- s + "  store i64 " + inst.dst + ".ni" + i + ", ptr " + inst.dst + ".np" + i + "\n";
+            s <- s + "  store i64 " + inst.dst + ".ni" + i + ", ptr " + inst.dst + ".np" + i;
             i <- i + 1;
         }
-        s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".p to i64";
         return s;
     }
     if (op = "struct_get") {
@@ -430,23 +418,24 @@ fn ir_render_inst(inst): str {
         return s;
     }
     if (op = "struct_set") {
-        // operands = [s_ptr, val]; extra = field_name_id
+        // operands = [s_ptr, val]; extra = field_name_id. The field takes
+        // over the reference its builder has for the new cell and lets go
+        // of the cell it replaces.
         var s <- inst.dst + ".op = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n";
         s <- s + "  " + inst.dst + ".idx = call i64 @arrow_struct_find(ptr " + inst.dst + ".op, ptr " + ir_str_bytes(inst.extra) + ")\n";
         s <- s + "  " + inst.dst + ".so = add i64 " + inst.dst + ".idx, 1\n";
         s <- s + "  " + inst.dst + ".vp = getelementptr i64, ptr " + inst.dst + ".op, i64 " + inst.dst + ".so\n";
-        s <- s + "  store i64 " + ir_render_operand(inst.operands[1]) + ", ptr " + inst.dst + ".vp";
+        s <- s + "  " + inst.dst + ".old = load i64, ptr " + inst.dst + ".vp\n";
+        s <- s + "  store i64 " + ir_render_operand(inst.operands[1]) + ", ptr " + inst.dst + ".vp\n";
+        s <- s + "  " + inst.dst + ".gone = call i64 @arrow_cell_release(i64 " + inst.dst + ".old)";
         return s;
     }
     if (op = "struct_keys") {
         return inst.dst + " = call i64 @arrow_keys(i64 " + ir_render_operand(inst.operands[0]) + ")";
     }
     if (op = "union_new") {
-        // operands = [tag, payload]; a new cell that its builder holds,
-        // or one that is never freed (extra).
-        var maker <- "@arrow_cell2";
-        if (inst.extra = true) { maker <- "@arrow_cell2_kept"; }
-        return inst.dst + " = call i64 " + maker + "(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ")";
+        // operands = [tag, payload]; a new cell that its builder holds.
+        return inst.dst + " = call i64 @arrow_cell2(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ")";
     }
     if (op = "union_tag") {
         var s <- inst.dst + ".p = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n";
@@ -462,9 +451,7 @@ fn ir_render_inst(inst): str {
     }
     if (op = "union_cell") {
         // operands = [tag, payload, member]; as union_new.
-        var maker <- "@arrow_cell3";
-        if (inst.extra = true) { maker <- "@arrow_cell3_kept"; }
-        return inst.dst + " = call i64 " + maker + "(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ", i64 " + ir_render_operand(inst.operands[2]) + ")";
+        return inst.dst + " = call i64 @arrow_cell3(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ", i64 " + ir_render_operand(inst.operands[2]) + ")";
     }
 
     // ── Cluster-3 string + IO ops ──

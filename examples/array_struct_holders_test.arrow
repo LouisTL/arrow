@@ -1,0 +1,127 @@
+// EXPECT: ok
+//OUT: leaf1 leaf3 leaf3
+//OUT: deep1
+//OUT: [["start0", "start0"], "start0", ["start0", "start0"]]
+//OUT: leaf5 3
+//OUT: leaf7
+//OUT: ["a1", "a2", "b1"]
+//OUT: ["a1", "a2", "b1", "a1", "a2", "b1"]
+//OUT: ["alpha", "beta"]
+//OUT: leaf11
+//OUT: leaf9
+//OUT: [10, 11]
+//OUT: 4
+//OUT: leaf14
+//OUT: 2
+//OUT: 3
+//OUT: longer0
+//OUT: ["a:one1", "a:two2"]
+//OUT: 2
+//OUT: ["r1", "r2"]
+
+// An array and a struct are freed when nothing holds them any more. An
+// element holds its value and so does a field. Each part keeps a value
+// in one holder while the others let go of it.
+
+type Leaf <- {tag: str, kids: [any]};
+type Pair <- {left: any, right: any};
+fn leaf(n: int): Leaf { return {tag: "leaf" + n, kids: ["k" + n, n, [n, n + 1]]}; }
+
+// An element assigned from another element, a field from a field of its
+// own value.
+var xs <- [leaf(1), leaf(2), leaf(3)];
+xs[0] <- xs[0];
+xs[1] <- xs[2];
+xs[2] <- xs[1];
+print(xs[0].tag + " " + xs[1].tag + " " + xs[2].tag);
+var p: Pair <- {left: {left: "deep" + 1, right: none}, right: "r" + 1};
+p.left <- p.left.left;
+print(p.left);
+
+// An array that holds one of its own elements twice, then an array of
+// them in its place.
+var loop: [any] <- [];
+push(loop, "start" + 0);
+push(loop, loop[0]);
+push(loop, [loop[0], loop[1]]);
+loop[0] <- loop[2];
+print(loop);
+
+// pop hands the element to its caller.
+var st <- [leaf(4), leaf(5)];
+var top <- pop(st);
+st <- [leaf(6)];
+print(top.tag + " " + len(top.kids));
+print(pop([leaf(7)]).tag);
+
+// Two arrays share their elements after a concatenation.
+var a <- ["a" + 1, "a" + 2];
+var b <- a + ["b" + 1];
+a[0] <- "changed";
+a <- ["z" + 1];
+print(b);
+var c <- b + b;
+b <- ["z" + 2];
+print(c);
+
+// keys outlive the struct, an element outlives its array.
+fn names_of(): [str] { var s <- {alpha: 1, beta: "two" + 2}; return keys(s); }
+fn head(items: [Leaf]): Leaf { return items[0]; }
+fn last_tag(): str { var items <- [leaf(8), leaf(9)]; return items[len(items) - 1].tag; }
+fn make(): [Leaf] { return [leaf(10)]; }
+print(names_of());
+print(head([leaf(11), leaf(12)]).tag);
+print(last_tag());
+print(make()[0].kids[2]);
+
+// A struct that holds the array that holds it stays usable.
+var ring: Leaf <- leaf(13);
+push(ring.kids, ring);
+print(len(ring.kids));
+
+// Arrays and structs inside any and union values.
+var mixed: any <- leaf(14);
+var other: any <- mixed;
+mixed <- "text";
+print(other.tag);
+other <- [other, other];
+print(len(other));
+var u: int | [str] | Leaf <- ["u" + 1];
+u <- leaf(15);
+u <- 3;
+print(u);
+
+// A local array goes when its block ends; what was read out of it stays.
+fn longest(n: int): str {
+    var best <- "";
+    var i <- 0;
+    while (i < n) {
+        var words <- ["w" + i, "word" + i, "longer" + i];
+        for (w in words) { if (len(w) > len(best)) { best <- w; } }
+        i <- i + 1;
+    }
+    return best;
+}
+print(longest(4));
+
+// An arrow fn keeps the array and the struct it captures.
+type Acc <- {log: [str], total: int};
+fn make_logger(prefix: str) {
+    var lines: [str] <- [];
+    var acc: Acc <- {log: lines, total: 0};
+    return (msg) => { push(lines, prefix + msg); acc.total <- acc.total + 1; return acc; };
+}
+var log_a <- make_logger("a:");
+log_a("one" + 1);
+var seen <- log_a("two" + 2);
+print(seen.log);
+print(seen.total);
+
+// A value of unknown type that came out of an array.
+var first <- (items) => items[0];
+var apply <- (f, x) => f(x);
+var rows <- [["r" + 1, "r" + 2], ["s" + 1]];
+var got <- apply(first, rows);
+rows[0] <- ["replaced" + 0];
+rows <- [["other" + 9]];
+print(got);
