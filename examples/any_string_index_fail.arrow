@@ -1,0 +1,11 @@
+// EXPECT: runtime_fail
+//OUT: c
+//ERR: Error: Index 3 out of bounds (length 3)
+
+// An index past the end of a string stops the program the same way when
+// the string is read through an any value. Natively this used to read the
+// byte after the string.
+fn at(a: any, i: int): any { return a[i]; }
+print(at("abc", 2));
+print(at("abc", 3));
+print("not reached");

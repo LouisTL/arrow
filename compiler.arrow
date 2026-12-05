@@ -2335,18 +2335,31 @@ fn emit_struct_find_helper() {
 }
 
 // Emit integer-to-string helper (no sprintf dependency)
-// A string value is the address of its bytes. The word before the bytes is
-// its count: how many variables and cells hold it, or -1 for a string that
-// is never freed (a constant).
+// A string value is the address of its bytes, which end with a 0 byte.
+// Two words come before the bytes: the length, without the 0 byte, then
+// the count: how many variables and cells hold the string, or -1 for one
+// that is never freed (a constant).
 fn emit_string_helpers() {
-    // A new string with room for %n bytes and the terminator, held once.
+    // A new string of %n bytes, held once. A routine that fills fewer
+    // bytes than it asked for says so with arrow_str_fit.
     emit("define ptr @arrow_str_new(i64 %n) {");
     emit("entry:");
-    emit("  %total = add i64 %n, 9");
-    emit("  %word = call ptr @malloc(i64 %total)");
+    emit("  %total = add i64 %n, 17");
+    emit("  %base = call ptr @malloc(i64 %total)");
+    emit("  store i64 %n, ptr %base");
+    emit("  %word = getelementptr i64, ptr %base, i64 1");
     emit("  store i64 1, ptr %word");
-    emit("  %s = getelementptr i8, ptr %word, i64 8");
+    emit("  %s = getelementptr i8, ptr %base, i64 16");
     emit("  ret ptr %s");
+    emit("}");
+    emit("");
+    // The length of a string is where its 0 byte is.
+    emit("define void @arrow_str_fit(ptr %s) {");
+    emit("entry:");
+    emit("  %n = call i64 @strlen(ptr %s)");
+    emit("  %lenp = getelementptr i64, ptr %s, i64 -2");
+    emit("  store i64 %n, ptr %lenp");
+    emit("  ret void");
     emit("}");
     emit("");
     // The three routines below stay out of line: a program has thousands
@@ -2435,11 +2448,13 @@ fn emit_string_helpers() {
     emit("  br i1 %keep, label %mark, label %free");
     emit("mark:");
     emit("  store i64 -2, ptr %word");
-    emit("  %n = call i64 @strlen(ptr %p)");
+    emit("  %lenp = getelementptr i64, ptr %p, i64 -2");
+    emit("  %n = load i64, ptr %lenp");
     emit("  call ptr @memset(ptr %p, i32 33, i64 %n)");
     emit("  br label %done");
     emit("free:");
-    emit("  call void @free(ptr %word)");
+    emit("  %base = getelementptr i64, ptr %p, i64 -2");
+    emit("  call void @free(ptr %base)");
     emit("  br label %done");
     emit("done:");
     emit("  ret i64 0");
@@ -2713,6 +2728,8 @@ fn emit_itoa_helper() {
     emit("  store i8 48, ptr %buf");
     emit("  %zp = getelementptr i8, ptr %buf, i64 1");
     emit("  store i8 0, ptr %zp");
+    emit("  %zlenp = getelementptr i64, ptr %buf, i64 -2");
+    emit("  store i64 1, ptr %zlenp");
     emit("  ret ptr %buf");
     // Handle negative
     emit("check_neg:");
@@ -2773,6 +2790,8 @@ fn emit_itoa_helper() {
     emit("  %total = add i64 %w2, %len");
     emit("  %ep = getelementptr i8, ptr %buf, i64 %total");
     emit("  store i8 0, ptr %ep");
+    emit("  %lenp = getelementptr i64, ptr %buf, i64 -2");
+    emit("  store i64 %total, ptr %lenp");
     emit("  ret ptr %buf");
     emit("}");
     emit("");
@@ -5280,7 +5299,8 @@ fn emit_trap_helpers() {
     emit("define i64 @arrow_char_at(i64 %s.i, i64 %idx) {");
     emit("entry:");
     emit("  %sp = inttoptr i64 %s.i to ptr");
-    emit("  %len = call i64 @strlen(ptr %sp)");
+    emit("  %lenp = getelementptr i64, ptr %sp, i64 -2");
+    emit("  %len = load i64, ptr %lenp");
     emit("  %neg = icmp slt i64 %idx, 0");
     emit("  %big = icmp sge i64 %idx, %len");
     emit("  %bad = or i1 %neg, %big");
@@ -5881,14 +5901,7 @@ fn emit_dyn_helpers() {
     emit("  %is_str = icmp eq i64 %tag, 3");
     emit("  br i1 %is_str, label %sidx, label %aidx");
     emit("sidx:");
-    emit("  %sp = inttoptr i64 %pay to ptr");
-    emit("  %cp = getelementptr i8, ptr %sp, i64 %i");
-    emit("  %c = load i8, ptr %cp");
-    emit("  %ns = call ptr @arrow_str_new(i64 1)");
-    emit("  store i8 %c, ptr %ns");
-    emit("  %nz = getelementptr i8, ptr %ns, i64 1");
-    emit("  store i8 0, ptr %nz");
-    emit("  %nsi = ptrtoint ptr %ns to i64");
+    emit("  %nsi = call i64 @arrow_char_at(i64 %pay, i64 %i)");
     emit("  %sci = call i64 @arrow_cell2(i64 3, i64 %nsi)");
     emit("  call i64 @arrow_str_release(i64 %nsi)");
     emit("  ret i64 %sci");
@@ -5904,7 +5917,8 @@ fn emit_dyn_helpers() {
     emit("  br i1 %is_str, label %slen, label %alen");
     emit("slen:");
     emit("  %sp = inttoptr i64 %pay to ptr");
-    emit("  %sl = call i64 @strlen(ptr %sp)");
+    emit("  %lenp = getelementptr i64, ptr %sp, i64 -2");
+    emit("  %sl = load i64, ptr %lenp");
     emit("  ret i64 %sl");
     emit("alen:");
     emit("  %ap = inttoptr i64 %pay to ptr");
@@ -5930,6 +5944,7 @@ fn emit_dyn_helpers() {
     emit("  %fb = call ptr @arrow_str_new(i64 39)");
     emit("  %d = bitcast i64 %pay to double");
     emit("  call void @arrow_fmt_float_to(double %d, ptr %fb)");
+    emit("  call void @arrow_str_fit(ptr %fb)");
     emit("  %fi = ptrtoint ptr %fb to i64");
     emit("  ret i64 %fi");
     emit("tb:");
@@ -6010,38 +6025,28 @@ fn emit_keys_helper() {
 }
 
 // ── Emit substring helper ───────────────
-// Used by the IR-emitter's `substring` op so that the rendered IR stays
-// linear (no copy loop inlined per call site). Same semantics as the
-// existing inlined version: arena-allocate end-start+1 bytes, byte-copy
-// from src+start..src+end, null-terminate, return the new string ptr.
+// The bytes of %si from %start up to %end, as a new string. An end past
+// the string stops at its length; a start below 0 or past the end gives
+// the empty string.
 //
 // Signature: i64 @arrow_substring(i64 %s, i64 %start, i64 %end)
 fn emit_substring_helper() {
     emit("define i64 @arrow_substring(i64 %si, i64 %start, i64 %end) {");
     emit("entry:");
     emit("  %sp = inttoptr i64 %si to ptr");
-    emit("  %span = sub i64 %end, %start");
-    emit("  %empty = icmp slt i64 %span, 0");
+    emit("  %lenp = getelementptr i64, ptr %sp, i64 -2");
+    emit("  %len = load i64, ptr %lenp");
+    emit("  %past = icmp sgt i64 %end, %len");
+    emit("  %stop = select i1 %past, i64 %len, i64 %end");
+    emit("  %span = sub i64 %stop, %start");
+    emit("  %before = icmp slt i64 %start, 0");
+    emit("  %backward = icmp slt i64 %span, 0");
+    emit("  %empty = or i1 %before, %backward");
     emit("  %sl = select i1 %empty, i64 0, i64 %span");
+    emit("  %from = select i1 %empty, i64 0, i64 %start");
     emit("  %buf = call ptr @arrow_str_new(i64 %sl)");
-    emit("  %src = getelementptr i8, ptr %sp, i64 %start");
-    emit("  %idx = alloca i64");
-    emit("  store i64 0, ptr %idx");
-    emit("  br label %cond");
-    emit("cond:");
-    emit("  %i = load i64, ptr %idx");
-    emit("  %cmp = icmp slt i64 %i, %sl");
-    emit("  br i1 %cmp, label %body, label %done");
-    emit("body:");
-    emit("  %i2 = load i64, ptr %idx");
-    emit("  %sep = getelementptr i8, ptr %src, i64 %i2");
-    emit("  %sch = load i8, ptr %sep");
-    emit("  %dep = getelementptr i8, ptr %buf, i64 %i2");
-    emit("  store i8 %sch, ptr %dep");
-    emit("  %inc = add i64 %i2, 1");
-    emit("  store i64 %inc, ptr %idx");
-    emit("  br label %cond");
-    emit("done:");
+    emit("  %src = getelementptr i8, ptr %sp, i64 %from");
+    emit("  call ptr @memcpy(ptr %buf, ptr %src, i64 %sl)");
     emit("  %ntp = getelementptr i8, ptr %buf, i64 %sl");
     emit("  store i8 0, ptr %ntp");
     emit("  %ri = ptrtoint ptr %buf to i64");
@@ -6057,17 +6062,20 @@ fn emit_substring_helper() {
 //
 // Signature: i64 @arrow_strcat(i64 %li, i64 %ri)
 fn emit_strcat_helper() {
-    // Note: @strcpy / @strcat are declared in the module preamble, not here.
     emit("define i64 @arrow_strcat(i64 %li, i64 %ri) {");
     emit("entry:");
     emit("  %lp = call ptr @arrow_to_str(i64 %li)");
     emit("  %rp = call ptr @arrow_to_str(i64 %ri)");
-    emit("  %ll = call i64 @strlen(ptr %lp)");
-    emit("  %rl = call i64 @strlen(ptr %rp)");
+    emit("  %llenp = getelementptr i64, ptr %lp, i64 -2");
+    emit("  %ll = load i64, ptr %llenp");
+    emit("  %rlenp = getelementptr i64, ptr %rp, i64 -2");
+    emit("  %rl = load i64, ptr %rlenp");
     emit("  %tl = add i64 %ll, %rl");
     emit("  %buf = call ptr @arrow_str_new(i64 %tl)");
-    emit("  call ptr @strcpy(ptr %buf, ptr %lp)");
-    emit("  call ptr @strcat(ptr %buf, ptr %rp)");
+    emit("  call ptr @memcpy(ptr %buf, ptr %lp, i64 %ll)");
+    emit("  %mid = getelementptr i8, ptr %buf, i64 %ll");
+    emit("  %rall = add i64 %rl, 1");
+    emit("  call ptr @memcpy(ptr %mid, ptr %rp, i64 %rall)");
     emit("  %lmade = icmp ult i64 %li, 1048576");
     emit("  %lpi = ptrtoint ptr %lp to i64");
     emit("  %ldrop = select i1 %lmade, i64 %lpi, i64 0");
@@ -6115,6 +6123,7 @@ fn emit_read_file_helper() {
     emit("  %got = call i64 @fread(ptr %buf, i64 1, i64 %size, ptr %fp)");
     emit("  %endp = getelementptr i8, ptr %buf, i64 %got");
     emit("  store i8 0, ptr %endp");
+    emit("  call void @arrow_str_fit(ptr %buf)");
     emit("  call i32 @fclose(ptr %fp)");
     emit("  %bufv = ptrtoint ptr %buf to i64");
     emit("  store i32 3, ptr %cell");
@@ -6531,6 +6540,7 @@ fn emit_input_helper() {
     emit("define ptr @arrow_input() {");
     emit("entry:");
     emit("  %buf = call ptr @arrow_str_new(i64 4095)");
+    emit("  store i8 0, ptr %buf");
     if (is_win[0] = 1) {
         emit("  %stdin = call ptr @__acrt_iob_func(i32 0)");
     } else if (is_mac[0] = 1) {
@@ -6552,6 +6562,7 @@ fn emit_input_helper() {
     emit("  store i8 %nv, ptr %lp");
     emit("  br label %done");
     emit("done:");
+    emit("  call void @arrow_str_fit(ptr %buf)");
     emit("  ret ptr %buf");
     emit("}");
     emit("");
@@ -7062,8 +7073,7 @@ fn ir_render_module_to_lines(m) {
     i <- 0;
     while (i < len(m.str_table)) {
         var ste <- m.str_table[i];
-        var bytelen <- irr.ir_str_len(ste.text);
-        emit("@" + ste.id + " = private constant { i64, [" + bytelen + " x i8] } { i64 -1, [" + bytelen + " x i8] c\"" + irr.ir_escape(ste.text) + "\\00\" }");
+        emit(irr.ir_str_constant(ste));
         i <- i + 1;
     }
     // Globals
@@ -10655,6 +10665,7 @@ fn llvm_emit_preamble() {
     emit("declare ptr @realloc(ptr, i64)");
     emit("declare void @free(ptr)");
     emit("declare ptr @memset(ptr, i32, i64)");
+    emit("declare ptr @memcpy(ptr, ptr, i64)");
     emit("declare ptr @getenv(ptr)");
     emit("declare i64 @strlen(ptr)");
     emit("declare ptr @strcpy(ptr, ptr)");

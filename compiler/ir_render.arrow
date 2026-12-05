@@ -54,6 +54,17 @@ fn ir_str_len(s: str): int {
     return count + 1; // +1 for null terminator
 }
 
+// A string constant: its length, the count of a string that is never
+// freed, its bytes with the 0 byte. ir_str_bytes is the address of the
+// bytes, which is the string value.
+fn ir_str_constant(ste): str {
+    var bytelen <- ir_str_len(ste.text);
+    return "@" + ste.id + " = private constant { i64, i64, [" + bytelen + " x i8] } { i64 " + (bytelen - 1) + ", i64 -1, [" + bytelen + " x i8] c\"" + ir_escape(ste.text) + "\\00\" }";
+}
+fn ir_str_bytes(id: str): str {
+    return "getelementptr (i8, ptr @" + id + ", i64 16)";
+}
+
 // ── LLVM rendering ──────────────────────────────────
 //
 // render_llvm(module) returns a string of LLVM IR equivalent to what the
@@ -78,7 +89,7 @@ fn ir_render_operand(v): str {
     if (v.kind = "const_int")   { return "" + v.val; }  // force int→str coercion via concat
     if (v.kind = "const_float") { return v.val; }       // LLVM accepts "1.5" in double operand
     // A string constant is { count, bytes }: the value is the address of the bytes.
-    if (v.kind = "const_str")   { return "getelementptr (i8, ptr @" + v.id + ", i64 8)"; }
+    if (v.kind = "const_str")   { return ir_str_bytes(v.id); }
     if (v.kind = "const_sym")   { return "@" + v.id; }
     if (v.kind = "label")       { return "label %" + v.name; }
     if (v.kind = "global")      { return "@g_" + v.name; }
@@ -201,8 +212,11 @@ fn ir_render_inst(inst): str {
         return inst.dst + " = call i64 @arrow_strcat(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ")";
     }
     if (op = "strlen") {
-        var tmp <- inst.dst + ".p";
-        return tmp + " = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n  " + inst.dst + " = call i64 @strlen(ptr " + tmp + ")";
+        // The length is two words before the bytes.
+        var s <- inst.dst + ".p = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n";
+        s <- s + "  " + inst.dst + ".lenp = getelementptr i64, ptr " + inst.dst + ".p, i64 -2\n";
+        s <- s + "  " + inst.dst + " = load i64, ptr " + inst.dst + ".lenp";
+        return s;
     }
     if (op = "int_to_str") {
         return inst.dst + " = call i64 @arrow_itoa(i64 " + ir_render_operand(inst.operands[0]) + ")";
@@ -395,7 +409,7 @@ fn ir_render_inst(inst): str {
         i <- 0;
         while (i < n) {
             var slot <- 1 + n + i;
-            s <- s + "  " + inst.dst + ".ni" + i + " = ptrtoint ptr getelementptr (i8, ptr @" + fields[i].key_id + ", i64 8) to i64\n";
+            s <- s + "  " + inst.dst + ".ni" + i + " = ptrtoint ptr " + ir_str_bytes(fields[i].key_id) + " to i64\n";
             s <- s + "  " + inst.dst + ".np" + i + " = getelementptr i64, ptr " + inst.dst + ".p, i64 " + slot + "\n";
             s <- s + "  store i64 " + inst.dst + ".ni" + i + ", ptr " + inst.dst + ".np" + i + "\n";
             i <- i + 1;
@@ -408,7 +422,7 @@ fn ir_render_inst(inst): str {
         // Lower: cast obj to ptr, find field via @arrow_struct_find, GEP at slot count+1+idx, load.
         // We need the count too (slot 0). Simpler: lower exactly like emit_dot_expr.
         var s <- inst.dst + ".op = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n";
-        s <- s + "  " + inst.dst + ".idx = call i64 @arrow_struct_find(ptr " + inst.dst + ".op, ptr getelementptr (i8, ptr @" + inst.extra + ", i64 8))\n";
+        s <- s + "  " + inst.dst + ".idx = call i64 @arrow_struct_find(ptr " + inst.dst + ".op, ptr " + ir_str_bytes(inst.extra) + ")\n";
         s <- s + "  " + inst.dst + ".cn = load i64, ptr " + inst.dst + ".op\n";
         s <- s + "  " + inst.dst + ".so = add i64 " + inst.dst + ".idx, 1\n";
         s <- s + "  " + inst.dst + ".vp = getelementptr i64, ptr " + inst.dst + ".op, i64 " + inst.dst + ".so\n";
@@ -418,7 +432,7 @@ fn ir_render_inst(inst): str {
     if (op = "struct_set") {
         // operands = [s_ptr, val]; extra = field_name_id
         var s <- inst.dst + ".op = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n";
-        s <- s + "  " + inst.dst + ".idx = call i64 @arrow_struct_find(ptr " + inst.dst + ".op, ptr getelementptr (i8, ptr @" + inst.extra + ", i64 8))\n";
+        s <- s + "  " + inst.dst + ".idx = call i64 @arrow_struct_find(ptr " + inst.dst + ".op, ptr " + ir_str_bytes(inst.extra) + ")\n";
         s <- s + "  " + inst.dst + ".so = add i64 " + inst.dst + ".idx, 1\n";
         s <- s + "  " + inst.dst + ".vp = getelementptr i64, ptr " + inst.dst + ".op, i64 " + inst.dst + ".so\n";
         s <- s + "  store i64 " + ir_render_operand(inst.operands[1]) + ", ptr " + inst.dst + ".vp";
@@ -468,12 +482,14 @@ fn ir_render_inst(inst): str {
         return inst.dst + " = call i64 @arrow_char_at(i64 " + ir_render_operand(inst.operands[0]) + ", i64 " + ir_render_operand(inst.operands[1]) + ")";
     }
     if (op = "from_char_code") {
-        // operand = code (i64); a new one-byte string [low_byte, 0].
+        // operand = code (i64); a new one-byte string [low_byte, 0], which
+        // is the empty string for the code 0.
         var s <- inst.dst + ".buf = call ptr @arrow_str_new(i64 1)\n";
         s <- s + "  " + inst.dst + ".ch = trunc i64 " + ir_render_operand(inst.operands[0]) + " to i8\n";
         s <- s + "  store i8 " + inst.dst + ".ch, ptr " + inst.dst + ".buf\n";
         s <- s + "  " + inst.dst + ".np = getelementptr i8, ptr " + inst.dst + ".buf, i64 1\n";
         s <- s + "  store i8 0, ptr " + inst.dst + ".np\n";
+        s <- s + "  call void @arrow_str_fit(ptr " + inst.dst + ".buf)\n";
         s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".buf to i64";
         return s;
     }
@@ -661,8 +677,7 @@ fn ir_render_module(m): str {
     i <- 0;
     while (i < len(m.str_table)) {
         var ste <- m.str_table[i];
-        var bytelen <- ir_str_len(ste.text);  // already includes the null terminator
-        s <- s + "@" + ste.id + " = private constant { i64, [" + bytelen + " x i8] } { i64 -1, [" + bytelen + " x i8] c\"" + ir_escape(ste.text) + "\\00\" }\n";
+        s <- s + ir_str_constant(ste) + "\n";
         i <- i + 1;
     }
     // Globals
