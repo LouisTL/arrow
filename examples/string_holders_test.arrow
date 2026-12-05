@@ -1,0 +1,72 @@
+// EXPECT: ok
+//OUT: item-2
+//OUT: item-7item-7!
+//OUT: item-2 item-3-odd
+//OUT: .12345
+//OUT: item-0;item-1;item-2;
+//OUT: item-1a abab item-9 item-8
+//OUT: ++ ++
+//OUT: odd! item-4
+//OUT: odd?
+//OUT: cba
+//OUT: same text
+//OUT: item3!8
+//OUT: true
+
+// A string built when the program runs is freed when nothing holds it any
+// more. Each line below keeps a string in another place: a local, a
+// parameter, a global, a return, a statement, a cell, a captured variable.
+
+type Named <- {name: str};
+
+var log <- "";
+fn note(s: str) { log <- log + s + ";"; }
+fn pad(n: int): str { return "item-" + n; }
+fn twice(s: str): str { return s + s; }
+fn exclaim(s: str): str { s <- s + "!"; return s; }
+fn pick(n: int): str { if (n % 2 = 0) { return pad(n); } var t <- pad(n) + "-odd"; return t; }
+fn nest(n: int): str { if (n = 0) { return "."; } return nest(n - 1) + n; }
+fn label(n: int): int | str { if (n % 2 = 0) { return n; } return "odd"; }
+fn same(v) { return v; }
+
+fn locals(): str {
+    var kept <- "";
+    var i <- 0;
+    while (i < 4) {
+        var s <- pad(i);
+        if (i = 2) { kept <- s; }
+        s <- twice(s);
+        i <- i + 1;
+    }
+    return kept;
+}
+print(locals());
+print(exclaim(twice(pad(7))));
+print(pick(2) + " " + pick(3));
+print(nest(5));
+
+var i <- 0;
+while (i < 3) { note(pad(i)); i <- i + 1; }
+print(log);
+
+var texts: [str] <- [];
+push(texts, pad(1) + "a");
+var who: Named <- {name: twice("ab")};
+var boxed: any <- pad(9);
+print(texts[0] + " " + who.name + " " + same(boxed) + " " + same(pad(8)));
+
+var count <- "";
+var bump <- () => { count <- count + "+"; return count; };
+bump();
+print(bump() + " " + count);
+
+var shown <- match (label(3)) { n: int => pad(n), s: str => s + "!" };
+print(shown + " " + match (label(4)) { n: int => pad(n), s: str => s + "!" });
+match (label(5)) { n: int => { print(n); } s: str => { s <- s + "?"; print(s); } }
+
+var letters <- "";
+for (c in "abc") { letters <- c + letters; }
+print(letters);
+if (pad(1) + "x" = "item-1x" && twice("a") != "a") { print("same text"); }
+print(substring(pad(12), 0, 4) + char_at(pad(3), 5) + from_char_code(33) + str_len(pad(100)));
+print(substring("abc", 2, 1) = "");

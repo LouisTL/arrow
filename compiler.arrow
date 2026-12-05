@@ -2313,12 +2313,139 @@ fn emit_struct_find_helper() {
 }
 
 // Emit integer-to-string helper (no sprintf dependency)
+// A string value is the address of its bytes. The word before the bytes is
+// its count: how many variables and cells hold it, or -1 for a string that
+// is never freed (a constant).
+fn emit_string_helpers() {
+    // A new string with room for %n bytes and the terminator, held once.
+    emit("define ptr @arrow_str_new(i64 %n) {");
+    emit("entry:");
+    emit("  %total = add i64 %n, 9");
+    emit("  %word = call ptr @malloc(i64 %total)");
+    emit("  store i64 1, ptr %word");
+    emit("  %s = getelementptr i8, ptr %word, i64 8");
+    emit("  ret ptr %s");
+    emit("}");
+    emit("");
+    // The three routines below stay out of line: a program has thousands
+    // of these calls, and inlining them all cost more time when the
+    // compiler was built than it saved when it ran.
+    // The count of a string: 1 or more holders; -1 never freed; -2 freed
+    // while ARROW_STR_POISON is set, where a freed string is overwritten
+    // and kept so that a later use of it shows.
+    emit("@arrow_str_poison = global i64 0");
+    emit("@.rt.strpoison = private constant [17 x i8] c\"ARROW_STR_POISON\\00\"");
+    emit("@.rt.strfreed = private constant [45 x i8] c\"Error: a string was used after it was freed\\0A\\00\"");
+    emit("define i64 @arrow_str_retain(i64 %s) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp eq i64 %s, 0");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %s to ptr");
+    emit("  %word = getelementptr i8, ptr %p, i64 -8");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.strfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %more = add i64 %count, 1");
+    emit("  store i64 %more, ptr %word");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_str_pin(i64 %s) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp eq i64 %s, 0");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %s to ptr");
+    emit("  %word = getelementptr i8, ptr %p, i64 -8");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.strfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  store i64 -1, ptr %word");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_str_release(i64 %s) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp eq i64 %s, 0");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %s to ptr");
+    emit("  %word = getelementptr i8, ptr %p, i64 -8");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.strfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %less = sub i64 %count, 1");
+    emit("  store i64 %less, ptr %word");
+    emit("  %last = icmp eq i64 %less, 0");
+    emit("  br i1 %last, label %gone, label %done");
+    emit("gone:");
+    emit("  %poison = load i64, ptr @arrow_str_poison");
+    emit("  %keep = icmp ne i64 %poison, 0");
+    emit("  br i1 %keep, label %mark, label %free");
+    emit("mark:");
+    emit("  store i64 -2, ptr %word");
+    emit("  %n = call i64 @strlen(ptr %p)");
+    emit("  call ptr @memset(ptr %p, i32 33, i64 %n)");
+    emit("  br label %done");
+    emit("free:");
+    emit("  call void @free(ptr %word)");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    // A counted copy of a C string; null for null.
+    emit("define ptr @arrow_str_copy(ptr %c) {");
+    emit("entry:");
+    emit("  %cv = ptrtoint ptr %c to i64");
+    emit("  %is_null = icmp eq i64 %cv, 0");
+    emit("  br i1 %is_null, label %none, label %copy");
+    emit("copy:");
+    emit("  %n = call i64 @strlen(ptr %c)");
+    emit("  %s = call ptr @arrow_str_new(i64 %n)");
+    emit("  call ptr @strcpy(ptr %s, ptr %c)");
+    emit("  ret ptr %s");
+    emit("none:");
+    emit("  ret ptr null");
+    emit("}");
+    emit("");
+}
+
 // arrow_itoa(i64 %val) -> ptr
 fn emit_itoa_helper() {
     emit("define ptr @arrow_itoa(i64 %val) {");
     emit("entry:");
-    emit("  %buf = call ptr @arena_alloc(i64 24)");
-    emit("  %tmp = call ptr @arena_alloc(i64 24)");
+    emit("  %buf = call ptr @arrow_str_new(i64 23)");
+    emit("  %tmp = alloca [24 x i8]");
     emit("  %pos = alloca i64");
     emit("  %cur = alloca i64");
     emit("  %wp = alloca i64");
@@ -4892,7 +5019,7 @@ fn emit_trap_helpers() {
     emit("ok:");
     emit("  %ep = getelementptr i8, ptr %sp, i64 %idx");
     emit("  %ch = load i8, ptr %ep");
-    emit("  %buf = call ptr @arena_alloc(i64 2)");
+    emit("  %buf = call ptr @arrow_str_new(i64 1)");
     emit("  store i8 %ch, ptr %buf");
     emit("  %np = getelementptr i8, ptr %buf, i64 1");
     emit("  store i8 0, ptr %np");
@@ -5017,7 +5144,6 @@ fn emit_dyn_helpers() {
     emit("@.ps_nm = private constant [5 x i8] c\"%s: \\00\"");
     emit("@.dyn.true = private constant [5 x i8] c\"true\\00\"");
     emit("@.dyn.false = private constant [6 x i8] c\"false\\00\"");
-    emit("@.dyn.fmtg = private constant [3 x i8] c\"%g\\00\"");
     emit("define void @arrow_print_dyn(i64 %cell) {");
     emit("entry:");
     emit("  %cp = inttoptr i64 %cell to ptr");
@@ -5462,7 +5588,7 @@ fn emit_dyn_helpers() {
     emit("  %sp = inttoptr i64 %pay to ptr");
     emit("  %cp = getelementptr i8, ptr %sp, i64 %i");
     emit("  %c = load i8, ptr %cp");
-    emit("  %ns = call ptr @arena_alloc(i64 2)");
+    emit("  %ns = call ptr @arrow_str_new(i64 1)");
     emit("  store i8 %c, ptr %ns");
     emit("  %nz = getelementptr i8, ptr %ns, i64 1");
     emit("  store i8 0, ptr %nz");
@@ -5470,6 +5596,7 @@ fn emit_dyn_helpers() {
     emit("  store i64 3, ptr %sc");
     emit("  %scp = getelementptr i64, ptr %sc, i64 1");
     emit("  %nsi = ptrtoint ptr %ns to i64");
+    emit("  call i64 @arrow_str_pin(i64 %nsi)");
     emit("  store i64 %nsi, ptr %scp");
     emit("  %sci = ptrtoint ptr %sc to i64");
     emit("  ret i64 %sci");
@@ -5507,33 +5634,40 @@ fn emit_dyn_helpers() {
     emit("  %ii = ptrtoint ptr %is to i64");
     emit("  ret i64 %ii");
     emit("tf:");
-    emit("  %fb = call ptr @arena_alloc(i64 32)");
+    emit("  %fb = call ptr @arrow_str_new(i64 39)");
     emit("  %d = bitcast i64 %pay to double");
-    emit("  call i32 (ptr, i64, ptr, ...) @snprintf(ptr %fb, i64 32, ptr @.dyn.fmtg, double %d)");
+    emit("  call void @arrow_fmt_float_to(double %d, ptr %fb)");
     emit("  %fi = ptrtoint ptr %fb to i64");
     emit("  ret i64 %fi");
     emit("tb:");
     emit("  %bz = icmp eq i64 %pay, 0");
     emit("  %bp = select i1 %bz, ptr @.dyn.false, ptr @.dyn.true");
-    emit("  %bi = ptrtoint ptr %bp to i64");
+    emit("  %bc = call ptr @arrow_str_copy(ptr %bp)");
+    emit("  %bi = ptrtoint ptr %bc to i64");
     emit("  ret i64 %bi");
     emit("ts:");
+    emit("  call i64 @arrow_str_retain(i64 %pay)");
     emit("  ret i64 %pay");
     emit("ta:");
-    emit("  %ai = ptrtoint ptr @.dyn.arr to i64");
+    emit("  %ai.c = call ptr @arrow_str_copy(ptr @.dyn.arr)");
+    emit("  %ai = ptrtoint ptr %ai.c to i64");
     emit("  ret i64 %ai");
     emit("tt:");
-    emit("  %ti2 = ptrtoint ptr @.dyn.struct to i64");
+    emit("  %ti2.c = call ptr @arrow_str_copy(ptr @.dyn.struct)");
+    emit("  %ti2 = ptrtoint ptr %ti2.c to i64");
     emit("  ret i64 %ti2");
     emit("tn:");
-    emit("  %ni = ptrtoint ptr @.dyn.fnv to i64");
+    emit("  %ni.c = call ptr @arrow_str_copy(ptr @.dyn.fnv)");
+    emit("  %ni = ptrtoint ptr %ni.c to i64");
     emit("  ret i64 %ni");
     emit("tnone:");
-    emit("  %nni = ptrtoint ptr @.dyn.none to i64");
+    emit("  %nni.c = call ptr @arrow_str_copy(ptr @.dyn.none)");
+    emit("  %nni = ptrtoint ptr %nni.c to i64");
     emit("  ret i64 %nni");
     emit("opq:");
     emit("  %op = call ptr @arrow_to_str(i64 %pay)");
-    emit("  %oi = ptrtoint ptr %op to i64");
+    emit("  %oc = call ptr @arrow_str_copy(ptr %op)");
+    emit("  %oi = ptrtoint ptr %oc to i64");
     emit("  ret i64 %oi");
     emit("}");
     emit("");
@@ -5597,9 +5731,10 @@ fn emit_substring_helper() {
     emit("define i64 @arrow_substring(i64 %si, i64 %start, i64 %end) {");
     emit("entry:");
     emit("  %sp = inttoptr i64 %si to ptr");
-    emit("  %sl = sub i64 %end, %start");
-    emit("  %bs = add i64 %sl, 1");
-    emit("  %buf = call ptr @arena_alloc(i64 %bs)");
+    emit("  %span = sub i64 %end, %start");
+    emit("  %empty = icmp slt i64 %span, 0");
+    emit("  %sl = select i1 %empty, i64 0, i64 %span");
+    emit("  %buf = call ptr @arrow_str_new(i64 %sl)");
     emit("  %src = getelementptr i8, ptr %sp, i64 %start");
     emit("  %idx = alloca i64");
     emit("  store i64 0, ptr %idx");
@@ -5641,10 +5776,17 @@ fn emit_strcat_helper() {
     emit("  %ll = call i64 @strlen(ptr %lp)");
     emit("  %rl = call i64 @strlen(ptr %rp)");
     emit("  %tl = add i64 %ll, %rl");
-    emit("  %bs = add i64 %tl, 1");
-    emit("  %buf = call ptr @arena_alloc(i64 %bs)");
+    emit("  %buf = call ptr @arrow_str_new(i64 %tl)");
     emit("  call ptr @strcpy(ptr %buf, ptr %lp)");
     emit("  call ptr @strcat(ptr %buf, ptr %rp)");
+    emit("  %lmade = icmp ult i64 %li, 1048576");
+    emit("  %lpi = ptrtoint ptr %lp to i64");
+    emit("  %ldrop = select i1 %lmade, i64 %lpi, i64 0");
+    emit("  call i64 @arrow_str_release(i64 %ldrop)");
+    emit("  %rmade = icmp ult i64 %ri, 1048576");
+    emit("  %rpi = ptrtoint ptr %rp to i64");
+    emit("  %rdrop = select i1 %rmade, i64 %rpi, i64 0");
+    emit("  call i64 @arrow_str_release(i64 %rdrop)");
     emit("  %res = ptrtoint ptr %buf to i64");
     emit("  ret i64 %res");
     emit("}");
@@ -5678,13 +5820,13 @@ fn emit_read_file_helper() {
     emit("  br i1 %unsized, label %closed, label %read");
     emit("read:");
     emit("  call i32 @fseek(ptr %fp, i64 0, i32 0)");
-    emit("  %bufsz = add i64 %size, 1");
-    emit("  %buf = call ptr @malloc(i64 %bufsz)");
+    emit("  %buf = call ptr @arrow_str_new(i64 %size)");
     emit("  %got = call i64 @fread(ptr %buf, i64 1, i64 %size, ptr %fp)");
     emit("  %endp = getelementptr i8, ptr %buf, i64 %got");
     emit("  store i8 0, ptr %endp");
     emit("  call i32 @fclose(ptr %fp)");
     emit("  %bufv = ptrtoint ptr %buf to i64");
+    emit("  call i64 @arrow_str_pin(i64 %bufv)");
     emit("  store i64 3, ptr %cell");
     emit("  store i64 %bufv, ptr %payload");
     emit("  br label %done");
@@ -6098,7 +6240,7 @@ fn emit_print_helpers() {
 fn emit_input_helper() {
     emit("define ptr @arrow_input() {");
     emit("entry:");
-    emit("  %buf = call ptr @malloc(i64 4096)");
+    emit("  %buf = call ptr @arrow_str_new(i64 4095)");
     if (is_win[0] = 1) {
         emit("  %stdin = call ptr @__acrt_iob_func(i32 0)");
     } else if (is_mac[0] = 1) {
@@ -6177,6 +6319,7 @@ if (rc_detect = 0) {
 //      { kind: "reg",        name: str,  type: Type }   // %name
 //      { kind: "const_int",  val: int,   type: Type }   // literal integer
 //      { kind: "const_str",  id: str,    type: Type }   // @strN (pooled)
+//      { kind: "const_sym",  id: str,    type: Type }   // @name, a global symbol
 //      { kind: "label",      name: str,                 }  // basic-block label
 //      { kind: "global",     name: str,  type: Type }   // @g_name
 //
@@ -6259,10 +6402,9 @@ fn ir_const_str(id: str) {
     return {kind: "const_str", id: id, type: T.mk_str()};
 }
 
-// Variant that takes a custom id (e.g. "fmt") rather than the auto-generated
-// "strN". Used by hand-built IR code that wants specific global names.
+// A global symbol by its name, such as a function passed as a pointer.
 fn ir_const_str_raw(id: str) {
-    return {kind: "const_str", id: id, type: T.mk_str()};
+    return {kind: "const_sym", id: id, type: T.mk_str()};
 }
 
 fn ir_label(name: str) {
@@ -6631,7 +6773,7 @@ fn ir_render_module_to_lines(m) {
     while (i < len(m.str_table)) {
         var ste <- m.str_table[i];
         var bytelen <- irr.ir_str_len(ste.text);
-        emit("@" + ste.id + " = private constant [" + bytelen + " x i8] c\"" + irr.ir_escape(ste.text) + "\\00\"");
+        emit("@" + ste.id + " = private constant { i64, [" + bytelen + " x i8] } { i64 -1, [" + bytelen + " x i8] c\"" + irr.ir_escape(ste.text) + "\\00\" }");
         i <- i + 1;
     }
     // Globals
@@ -6706,7 +6848,12 @@ fn ir_builder_new(f, entry_bb, mod) {
         // constants or externs (e.g. StringLit, PrintStmt).
         mod: mod,
         // An arrow fn body: its returns are cells (see ReturnStmt).
-        is_arrow: false
+        is_arrow: false,
+        // The strings built inside the statement being emitted
+        // (ir_str_temp), and the slots of the str variables the function
+        // lets go of where it returns (ir_store_local).
+        str_temps: [],
+        str_vars: []
     };
 }
 
@@ -6762,6 +6909,8 @@ fn ir_get_local_slot(b, name: str): str {
     // Always emit allocas in the entry block (first block of the function).
     // LLVM convention; also keeps alloca out of loops where it would reset each iter.
     ir_push_inst(b.func.blocks[0], ii_alloca(reg, T.mk_int()));
+    // Empty until its first store: the function's exit reads every str slot.
+    ir_push_inst(b.func.blocks[0], ii_store(ir_const_int(0), ir_reg(reg, T.mk_int())));
     return reg;
 }
 
@@ -7001,6 +7150,12 @@ fn ir_emit_expr(b, nd) {
         if (!is_loc && is_global(nd.name)) {
             var tmp <- ir_fresh_tmp(b, "ld");
             ir_push_inst(b.cur_block, ii_load(tmp, T.mk_int(), ir_reg("@g_" + nd.name, T.mk_int())));
+            // A function called before the value is used can assign the
+            // global: the statement holds the string it read.
+            if (get_var_type(nd.name).kind = "str") {
+                ir_str_retain(b, ir_reg(tmp, T.mk_int()));
+                ir_str_temp(b, ir_reg(tmp, T.mk_int()));
+            }
             return ir_reg(tmp, T.mk_int());
         }
         // Reference to a regular FnDecl as a value (e.g. apply(add, 10, 20)).
@@ -7043,7 +7198,9 @@ fn ir_emit_expr(b, nd) {
             var arm <- nd.arms[mi];
             if (arm.wild) {
                 // Coerce the arm value into the result type (3c).
+                var wfirst <- len(b.str_temps);
                 var wv <- ir_coerce_slot_value(b, arm.value, R);
+                ir_match_arm_done(b, wv, R, wfirst);
                 ir_push_inst(b.cur_block, ii_store(wv, ir_reg(res_slot, T.mk_int())));
                 if (b.cur_block.terminator = false) { ir_set_terminator(b.cur_block, ii_br(join_lbl)); }
             } else {
@@ -7097,6 +7254,7 @@ fn ir_emit_expr(b, nd) {
                 ir_push_inst(b.cur_block, ii_union_payload(payload, cell));
                 var slot <- ir_fresh_tmp(b, "mxbind");
                 ir_push_inst(b.func.blocks[0], ii_alloca(slot, T.mk_int()));
+                ir_push_inst(b.func.blocks[0], ii_store(ir_const_int(0), ir_reg(slot, T.mk_int())));
                 var li <- 0;
                 var found <- false;
                 while (li < len(b.locals)) {
@@ -7120,7 +7278,9 @@ fn ir_emit_expr(b, nd) {
                 fld_rec <- arm_destructure_emit_bind(b, bn, arm.ptype, arm_nodes);
             }
             // Coerce the arm value into the result type (3c).
+            var afirst <- len(b.str_temps);
             var av <- ir_coerce_slot_value(b, arm.value, R);
+            ir_match_arm_done(b, av, R, afirst);
             ir_push_inst(b.cur_block, ii_store(av, ir_reg(res_slot, T.mk_int())));
             if (bn != "") {
                 arm_destructure_emit_restore(b, fld_rec);
@@ -7153,6 +7313,7 @@ fn ir_emit_expr(b, nd) {
         b.cur_block <- join_bb;
         var result <- ir_fresh_tmp(b, "mxresv");
         ir_push_inst(b.cur_block, ii_load(result, T.mk_int(), ir_reg(res_slot, T.mk_int())));
+        if (R.kind = "str") { ir_str_temp(b, ir_reg(result, R)); }
         return ir_reg(result, R);
     }
     if (nd.node = "BinOp") {
@@ -7291,13 +7452,13 @@ fn ir_emit_expr(b, nd) {
             var iarg <- ir_emit_arg_want(b, nd.args[1], 0);
             var tmp <- ir_fresh_tmp(b, "ca");
             ir_push_inst(b.cur_block, ii_char_at(tmp, sarg, iarg));
-            return ir_reg(tmp, T.mk_str());
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
         }
         if (nm = "from_char_code") {
             var arg <- ir_emit_arg_want(b, nd.args[0], 0);
             var tmp <- ir_fresh_tmp(b, "fcc");
             ir_push_inst(b.cur_block, ii_from_char_code(tmp, arg));
-            return ir_reg(tmp, T.mk_str());
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
         }
         if (nm = "substring") {
             var sarg <- ir_emit_arg_want(b, nd.args[0], 3);
@@ -7305,7 +7466,7 @@ fn ir_emit_expr(b, nd) {
             var edarg <- ir_emit_arg_want(b, nd.args[2], 0);
             var tmp <- ir_fresh_tmp(b, "sub");
             ir_push_inst(b.cur_block, ii_substring(tmp, sarg, stargv, edarg));
-            return ir_reg(tmp, T.mk_str());
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
         }
         if (nm = "read_file") {
             var arg <- ir_emit_arg_want(b, nd.args[0], 3);
@@ -7367,7 +7528,7 @@ fn ir_emit_expr(b, nd) {
             } else {
                 ir_push_inst(b.cur_block, ii_input(tmp));
             }
-            return ir_reg(tmp, T.mk_str());
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
         }
         if (nm = "args") {
             // Two forms: args() returns argc-1 (script arg count, excluding
@@ -7380,7 +7541,7 @@ fn ir_emit_expr(b, nd) {
             }
             var iarg <- ir_emit_arg_want(b, nd.args[0], 0);
             ir_push_inst(b.cur_block, ir_inst("args_get", tmp, T.mk_str(), [iarg], false));
-            return ir_reg(tmp, T.mk_str());
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
         }
 
         // A variable holding a closure: a local (which shadows a function of
@@ -7446,6 +7607,10 @@ fn ir_emit_expr(b, nd) {
                 }
             }
         }
+        // A function that returns a str hands its caller a reference.
+        if (cfi != false) {
+            if (cfi.ret_type.kind = "str") { ir_str_temp(b, ir_reg(tmp, T.mk_int())); }
+        }
         return ir_reg(tmp, T.mk_int());
     }
     if (nd.node = "ArrayLit") {
@@ -7493,7 +7658,7 @@ fn ir_emit_expr(b, nd) {
         if (ot.kind = "str") {
             var tmp <- ir_fresh_tmp(b, "ca");
             ir_push_inst(b.cur_block, ii_char_at(tmp, obj, gidx));
-            return ir_reg(tmp, T.mk_str());
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
         }
         var tmp <- ir_fresh_tmp(b, "idx");
         ir_push_inst(b.cur_block, ii_array_get(tmp, T.mk_int(), obj, gidx));
@@ -7794,6 +7959,7 @@ fn ir_emit_expr(b, nd) {
                 } else {
                     rv <- ir_wrap_any(sub, rv, nd.ret_type_ann);
                 }
+                ir_release_stmt_temps(sub, 0);
                 ir_set_terminator(sub.cur_block, ii_ret(rv));
                 ret_type_inferred <- nd.ret_type_ann;
             } else {
@@ -7806,6 +7972,7 @@ fn ir_emit_expr(b, nd) {
                 if (ebt.kind != "any" && ebt.kind != "union") {
                     v <- ir_wrap_any(sub, v, ebt);
                 }
+                ir_release_stmt_temps(sub, 0);
                 ir_set_terminator(sub.cur_block, ii_ret(v));
                 ret_type_inferred <- T.mk_any();
             }
@@ -7818,6 +7985,7 @@ fn ir_emit_expr(b, nd) {
             if (sub.cur_block.terminator = false) {
                 ir_set_terminator(sub.cur_block, ii_ret(ir_wrap_any(sub, ir_const_int(0), {kind: "none"})));
             }
+            ir_fn_release_at_exit(sub);
             // After infer_body, declared_fns[afn_name].ret_type holds the
             // inferred return type (or any if inference couldn't decide).
             var fi_after <- find_fn(afn_name);
@@ -8051,25 +8219,27 @@ fn ir_emit_binop(b, nd) {
             if (lt.kind = "int") {
                 var t <- ir_fresh_tmp(b, "i2s");
                 ir_push_inst(b.cur_block, ii_int_to_str(t, lhs));
-                lhs_s <- ir_reg(t, T.mk_str());
+                lhs_s <- ir_str_temp(b, ir_reg(t, T.mk_str()));
             }
             if (rt.kind = "int") {
                 var t <- ir_fresh_tmp(b, "i2s");
                 ir_push_inst(b.cur_block, ii_int_to_str(t, rhs));
-                rhs_s <- ir_reg(t, T.mk_str());
+                rhs_s <- ir_str_temp(b, ir_reg(t, T.mk_str()));
             }
+            if (lt.kind = "float" || lt.kind = "bool") { lhs_s <- ir_concat_text(b, lhs, lt); }
+            if (rt.kind = "float" || rt.kind = "bool") { rhs_s <- ir_concat_text(b, rhs, rt); }
             // Tagged-any sides convert to a string by tag before the concat.
             if (lt.kind = "any") {
                 var lds <- ir_dyn_side(b, lhs, lt);
                 var lt2 <- ir_fresh_tmp(b, "dstr");
                 ir_push_inst(b.cur_block, ii_dyn_str(lt2, lds.t, lds.p));
-                lhs_s <- ir_reg(lt2, T.mk_str());
+                lhs_s <- ir_str_temp(b, ir_reg(lt2, T.mk_str()));
             }
             if (rt.kind = "any") {
                 var rds <- ir_dyn_side(b, rhs, rt);
                 var rt2 <- ir_fresh_tmp(b, "dstr");
                 ir_push_inst(b.cur_block, ii_dyn_str(rt2, rds.t, rds.p));
-                rhs_s <- ir_reg(rt2, T.mk_str());
+                rhs_s <- ir_str_temp(b, ir_reg(rt2, T.mk_str()));
             }
             // A none side of str concatenation renders
             // as the text "none" (interp _format parity).
@@ -8087,7 +8257,7 @@ fn ir_emit_binop(b, nd) {
             }
             var tmp <- ir_fresh_tmp(b, "scat");
             ir_push_inst(b.cur_block, ii_strcat(tmp, lhs_s, rhs_s));
-            return ir_reg(tmp, T.mk_str());
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
         }
         var pf <- (lt.kind = "float" || rt.kind = "float");
         var la <- ir_arith_any(b, lhs, lt, pf);
@@ -8428,6 +8598,9 @@ fn cell_has_member_word(tag: int): bool {
     return tag = any_tag_of("array") || tag = any_tag_of("struct") || tag = any_tag_of("fn");
 }
 fn ir_push_cell(block, dst: str, tag: int, payload, member: int): int {
+    if (tag = any_tag_of("str") && payload.kind = "reg") {
+        ir_push_inst(block, ii_call(dst + ".pin", T.mk_int(), "arrow_str_pin", [payload]));
+    }
     if (cell_has_member_word(tag)) {
         ir_push_inst(block, ii_union_cell(dst, ir_const_int(tag), payload, ir_const_int(member)));
     } else {
@@ -8557,8 +8730,141 @@ fn ir_emit_arg_want(b, e, want: int) {
 }
 
 // A condition or an operand of '&&', '||': an any value must hold a bool.
+// ── Strings and what holds them ─────────────────────────────────────
+//
+// A string built when the program runs is freed when nothing holds it any
+// more. Three things hold one, each with its own reference:
+//   - the statement that built it, until it ends (ir_str_temp);
+//   - a str variable: a local or a parameter until the function returns,
+//     a global until it is assigned again (ir_store_local, ir_store_global);
+//   - the caller of a function that returns a str.
+// Cells are not counted yet, so a string that goes into a cell (an any
+// value, an array element, a struct field, a union) is never freed
+// (arrow_str_pin), and neither is the string of a variable an arrow fn
+// captured. A string read out of a cell is therefore safe to use as it is.
+fn ir_str_call(b, helper: str, v): int {
+    ir_push_inst(b.cur_block, ii_call(ir_fresh_tmp(b, "sref"), T.mk_int(), helper, [v]));
+    return 0;
+}
+fn ir_str_retain(b, v): int { return ir_str_call(b, "arrow_str_retain", v); }
+fn ir_str_release(b, v): int { return ir_str_call(b, "arrow_str_release", v); }
+fn ir_str_pin(b, v): int { return ir_str_call(b, "arrow_str_pin", v); }
+
+// v is a string that this place in the code just received with a
+// reference of its own (a concatenation, a substring, the result of a
+// call): the statement holds it.
+fn ir_str_temp(b, v) {
+    push(b.str_temps, v.name);
+    return v;
+}
+
+// Lets go of the strings held since the statement (or the condition, or
+// the match expression arm) began at str_temps[first]. Each was built
+// on the way here, so its register is still in reach.
+fn ir_release_stmt_temps(b, first: int): int {
+    if (b.cur_block.terminator = false) {
+        var i <- first;
+        while (i < len(b.str_temps)) {
+            ir_str_release(b, ir_reg(b.str_temps[i], T.mk_int()));
+            i <- i + 1;
+        }
+    }
+    while (len(b.str_temps) > first) { pop(b.str_temps); }
+    return 0;
+}
+
+fn ir_str_var(b, slot: str): int {
+    var i <- 0;
+    while (i < len(b.str_vars)) {
+        if (b.str_vars[i] = slot) { return 0; }
+        i <- i + 1;
+    }
+    push(b.str_vars, slot);
+    return 0;
+}
+
+// A str variable holds its string: the new one is kept before the old one
+// is let go, since they can be the same string.
+fn ir_store_global(b, name: str, v, holds_str: bool): int {
+    var g <- ir_reg("@g_" + name, T.mk_int());
+    if (holds_str) {
+        ir_str_retain(b, v);
+        var old <- ir_fresh_tmp(b, "sold");
+        ir_push_inst(b.cur_block, ii_load(old, T.mk_int(), g));
+        ir_str_release(b, ir_reg(old, T.mk_int()));
+    }
+    ir_push_inst(b.cur_block, ii_store(v, g));
+    return 0;
+}
+fn ir_store_local(b, slot: str, name: str, v, holds_str: bool): int {
+    if (holds_str) {
+        if (ir_is_boxed(b, name)) {
+            ir_str_pin(b, v);
+        } else {
+            ir_str_retain(b, v);
+            var old <- ir_fresh_tmp(b, "sold");
+            ir_push_inst(b.cur_block, ii_load(old, T.mk_int(), ir_reg(slot, T.mk_int())));
+            ir_str_release(b, ir_reg(old, T.mk_int()));
+            ir_str_var(b, slot);
+        }
+    }
+    ir_emit_store_to_slot(b, slot, name, v);
+    return 0;
+}
+
+// The value of a match expression arm outlives the strings built for it.
+fn ir_match_arm_done(b, v, result_t, first: int): int {
+    if (result_t.kind = "str") { ir_str_retain(b, v); }
+    ir_release_stmt_temps(b, first);
+    return 0;
+}
+
+// A function with str variables lets go of them where it returns: every
+// `ret` becomes a jump to one block that does it.
+fn ir_fn_release_at_exit(b): int {
+    if (len(b.str_vars) = 0) { return 0; }
+    var ret_slot <- ir_fresh_tmp(b, "retv");
+    ir_push_inst(b.func.blocks[0], ii_alloca(ret_slot, T.mk_int()));
+    var exit_lbl <- ir_fresh_block_lbl(b, "exit");
+    var i <- 0;
+    while (i < len(b.func.blocks)) {
+        var bb <- b.func.blocks[i];
+        if (bb.terminator != false) {
+            if (bb.terminator.op = "ret") {
+                ir_push_inst(bb, ii_store(bb.terminator.operands[0], ir_reg(ret_slot, T.mk_int())));
+                bb.terminator <- ii_br(exit_lbl);
+            }
+        }
+        i <- i + 1;
+    }
+    var exit_bb <- ir_block(exit_lbl);
+    ir_fn_add_block(b.func, exit_bb);
+    b.cur_block <- exit_bb;
+    i <- 0;
+    while (i < len(b.str_vars)) {
+        var held <- ir_fresh_tmp(b, "sheld");
+        ir_push_inst(exit_bb, ii_load(held, T.mk_int(), ir_reg(b.str_vars[i], T.mk_int())));
+        ir_str_release(b, ir_reg(held, T.mk_int()));
+        i <- i + 1;
+    }
+    var out <- ir_fresh_tmp(b, "retv");
+    ir_push_inst(exit_bb, ii_load(out, T.mk_int(), ir_reg(ret_slot, T.mk_int())));
+    ir_set_terminator(exit_bb, ii_ret(ir_reg(out, T.mk_int())));
+    return 0;
+}
+
+// The text of a float or a bool in a concatenation.
+fn ir_concat_text(b, v, t) {
+    var text <- ir_fresh_tmp(b, "dstr");
+    ir_push_inst(b.cur_block, ii_dyn_str(text, ir_const_int(any_want_of(t)), v));
+    return ir_str_temp(b, ir_reg(text, T.mk_str()));
+}
+
 fn ir_emit_cond(b, e) {
-    return ir_emit_arg_want(b, e, any_tag_of("bool"));
+    var first <- len(b.str_temps);
+    var cond <- ir_emit_arg_want(b, e, any_tag_of("bool"));
+    ir_release_stmt_temps(b, first);
+    return cond;
 }
 
 fn ir_union_none_ret(b, ut): Val {
@@ -8981,9 +9287,25 @@ fn ir_emit_value_for_slot(b, expr, slot_t) {
     }
     return ir_emit_expr(b, expr);
 }
+fn ir_stmt_is_simple(stmt): bool {
+    return stmt.node = "Assignment" || stmt.node = "IndexAssign" || stmt.node = "DotAssign"
+        || stmt.node = "PrintStmt" || stmt.node = "ExprStmt" || stmt.node = "CallExpr";
+}
+
+// A statement lets go of the strings built inside it when it ends. The
+// statements that hold other statements do it where their own expression
+// has been used (ir_emit_cond, the head of a match, a return).
 fn ir_emit_stmt(b, stmt): int {
+    var first <- len(b.str_temps);
+    var done <- ir_emit_stmt_node(b, stmt);
+    if (ir_stmt_is_simple(stmt)) { ir_release_stmt_temps(b, first); }
+    return done;
+}
+
+fn ir_emit_stmt_node(b, stmt): int {
     if (stmt.node = "SourceFile") { src_filename[0] <- stmt.path; return 0; }
     if (stmt.node = "ReturnStmt") {
+        var ret_first <- len(b.str_temps);
         if (stmt.expr = false) {
             // bare `return;` — a `| none`-returning fn yields the none
             // member; otherwise keep the raw terminator.
@@ -9041,6 +9363,12 @@ fn ir_emit_stmt(b, stmt): int {
             // An arrow fn's result is a cell on every call path: a value
             // built for a concrete return annotation is wrapped by it.
             if (b.is_arrow && !eff_any && rslot.kind != "" && rslot.kind != "union") { v <- ir_wrap_any(b, v, rslot); }
+            // The caller of a function that returns a str receives a
+            // reference; the strings built for this statement go first.
+            if (rfn != false && !eff_any && !b.is_arrow) {
+                if (rfn.ret_type.kind = "str") { ir_str_retain(b, v); }
+            }
+            ir_release_stmt_temps(b, ret_first);
             ir_set_terminator(b.cur_block, ii_ret(v));
         }
         return 0;
@@ -9128,26 +9456,29 @@ fn ir_emit_stmt(b, stmt): int {
         // At the top-level synthetic frame (__main_logic), top-level vars
         // ARE the globals, so both forms route to @g_x — unless a match
         // arm has given the name a local slot for the arm's body.
+        var holds_str <- slot_t.kind = "str";
+        // A string in a slot of unknown type is not counted there.
+        if (slot_t.kind = "" && rhs_t.kind = "str") { ir_str_pin(b, v); }
         var is_top_level <- (b.func.name = "__main_logic");
         if (is_top_level && is_global(stmt.name) && !ir_has_local_slot(b, stmt.name)) {
-            ir_push_inst(b.cur_block, ii_store(v, ir_reg("@g_" + stmt.name, T.mk_int())));
+            ir_store_global(b, stmt.name, v, holds_str);
         } else {
             if (stmt.is_decl) {
                 var slot <- ir_get_local_slot(b, stmt.name);
-                ir_emit_store_to_slot(b, slot, stmt.name, v);
+                ir_store_local(b, slot, stmt.name, v, holds_str);
             } else {
                 if (ir_has_local_slot(b, stmt.name)) {
                     var slot2 <- ir_get_local_slot(b, stmt.name);
-                    ir_emit_store_to_slot(b, slot2, stmt.name, v);
+                    ir_store_local(b, slot2, stmt.name, v, holds_str);
                 } else {
                     if (is_global(stmt.name)) {
-                        ir_push_inst(b.cur_block, ii_store(v, ir_reg("@g_" + stmt.name, T.mk_int())));
+                        ir_store_global(b, stmt.name, v, holds_str);
                     } else {
                         // Defensive fall-through. The scope checker should
                         // have rejected this; if we reach here, behave as
                         // the old auto-declare did and emit a local.
                         var slot3 <- ir_get_local_slot(b, stmt.name);
-                        ir_emit_store_to_slot(b, slot3, stmt.name, v);
+                        ir_store_local(b, slot3, stmt.name, v, holds_str);
                     }
                 }
             }
@@ -9215,7 +9546,9 @@ fn ir_emit_stmt(b, stmt): int {
         return 0;
     }
     if (stmt.node = "MatchStmt") {
+        var head_first <- len(b.str_temps);
         var cell <- ir_emit_expr(b, stmt.scrutinee);
+        ir_release_stmt_temps(b, head_first);
         var ut <- typeof_expr(stmt.scrutinee);
         if (ut.kind != "union" && ut.kind != "any") { return 0; }
         var join_lbl <- ir_fresh_block_lbl(b, "mjoin");
@@ -9277,6 +9610,7 @@ fn ir_emit_stmt(b, stmt): int {
                 ir_push_inst(b.cur_block, ii_union_payload(payload, cell));
                 var slot <- ir_fresh_tmp(b, "mbind");
                 ir_push_inst(b.func.blocks[0], ii_alloca(slot, T.mk_int()));
+                ir_push_inst(b.func.blocks[0], ii_store(ir_const_int(0), ir_reg(slot, T.mk_int())));
                 var li <- 0;
                 var found <- false;
                 while (li < len(b.locals)) {
@@ -9674,6 +10008,24 @@ fn emit_function_via_ir(nd, mod) {
         }
     }
 
+    // A str parameter holds its string like a str variable.
+    var held_fn <- find_fn(nd.name);
+    if (held_fn != false) {
+        var hp <- 0;
+        while (hp < len(nd.params) && hp < len(held_fn.param_types_ann)) {
+            if (held_fn.param_types_ann[hp].kind = "str") {
+                var harg <- ir_reg("%" + nd.params[hp] + ".arg", T.mk_int());
+                if (ir_is_boxed(b, nd.params[hp])) {
+                    ir_str_pin(b, harg);
+                } else {
+                    ir_str_retain(b, harg);
+                    ir_str_var(b, ir_get_local_slot(b, nd.params[hp]));
+                }
+            }
+            hp <- hp + 1;
+        }
+    }
+
     // Body
     i <- 0;
     while (i < len(nd.body)) {
@@ -9691,6 +10043,7 @@ fn emit_function_via_ir(nd, mod) {
             ir_set_terminator(b.cur_block, ii_ret(ir_const_int(0)));
         }
     }
+    ir_fn_release_at_exit(b);
 
     // Restore caller's type-tracking state.
     alloc_vars[0] <- old_vars;
@@ -9794,6 +10147,8 @@ fn llvm_emit_preamble() {
     emit("declare ptr @malloc(i64)");
     emit("declare ptr @realloc(ptr, i64)");
     emit("declare void @free(ptr)");
+    emit("declare ptr @memset(ptr, i32, i64)");
+    emit("declare ptr @getenv(ptr)");
     emit("declare i64 @strlen(ptr)");
     emit("declare ptr @strcpy(ptr, ptr)");
     emit("declare ptr @strcat(ptr, ptr)");
@@ -9839,6 +10194,7 @@ fn llvm_emit_runtime() {
     emit_dyn_helpers();
     emit_keys_helper();
     emit_struct_find_helper();
+    emit_string_helpers();
     emit_itoa_helper();
     emit_substring_helper();
     emit_strcat_helper();
@@ -9859,6 +10215,10 @@ fn llvm_emit_main_wrapper() {
     emit("  %argv64 = ptrtoint ptr %argv to i64");
     emit("  store i64 %argv64, ptr @g_argv");
     emit("  call void @arena_init(i64 268435456)");
+    emit("  %poison.env = call ptr @getenv(ptr @.rt.strpoison)");
+    emit("  %poison.set = icmp ne ptr %poison.env, null");
+    emit("  %poison.on = zext i1 %poison.set to i64");
+    emit("  store i64 %poison.on, ptr @arrow_str_poison");
     emit("  %ml = call i64 @__main_logic()");
     emit("  ret i64 0");
     emit("}");

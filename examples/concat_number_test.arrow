@@ -1,0 +1,18 @@
+// EXPECT: ok
+//OUT: half 0.5, sum 0.30000000000000004, whole 2.0
+//OUT: 1.5 first
+//OUT: flag true false
+//OUT: through any: 2.5 true none
+//OUT: 0:false 1:true 2:false 
+
+// A float and a bool in a concatenation read as print shows them.
+
+fn same(v) { return v; }
+print("half " + 0.5 + ", sum " + (0.1 + 0.2) + ", whole " + 2.0);
+print(1.5 + " first");
+print("flag " + true + " " + false);
+print("through any: " + same(2.5) + " " + same(true) + " " + same(none));
+var total <- "";
+var n <- 0;
+while (n < 3) { total <- total + n + ":" + (n = 1) + " "; n <- n + 1; }
+print(total);
