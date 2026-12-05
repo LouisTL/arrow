@@ -1,0 +1,108 @@
+// EXPECT: ok
+//OUT: label1:1
+//OUT: i1:2:1
+//OUT: rec1:1 other4
+//OUT: t1:1:1
+//OUT: label1/1/new2
+//OUT: ["label1", "i1:1", "new2"]
+//OUT: label1:2 true
+//OUT: ["loose1"]
+//OUT: text6
+//OUT: label1:1 j3:1:0
+//OUT: label1?new2?
+//OUT: note1:2 changed2
+//OUT: ["e1", "s1a", "s1ab"]
+//OUT: 42
+//OUT: ["x1", "more", "more"]
+//OUT: r21
+//OUT: w1!!
+//OUT: w2!
+
+// The value of a captured variable stays usable while a call in the same
+// statement assigns the variable.
+
+type Rec <- {name: str, tags: [str]};
+fn both(a: str, n: int): str { return a + ":" + n; }
+fn first(xs: [str], n: int): str { return xs[0] + ":" + len(xs) + ":" + n; }
+
+fn run(): int {
+    var label <- "label" + 1;
+    var items <- ["i" + 1, "i" + 2];
+    var rec: Rec <- {name: "rec" + 1, tags: ["t" + 1]};
+    var loose: any <- ["loose" + 1];
+    var wipe <- () => {
+        label <- "new" + 2;
+        items <- ["j" + 3];
+        rec <- {name: "other" + 4, tags: ["u" + 5]};
+        loose <- "text" + 6;
+        return 1;
+    };
+    var reset <- () => {
+        label <- "label" + 1;
+        items <- ["i" + 1, "i" + 2];
+        rec <- {name: "rec" + 1, tags: ["t" + 1]};
+        loose <- ["loose" + 1];
+        return 0;
+    };
+    // Read, then a call that assigns the variable.
+    print(both(label, wipe()));
+    reset();
+    print(first(items, wipe()));
+    reset();
+    print(both(rec.name, wipe()) + " " + rec.name);
+    reset();
+    print(first(rec.tags, wipe()));
+    reset();
+    print(label + "/" + wipe() + "/" + label);
+    reset();
+    var kept <- [label, both(items[0], wipe()), label];
+    print(kept);
+    reset();
+    print(both(label, wipe() + wipe()) + " " + (wipe() = 1 && label = "new2"));
+    reset();
+    match (loose) {
+        l: [any] => { wipe(); print(l); print(loose); }
+        s: str => { print(s); }
+    }
+    reset();
+    // The same reads inside an arrow fn that captures the variables.
+    var reader <- () => both(label, wipe()) + " " + first(items, 0);
+    print(reader());
+    reset();
+    var nested <- () => { var inner <- () => label + "?"; var before <- inner(); wipe(); return "" + before + inner(); };
+    print(nested());
+    return 0;
+}
+run();
+
+// At the top level, in a block.
+if (len(both("a", 1)) > 0) {
+    var note <- "note" + 1;
+    var change <- () => { note <- "changed" + 2; return 2; };
+    print(both(note, change()) + " " + note);
+}
+
+// A captured parameter, the name a match arm binds, the variable of a
+// for loop: each is assigned by the arrow fn that captures it.
+fn hold(start: str, extra: [str]) {
+    return (suffix: str) => { start <- start + suffix; push(extra, start); return extra; };
+}
+var h <- hold("s" + 1, ["e" + 1]);
+h("a");
+print(h("b"));
+fn binders(v: int | [str] | Rec): any {
+    match (v) {
+        n: int => { return () => n + 1; }
+        l: [str] => { return () => { l <- l + ["more"]; return l; }; }
+        r: Rec => { return () => r.name + len(r.tags); }
+    }
+    return none;
+}
+var b1 <- binders(41);
+var b2 <- binders(["x" + 1]);
+var b3 <- binders({name: "r" + 2, tags: ["q"]});
+print(b1()); b2(); print(b2()); print(b3());
+var seen: [any] <- [];
+for (w in ["w" + 1, "w" + 2]) { push(seen, () => { w <- w + "!"; return w; }); }
+seen[0]();
+print(seen[0]()); print(seen[1]());

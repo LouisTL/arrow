@@ -1,0 +1,153 @@
+// EXPECT: ok
+//OUT: 8 5 10 15
+//OUT: 7 11 22
+//OUT: 101 1
+//OUT: 8 7
+//OUT: 7 9
+//OUT: kepta1:x:a1
+//OUT: y/replaced
+//OUT: h1:one:2
+//OUT: new:two
+//OUT: h2:three:2 new
+//OUT: 1 60
+//OUT: 60
+//OUT: 8
+//OUT: none
+//OUT: fn 42
+//OUT: 43
+//OUT: none
+//OUT: first
+//OUT: second
+//OUT: 100
+//OUT: 6
+//OUT: 6 15
+//OUT: ["c1", "c2"]
+//OUT: ["c1"]
+//OUT: 3628800
+//OUT: <renamed>
+
+// An arrow fn value is freed when nothing holds it any more, with the
+// variables it captured if no other arrow fn holds them. Each part keeps
+// a value in one holder while the others let go of it.
+
+type Handler <- {name: str, run: (str) => str};
+type Op <- (int) => int;
+
+fn adder(n: int): Op { return (x) => x + n; }
+fn twice(f: Op): Op { return (x) => f(f(x)); }
+fn compose(f: Op, g: Op): Op { return (x) => g(f(x)); }
+fn double(x: int): int { return x * 2; }
+fn apply(f: Op, x: int): int { return f(x); }
+fn apply_any(f, x) { return f(x); }
+
+// A function used as a value, an arrow fn made for one statement.
+print(apply(double, 4) + " " + apply((x) => x + 1, 4) + " " + apply_any(double, 5) + " " + apply_any((x) => x * 3, 5));
+print(adder(3)(4) + " " + twice(adder(5))(1) + " " + compose(adder(1), double)(10));
+
+// A global arrow fn that a call replaces while the statement uses it.
+var current: Op <- adder(100);
+fn swap(n: int): int { current <- adder(n); return n; }
+print(current(swap(1)) + " " + current(0));
+print(apply(current, swap(7)) + " " + current(0));
+var before <- current;
+swap(9);
+print(before(0) + " " + current(0));
+
+// An arrow fn that assigns the variable that holds it, then uses what
+// it captured.
+var worker: (str) => str <- (s) => s;
+fn make_worker(tag: str) {
+    var local <- ["kept" + tag];
+    return (s: str) => {
+        worker <- (t: str) => t + "/replaced";
+        return local[0] + ":" + s + ":" + tag;
+    };
+}
+worker <- make_worker("a" + 1);
+print(worker("x"));
+print(worker("y"));
+
+// In a field and in an element: the call replaces the struct or the
+// element it was read from.
+var handlers: [Handler] <- [];
+fn fresh_handler(): Handler { return {name: "new", run: (t: str) => "new:" + t}; }
+fn handler(tag: str): Handler {
+    var uses <- [tag + "0"];
+    return {name: tag, run: (s: str) => {
+        handlers[0] <- fresh_handler();
+        push(uses, s);
+        return tag + ":" + s + ":" + len(uses);
+    }};
+}
+push(handlers, handler("h" + 1));
+push(handlers, handler("h" + 2));
+print(handlers[0].run("one"));
+print(handlers[0].run("two"));
+print(handlers[1].run("three") + " " + handlers[0].name);
+var fs: [Op] <- [adder(1), adder(2)];
+fn reset_fs(): int { fs[0] <- adder(50); fs[1] <- adder(60); return 0; }
+print(fs[0](reset_fs()) + " " + fs[1](0));
+fs[0] <- fs[0];
+fs[1] <- fs[0];
+print(fs[1](10));
+
+// In any values and unions.
+var loose: any <- adder(7);
+var other: any <- loose;
+loose <- "text";
+print(other(1));
+var maybe: ((int) => int) | none <- none;
+fn describe(m: ((int) => int) | none): str { return match (m) { f: (int) => int => "fn " + f(1), none => "none" }; }
+print(describe(maybe));
+maybe <- adder(41);
+print(describe(maybe));
+match (maybe) {
+    f: (int) => int => { maybe <- none; print(f(2)); }
+    none => { print("none"); }
+}
+print(describe(maybe));
+var once: any <- none;
+once <- () => { once <- () => "second"; return "first"; };
+print(once()); print(once());
+
+// Arrow fns that capture arrow fns: a long chain is freed at once.
+var chain: Op <- (x) => x;
+var i <- 0;
+while (i < 100) { chain <- compose(chain, adder(1)); i <- i + 1; }
+print(chain(0));
+while (i < 20000) { chain <- compose(chain, adder(1)); i <- i + 1; }
+chain <- adder(5);
+print(chain(1));
+var curry <- (a) => (b) => (c) => a + b + c;
+var add10 <- curry(4)(6);
+print(curry(1)(2)(3) + " " + add10(5));
+
+// Two arrow fns share the variables they capture.
+fn counter() {
+    var n <- 0;
+    var names: [str] <- [];
+    return [() => { n <- n + 1; push(names, "c" + n); return n; }, () => names];
+}
+var pair <- counter();
+pair[0](); pair[0]();
+var pair2 <- counter();
+pair2[0]();
+print(pair[1]()); print(pair2[1]());
+
+// An arrow fn and the variable it calls itself through hold each other;
+// a struct and the arrow fn in its field too.
+fn fact(n: int): int {
+    var go: (int) => int <- (k) => k;
+    go <- (k) => { if (k <= 1) { return 1; } return k * go(k - 1); };
+    return go(n);
+}
+print(fact(10));
+type Widget <- {name: str, render: any};
+fn widget(name: str): Widget {
+    var w: Widget <- {name: name, render: none};
+    w.render <- () => "<" + w.name + ">";
+    return w;
+}
+var w1 <- widget("w" + 1);
+w1.name <- "renamed";
+print(w1.render());

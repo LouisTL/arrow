@@ -170,12 +170,9 @@ fn ir_render_inst(inst): str {
     if (op = "alloca") {
         return inst.dst + " = alloca i64";
     }
-    // heap-allocate an 8-byte cell and return its address as i64.
-    // Used to box captured locals so closures share writable state with
-    // the outer function. Two LLVM instructions: arena_alloc then a
-    // ptrtoint into the destination register so it can flow as an i64.
+    // A box for a captured variable (arrow_box_new).
     if (op = "box_alloc") {
-        return inst.dst + ".p = call ptr @arena_alloc(i64 8)\n  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".p to i64";
+        return inst.dst + " = call i64 @arrow_box_new(i64 " + ir_render_operand(inst.operands[0]) + ")";
     }
     // dereference a box pointer (held as i64) to read the boxed
     // value. inttoptr first so LLVM's `load i64, ptr` type-checks.
@@ -552,49 +549,33 @@ fn ir_render_inst(inst): str {
         return s;
     }
 
-    // ── Closure ops ──
-    // Layout: heap pair [fn_ptr, env_ptr], where env_ptr points at an
-    // arena-allocated array of i64s holding captures.
+    // ── Arrow fn values ──
+    // A block [code, n, box0..] with its count in the word before it
+    // (arrow_fn_new). The value holds each box.
     if (op = "closure_make") {
-        // operands = captured Values (already evaluated by the caller).
-        // extra    = fn_name (the top-level IR Function for this closure).
-        // Allocate env (8 bytes per capture, or 0-len env_ptr=null if no captures)
-        // and pair (16 bytes), store [fn_ptr, env_ptr], return pair pointer i64.
+        // operands = the boxes of the captured variables; extra = fn_name.
         var n <- len(inst.operands);
-        var s <- "";
+        var s <- inst.dst + " = call i64 @arrow_fn_new(ptr @" + inst.extra + ", i64 " + n + ")";
         if (n > 0) {
-            var ebytes <- n * 8;
-            s <- inst.dst + ".env = call ptr @arena_alloc(i64 " + ebytes + ")\n";
+            s <- s + "\n  " + inst.dst + ".f = inttoptr i64 " + inst.dst + " to ptr";
             var i <- 0;
             while (i < n) {
-                s <- s + "  " + inst.dst + ".ep" + i + " = getelementptr i64, ptr " + inst.dst + ".env, i64 " + i + "\n";
-                s <- s + "  store i64 " + ir_render_operand(inst.operands[i]) + ", ptr " + inst.dst + ".ep" + i + "\n";
+                var at <- i + 2;
+                s <- s + "\n  " + inst.dst + ".ep" + i + " = getelementptr i64, ptr " + inst.dst + ".f, i64 " + at;
+                s <- s + "\n  store i64 " + ir_render_operand(inst.operands[i]) + ", ptr " + inst.dst + ".ep" + i;
+                s <- s + "\n  call i64 @arrow_obj_retain(i64 " + ir_render_operand(inst.operands[i]) + ")";
                 i <- i + 1;
             }
-            s <- s + "  " + inst.dst + ".envi = ptrtoint ptr " + inst.dst + ".env to i64\n";
-        } else {
-            // No captures — env_ptr = 0 (null sentinel).
-            s <- inst.dst + ".envi = add i64 0, 0\n";
         }
-        // Pair: [fn_ptr_i64, env_ptr_i64]
-        s <- s + "  " + inst.dst + ".pair = call ptr @arena_alloc(i64 16)\n";
-        s <- s + "  " + inst.dst + ".fnpi = ptrtoint ptr @" + inst.extra + " to i64\n";
-        s <- s + "  store i64 " + inst.dst + ".fnpi, ptr " + inst.dst + ".pair\n";
-        s <- s + "  " + inst.dst + ".envslot = getelementptr i64, ptr " + inst.dst + ".pair, i64 1\n";
-        s <- s + "  store i64 " + inst.dst + ".envi, ptr " + inst.dst + ".envslot\n";
-        s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".pair to i64";
         return s;
     }
     if (op = "closure_call") {
-        // operands = [pair_val, arg0, arg1, ...]
-        // Load fn_ptr and env_ptr from the pair, then indirect-call
-        // (i64, ...args) returning i64.
+        // operands = [the value, arg0, arg1, ...]
+        // The function receives the address of box0, then the user args.
         var s <- inst.dst + ".pp = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n";
-        s <- s + "  " + inst.dst + ".fni = load i64, ptr " + inst.dst + ".pp\n";
-        s <- s + "  " + inst.dst + ".fnp = inttoptr i64 " + inst.dst + ".fni to ptr\n";
-        s <- s + "  " + inst.dst + ".envslot = getelementptr i64, ptr " + inst.dst + ".pp, i64 1\n";
-        s <- s + "  " + inst.dst + ".envi = load i64, ptr " + inst.dst + ".envslot\n";
-        // Build arg list: env first, then user args.
+        s <- s + "  " + inst.dst + ".fnp = load ptr, ptr " + inst.dst + ".pp\n";
+        s <- s + "  " + inst.dst + ".env = getelementptr i64, ptr " + inst.dst + ".pp, i64 2\n";
+        s <- s + "  " + inst.dst + ".envi = ptrtoint ptr " + inst.dst + ".env to i64\n";
         var args_str <- "i64 " + inst.dst + ".envi";
         var i <- 1;
         while (i < len(inst.operands)) {
