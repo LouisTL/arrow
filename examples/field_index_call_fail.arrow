@@ -1,0 +1,37 @@
+// EXPECT: type_fail
+//ERR: target of a field access expected struct but got int
+//ERR: target of an index expected str or array but got int
+//ERR: call to 'flag': expected fn but got bool
+//ERR: target of a field access expected struct but got none
+//ERR: target of a field store expected struct but got int
+//ERR: target of an element store expected array but got str
+//ERR: target of a field access expected struct but got [int]
+//ERR: target of an index expected str or array but got {a: int}
+//ERR: 'for' iterable expected str or array but got int
+//ERR: callee expected fn but got int
+//ERR: call to 'make': argument 1 expected int but got str
+//ERR: cannot use union value of type ((int) => int) | none as the target of a call
+//ERR: 12 type error(s)
+
+// A value takes only the operations its type has: a field on a struct, an
+// element on a str or an array, a call on a fn.
+
+var n <- 5;
+var flag <- true;
+var s <- "abc";
+var xs <- [1, 2];
+var p <- {a: 1};
+fn make(k: int): (int) => int { return (x) => x + k; }
+var maybe: ((int) => int) | none <- (x) => x * 2;
+print(n.x);
+print(n[0]);
+print(flag());
+print(none.x);
+n.x <- 1;
+s[0] <- "x";
+print(xs.x);
+print(p[0]);
+for (c in n) { print(c); }
+print(p.a());
+print(make("s")(5));
+print(maybe(21));

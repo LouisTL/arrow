@@ -1,0 +1,78 @@
+// EXPECT: ok
+//OUT: 9
+//OUT: none
+//OUT: 4
+//OUT: 6
+//OUT: P
+//OUT: 4
+//OUT: [{a: 1}, {b: "five"}, none]
+//OUT: A
+//OUT: [{b: "two"}, {b: "five"}, none]
+//OUT: B
+//OUT: [none, {b: "five"}, none]
+//OUT: N
+//OUT: 3
+//OUT: none
+//OUT: nothing
+//OUT: 7
+//OUT: 5
+//OUT: neg
+//OUT: two
+//OUT: {a: 1}
+
+// A union value assigned, passed or returned at a wider union type keeps
+// the member it holds, and so does a union returned by a function that is
+// called through a function value.
+
+type A <- {a: int};
+type B <- {b: str};
+type P <- {tag: int | str};
+type Q <- {name: str};
+
+fn pick(i: int): A | B | none { if (i = 0) { return {a: 1}; } if (i = 1) { return {b: "two"}; } return none; }
+fn find(i: int): int | none { if (i > 0) { return i; } return none; }
+fn apply(f, x) { return f(x); }
+fn show(x) { print(x); }
+fn widen(v: {tag: int} | none): P | Q | none { return v; }
+fn name_of(v: P | Q | none): str {
+    match (v) { p: P => { return "P"; } q: Q => { return "Q"; } none => { return "none"; } }
+    return "?";
+}
+
+var n: A | none <- {a: 9};
+var w: A | B | none <- n;
+match (w) { x: A => { print(x.a); } y: B => { print(y.b); } none => { print("none"); } }
+n <- none;
+w <- n;
+match (w) { x: A => { print(x.a); } y: B => { print(y.b); } none => { print("none"); } }
+
+var narrow: {tag: int} | none <- {tag: 4};
+var pq: P | Q | none <- narrow;
+match (pq) { p: P => { print(p.tag); } q: Q => { print(q.name); } none => { print("none"); } }
+match (widen({tag: 6})) { p: P => { print(p.tag); } q: Q => { print(q.name); } r: none => { print("none"); } }
+print(name_of(narrow));
+var lam <- (v: {tag: int} | none): P | Q | none => v;
+match (lam(narrow)) { p: P => { print(p.tag); } q: Q => { print(q.name); } r: none => { print("none"); } }
+
+var i <- 0;
+while (i < 3) {
+    var one <- pick(i);
+    var kept: [A | B | none] <- [{a: 5}, {b: "five"}, none];
+    kept[0] <- one;
+    show(kept);
+    match (kept[0]) { x: A => { print("A"); } y: B => { print("B"); } q: none => { print("N"); } }
+    i <- i + 1;
+}
+
+show(apply(find, 3));
+show(apply(find, 0));
+var g <- find;
+match (g(0)) { k: int => { print(k); } q: none => { print("nothing"); } }
+match (g(7)) { k: int => { print(k); } q: none => { print("nothing"); } }
+var typed: (int) => int | none <- find;
+match (typed(5)) { k: int => { print(k); } q: none => { print("nothing"); } }
+var h <- (j: int): int | str => { if (j > 0) { return j; } return "neg"; };
+show(apply(h, 0));
+var both <- pick;
+match (both(1)) { x: A => { print(x.a); } y: B => { print(y.b); } q: none => { print("none"); } }
+show(apply(pick, 0));

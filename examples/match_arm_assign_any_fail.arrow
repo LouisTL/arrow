@@ -1,0 +1,13 @@
+// EXPECT: runtime_fail
+//OUT: 3
+//ERR: Error: expected int in any, got str
+
+// An any value assigned to the name an arm binds is checked against the
+// arm's type when the program runs.
+
+fn same(x) { return x; }
+var v: int | str <- 3;
+match (v) {
+    n: int => { print(n); n <- same("s"); print(n); }
+    s: str => { print(s); }
+}

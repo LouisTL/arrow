@@ -1,0 +1,31 @@
+// EXPECT: ok
+//OUT: 1
+//OUT: 2
+//OUT: 2.5
+//OUT: ok
+//OUT: n!
+//OUT: 8
+//OUT: 1
+//OUT: s
+//OUT: 2.5
+
+// A field of a struct held by an any variable is read at the kind of the
+// value it holds, whatever struct the variable holds before or after.
+
+var p: any <- {items: [1, 2], ratio: 1.5, ok: true, name: "n"};
+print(p.items[0]);
+print(len(p.items));
+print(p.ratio + 1.0);
+if (p.ok) { print("ok"); }
+print(p.name + "!");
+
+var q: any <- {inner: {v: 7}};
+print(q.inner.v + 1);
+
+var r: any <- {x: 1};
+print(r.x);
+r <- {x: "s"};
+print(r.x);
+
+fn last(o) { var t <- o; t <- {x: 2.5}; return t.x; }
+print(last({x: 1}));

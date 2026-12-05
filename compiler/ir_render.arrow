@@ -445,6 +445,17 @@ fn ir_render_inst(inst): str {
         s <- s + "  " + inst.dst + " = load i64, ptr " + inst.dst + ".pp";
         return s;
     }
+    if (op = "union_cell") {
+        // operands = [tag, payload, member]; a 3-word arena cell.
+        var s <- inst.dst + ".p = call ptr @arena_alloc(i64 24)\n";
+        s <- s + "  store i64 " + ir_render_operand(inst.operands[0]) + ", ptr " + inst.dst + ".p\n";
+        s <- s + "  " + inst.dst + ".pp = getelementptr i64, ptr " + inst.dst + ".p, i64 1\n";
+        s <- s + "  store i64 " + ir_render_operand(inst.operands[1]) + ", ptr " + inst.dst + ".pp\n";
+        s <- s + "  " + inst.dst + ".mp = getelementptr i64, ptr " + inst.dst + ".p, i64 2\n";
+        s <- s + "  store i64 " + ir_render_operand(inst.operands[2]) + ", ptr " + inst.dst + ".mp\n";
+        s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".p to i64";
+        return s;
+    }
 
     // ── Cluster-3 string + IO ops ──
 

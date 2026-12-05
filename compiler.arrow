@@ -1648,51 +1648,6 @@ fn get_decl_type(name: str): any {
     return T.mk_unann();
 }
 
-// Track struct field layouts: var_name -> [{fname, ftype}]
-var struct_layouts <- [[]]; // struct_layouts[0] is list of [{var_name, fields}]
-
-fn set_struct_layout(var_name: str, fields) {
-    var layouts <- struct_layouts[0];
-    var i <- 0;
-    while (i < len(layouts)) {
-        if (layouts[i].var_name = var_name) {
-            layouts[i] <- {var_name: var_name, fields: fields};
-            return false;
-        }
-        i <- i + 1;
-    }
-    push(struct_layouts[0], {var_name: var_name, fields: fields});
-    return false;
-}
-
-fn get_struct_layout(var_name: str) {
-    var layouts <- struct_layouts[0];
-    var i <- len(layouts) - 1;
-    while (i >= 0) {
-        if (layouts[i].var_name = var_name) { return layouts[i].fields; }
-        i <- i - 1;
-    }
-    return false;
-}
-
-fn get_field_type(fields, fname: str) {
-    var i <- 0;
-    while (i < len(fields)) {
-        if (fields[i].fname = fname) {
-            var ft <- fields[i].ftype;
-            if (ft = "int") { return T.mk_int(); }
-            if (ft = "str") { return T.mk_str(); }
-            if (ft = "struct") { return T.mk_struct(); }
-            if (ft = "fn") { return T.mk_fn(); }
-            // Unrecognized recorded kind: raw tier.
-            return T.mk_unann();
-        }
-        i <- i + 1;
-    }
-    // Miss: raw tier.
-    return T.mk_unann();
-}
-
 // Track array element types: var_name -> elem_type ("int" or "str")
 var array_elem_types <- [[]]; // array_elem_types[0] is list of [{var_name, elem_type}]
 var global_array_types <- []; // persistent list for globals [{var_name, elem_type}]
@@ -2713,27 +2668,13 @@ fn typeof_expr(nd): any {
         return T.mk_unann();
     }
     if (nd.node = "DotExpr") {
-        if (nd.obj.node = "Identifier") {
-            // Prefer the struct_lit Type from var_types if present
-            var ot <- get_var_type(nd.obj.name);
-            if (ot.kind = "struct_lit") {
-                var ft <- T.struct_field_type(ot.fields, nd.field);
-                if (ft.kind != "") { return ft; }
-            }
-            // Fall back to legacy struct_layouts side table
-            var layout <- get_struct_layout(nd.obj.name);
-            if (layout != false) {
-                return get_field_type(layout, nd.field);
-            }
-        }
-        // Index into a non-Identifier (e.g. arr[0].field where arr is [{...}])
         var ot <- typeof_expr(nd.obj);
         if (ot.kind = "struct_lit") {
             var ft <- T.struct_field_type(ot.fields, nd.field);
             if (ft.kind != "") { return ft; }
         }
-        // Every field slot is a cell — an unknown
-        // dot is an any read.
+        // Every field slot is a cell: a field the object's type does not
+        // list is read as any.
         return T.mk_any();
     }
     if (nd.node = "StructLit") {
@@ -2742,13 +2683,7 @@ fn typeof_expr(nd): any {
         var i <- 0;
         while (i < len(nd.fields)) {
             var f <- nd.fields[i];
-            var fvt <- typeof_expr(f.val);
-            // A field value typed `any` is raw tier in a bare literal: the
-            // record may cross into raw-tier scopes, whose readers expect
-            // raw words. An annotated struct slot wraps fields through the
-            // coercion path instead.
-            if (fvt.kind = "any") { fvt <- T.mk_unann(); }
-            push(fs, {name: f.key, type: fvt});
+            push(fs, {name: f.key, type: typeof_expr(f.val)});
             i <- i + 1;
         }
         return T.mk_struct_lit(fs);
@@ -2950,18 +2885,6 @@ fn infer_body(stmts) {
                     }
                 }
             }
-            // Track struct layouts from struct literals — store ftype as kind string
-            if (s.expr.node = "StructLit") {
-                var layout <- [];
-                var j <- 0;
-                while (j < len(s.expr.fields)) {
-                    var f <- s.expr.fields[j];
-                    var fty <- typeof_expr(f.val);
-                    push(layout, {fname: f.key, ftype: fty.kind});
-                    j <- j + 1;
-                }
-                set_struct_layout(s.name, layout);
-            }
             // Track array element types from array literals
             if (s.expr.node = "ArrayLit") {
                 var j <- 0;
@@ -2981,17 +2904,21 @@ fn infer_body(stmts) {
         if (s.node = "MatchStmt") {
             var mi <- 0;
             while (mi < len(s.arms)) {
-                // The scrutinee binding is narrowed to the arm's type for
-                // the arm body, then restored.
+                // The name an arm binds is a variable of the arm's type for
+                // the arm body: reads see that type and the fixed-type rule
+                // holds assignments to it.
                 if (s.arms[mi].wild) {
                     infer_body(s.arms[mi].body);
                 } else {
                     var bn <- match_bind_name(s.arms[mi], s.scrutinee);
                     if (bn != "") {
                         var saved <- get_var_type(bn);
+                        var saved_decl <- get_decl_type(bn);
                         set_var_type(bn, s.arms[mi].ptype);
+                        set_decl_type(bn, s.arms[mi].ptype);
                         infer_body(s.arms[mi].body);
                         set_var_type(bn, saved);
+                        set_decl_type(bn, saved_decl);
                     } else {
                         infer_body(s.arms[mi].body);
                     }
@@ -3801,6 +3728,8 @@ fn check_stmt(s) {
     }
     if (s.node = "ForInStmt") {
         check_expr(s.iterable);
+        check_no_union(s.iterable, "as the iterable of a 'for'");
+        check_target(s.iterable, s.line, s.col, "'for' iterable", "str or array", "str", "array");
         check_body(s.body);
     }
     if (s.node = "Block") { check_body(s.stmts); }
@@ -3809,6 +3738,8 @@ fn check_stmt(s) {
         check_expr(s.index);
         check_expr(s.value);
         check_index(s.obj, s.index);
+        check_no_union(s.obj, "as the target of an element store");
+        check_target(s.obj, expr_pos_line(s.obj), expr_pos_col(s.obj), "target of an element store", "array", "array", "array");
         // An element store must fit the array's declared element type
         // (declaration-anchored). `any`/`none` element types are the
         // unchecked escape hatch; a union element type accepts exactly its
@@ -3832,6 +3763,8 @@ fn check_stmt(s) {
     if (s.node = "DotAssign") {
         check_expr(s.obj);
         check_expr(s.value);
+        check_no_union(s.obj, "as the target of a field store");
+        check_target(s.obj, expr_pos_line(s.obj), expr_pos_col(s.obj), "target of a field store", "struct", "struct_lit", "struct");
         // The field must exist on the base's declared struct type (a miss
         // segfaults natively via the runtime name-search), and the stored
         // value must fit its declared type. Declaration-anchored on the
@@ -3897,6 +3830,16 @@ fn check_index(obj, index) {
     var it <- typeof_expr(index);
     if (type_known(it) && it.kind != "int" && it.kind != "union") {
         report_error(expr_pos_line(obj), expr_pos_col(obj), "index expected int but got " + T.type_str(it));
+    }
+}
+
+// A value of a known type takes only the operations its type has: a field
+// on a struct, an element on a str or an array, a call on a fn. A union
+// is reported by check_no_union.
+fn check_target(e, ln: int, cl: int, what: str, wants: str, kind1: str, kind2: str) {
+    var t <- typeof_expr(e);
+    if (type_known(t) && t.kind != "union" && t.kind != kind1 && t.kind != kind2) {
+        report_error(ln, cl, what + " expected " + wants + " but got " + T.type_str(t));
     }
 }
 
@@ -4174,12 +4117,20 @@ fn check_expr(e) {
                         bj <- bj + 1;
                     }
                 }
+                if (bs = false && cvt.kind = "union") { check_no_union(e.callee, "as the target of a call"); }
+                if (bs = false && type_known(cvt) && cvt.kind != "union" && cvt.kind != "fn") {
+                    report_error(e.line, e.col, "call to '" + user_name(e.callee.name) + "': expected fn but got " + T.type_str(cvt));
+                }
                 var jb <- 0;
                 while (jb < len(e.args)) {
                     check_no_union(e.args[jb], "as an argument to '" + user_name(e.callee.name) + "'");
                     jb <- jb + 1;
                 }
             }
+        } else {
+            check_no_union(e.callee, "as the target of a call");
+            check_target(e.callee, e.line, e.col, "callee", "fn", "fn", "fn");
+            check_expr(e.callee);
         }
         var j <- 0;
         while (j < len(e.args)) { check_expr(e.args[j]); j <- j + 1; }
@@ -4188,9 +4139,17 @@ fn check_expr(e) {
         var j <- 0;
         while (j < len(e.elements)) { check_expr(e.elements[j]); j <- j + 1; }
     }
-    if (e.node = "IndexExpr") { check_no_union(e.obj, "as the target of an index"); check_no_union(e.index, "as an index"); check_index(e.obj, e.index); check_expr(e.obj); check_expr(e.index); }
+    if (e.node = "IndexExpr") {
+        check_no_union(e.obj, "as the target of an index");
+        check_no_union(e.index, "as an index");
+        check_index(e.obj, e.index);
+        check_target(e.obj, expr_pos_line(e.obj), expr_pos_col(e.obj), "target of an index", "str or array", "str", "array");
+        check_expr(e.obj);
+        check_expr(e.index);
+    }
     if (e.node = "DotExpr") {
         check_no_union(e.obj, "as the target of a field access");
+        check_target(e.obj, expr_pos_line(e.obj), expr_pos_col(e.obj), "target of a field access", "struct", "struct_lit", "struct");
         check_expr(e.obj);
         // Reading a field the base's declared struct type doesn't have is
         // an error: natively the runtime name-search misses and the load
@@ -4218,11 +4177,9 @@ fn check_expr(e) {
         var saved_vt <- var_types[0];
         var saved_dt <- decl_types[0];
         var saved_at <- array_elem_types[0];
-        var saved_sl <- struct_layouts[0];
         var_types[0] <- list_copy(saved_vt);
         decl_types[0] <- list_copy(saved_dt);
         array_elem_types[0] <- list_copy(saved_at);
-        struct_layouts[0] <- list_copy(saved_sl);
         var pi <- 0;
         while (pi < len(e.params)) {
             var pann <- T.mk_unann();
@@ -4253,7 +4210,6 @@ fn check_expr(e) {
         var_types[0] <- saved_vt;
         decl_types[0] <- saved_dt;
         array_elem_types[0] <- saved_at;
-        struct_layouts[0] <- saved_sl;
     }
 }
 
@@ -5151,29 +5107,76 @@ fn emit_dyn_helpers() {
     emit("  ret void");
     emit("}");
     emit("");
-    emit("define i64 @arrow_push_dyn(i64 %ac.i, i64 %vt, i64 %vp) {");
+    emit("define i64 @arrow_push_dyn(i64 %ac.i, i64 %cell) {");
     emit("entry:");
     emit("  %acp = inttoptr i64 %ac.i to ptr");
     emit("  %app = getelementptr i64, ptr %acp, i64 1");
     emit("  %ap = load i64, ptr %app");
-    emit("  %c = call ptr @arena_alloc(i64 16)");
-    emit("  store i64 %vt, ptr %c");
-    emit("  %cp = getelementptr i64, ptr %c, i64 1");
-    emit("  store i64 %vp, ptr %cp");
-    emit("  %ci = ptrtoint ptr %c to i64");
-    emit("  call i64 @arrow_push(i64 %ap, i64 %ci)");
+    emit("  call i64 @arrow_push(i64 %ap, i64 %cell)");
     emit("  ret i64 0");
     emit("}");
     emit("");
-    emit("define i64 @arrow_iset_dyn(i64 %ap, i64 %i, i64 %vt, i64 %vp) {");
+    emit("define i64 @arrow_iset_dyn(i64 %ap, i64 %i, i64 %cell) {");
     emit("entry:");
-    emit("  %c = call ptr @arena_alloc(i64 16)");
-    emit("  store i64 %vt, ptr %c");
-    emit("  %cp = getelementptr i64, ptr %c, i64 1");
-    emit("  store i64 %vp, ptr %cp");
-    emit("  %ci = ptrtoint ptr %c to i64");
-    emit("  call void @arrow_index_set(i64 %ap, i64 %i, i64 %ci)");
+    emit("  call void @arrow_index_set(i64 %ap, i64 %i, i64 %cell)");
     emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("@.rt.nomatch = private constant [45 x i8] c\"Error: match expression had no matching arm\\0A\\00\"");
+    emit("define i64 @arrow_match_none() {");
+    emit("entry:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.nomatch)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_union_is(i64 %cell, i64 %tag, i64 %member) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell to ptr");
+    emit("  %t = load i64, ptr %p");
+    emit("  %kind = icmp eq i64 %t, %tag");
+    emit("  br i1 %kind, label %word, label %no");
+    emit("word:");
+    emit("  %mp = getelementptr i64, ptr %p, i64 2");
+    emit("  %m = load i64, ptr %mp");
+    emit("  %same = icmp eq i64 %m, %member");
+    emit("  %r = zext i1 %same to i64");
+    emit("  ret i64 %r");
+    emit("no:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    // %cur unless %cell holds the member (%tag, %from), a negative %from
+    // standing for any member of that tag; then a cell with place %to.
+    emit("define i64 @arrow_union_retag(i64 %cell, i64 %cur, i64 %tag, i64 %from, i64 %to) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell to ptr");
+    emit("  %t = load i64, ptr %p");
+    emit("  %kind = icmp eq i64 %t, %tag");
+    emit("  br i1 %kind, label %word, label %keep");
+    emit("word:");
+    emit("  %mp = getelementptr i64, ptr %p, i64 2");
+    emit("  %m = load i64, ptr %mp");
+    emit("  %done = icmp eq i64 %m, %to");
+    emit("  br i1 %done, label %keep, label %held");
+    emit("held:");
+    emit("  %same = icmp eq i64 %m, %from");
+    emit("  %anyw = icmp slt i64 %from, 0");
+    emit("  %hit = or i1 %same, %anyw");
+    emit("  br i1 %hit, label %make, label %keep");
+    emit("make:");
+    emit("  %pp = getelementptr i64, ptr %p, i64 1");
+    emit("  %pay = load i64, ptr %pp");
+    emit("  %c = call ptr @arena_alloc(i64 24)");
+    emit("  store i64 %tag, ptr %c");
+    emit("  %cp = getelementptr i64, ptr %c, i64 1");
+    emit("  store i64 %pay, ptr %cp");
+    emit("  %cm = getelementptr i64, ptr %c, i64 2");
+    emit("  store i64 %to, ptr %cm");
+    emit("  %ci = ptrtoint ptr %c to i64");
+    emit("  ret i64 %ci");
+    emit("keep:");
+    emit("  ret i64 %cur");
     emit("}");
     emit("");
     emit("define i32 @arrow_dyn_cmp(i64 %t1, i64 %p1, i64 %t2, i64 %p2) {");
@@ -6266,6 +6269,7 @@ fn ii_array_pop(dst: str, elem_type, arr: Val) {
 fn ii_union_new(dst: str, tag, payload) { return ir_inst("union_new", dst, T.mk_int(), [tag, payload], false); }
 fn ii_union_tag(dst: str, cell: Val)            { return ir_inst("union_tag", dst, T.mk_int(), [cell], false); }
 fn ii_union_payload(dst: str, cell: Val)        { return ir_inst("union_payload", dst, T.mk_int(), [cell], false); }
+fn ii_union_cell(dst: str, tag, payload, member) { return ir_inst("union_cell", dst, T.mk_int(), [tag, payload, member], false); }
 fn ii_struct_new(dst: str, fields) {
     // fields: [{name: str, val: Value}]
     return ir_inst("struct_new", dst, T.mk_struct(), [], fields);
@@ -6688,19 +6692,16 @@ fn ir_ensure_fn_shim(m, fn_name: str, param_count: int): str {
     }
     var rtmp <- "%shim_r";
     ir_push_inst(bb, ii_call(rtmp, T.mk_int(), fn_name, fwd_args));
-    // Dynamic-return ABI: the result is a cell. The
-    // target's inferred ret keys the adaptation: any -> already a
-    // cell, pass through; concrete -> wrap by its tag; "" -> wrap
-    // opaque (unknown payload kind, honest cell).
+    // The result is a cell: an any or a union result already is one, a
+    // concrete result is wrapped by its type, a result of unknown type
+    // as opaque.
     var s_rk <- "";
     var s_rt <- T.mk_unann();
     if (sfi != false) { s_rk <- sfi.ret_type.kind; s_rt <- sfi.ret_type; }
-    if (s_rk = "any") {
+    if (s_rk = "any" || s_rk = "union") {
         ir_set_terminator(bb, ii_ret(ir_reg(rtmp, T.mk_int())));
     } else {
-        var s_tag <- any_want_of(s_rt);
-        // cells share the union layout — ii_union_new is the cell ctor
-        ir_push_inst(bb, ii_union_new("%shim_c", ir_const_int(s_tag), ir_reg(rtmp, T.mk_int())));
+        ir_push_cell(bb, "%shim_c", any_want_of(s_rt), ir_reg(rtmp, T.mk_int()), 0);
         ir_set_terminator(bb, ii_ret(ir_reg("%shim_c", T.mk_int())));
     }
 
@@ -6790,8 +6791,6 @@ fn ir_emit_expr(b, nd) {
         if (R.kind = "union") { r_is_union <- true; }
         var res_slot <- ir_fresh_tmp(b, "mres");
         ir_push_inst(b.func.blocks[0], ii_alloca(res_slot, T.mk_int()));
-        var tag <- ir_fresh_tmp(b, "mtag");
-        ir_push_inst(b.cur_block, ii_union_tag(tag, cell));
         var join_lbl <- ir_fresh_block_lbl(b, "mxjoin");
         var mi <- 0;
         while (mi < len(nd.arms)) {
@@ -6804,10 +6803,9 @@ fn ir_emit_expr(b, nd) {
             } else {
             var idx <- union_member_index(ut, arm.ptype);
             var do_lbl <- ir_fresh_block_lbl(b, "mxarm");
-            var next_lbl <- join_lbl;
-            if (mi + 1 < len(nd.arms)) { next_lbl <- ir_fresh_block_lbl(b, "mxnext"); }
+            var next_lbl <- ir_fresh_block_lbl(b, "mxnext");
             var cmp <- ir_fresh_tmp(b, "mxcmp");
-            ir_push_inst(b.cur_block, ii_icmp(cmp, "eq", ir_reg(tag, T.mk_int()), ir_const_int(idx)));
+            ir_union_is(b, cmp, cell, ut, idx);
             if (arm.is_lit) {
                 var vchk_lbl <- ir_fresh_block_lbl(b, "mxval");
                 var brt <- ir_fresh_tmp(b, "br");
@@ -6893,10 +6891,14 @@ fn ir_emit_expr(b, nd) {
                 }
             }
             if (b.cur_block.terminator = false) { ir_set_terminator(b.cur_block, ii_br(join_lbl)); }
-            if (mi + 1 < len(nd.arms)) {
-                var next_bb <- ir_block(next_lbl);
-                ir_fn_add_block(b.func, next_bb);
-                b.cur_block <- next_bb;
+            var next_bb <- ir_block(next_lbl);
+            ir_fn_add_block(b.func, next_bb);
+            b.cur_block <- next_bb;
+            if (mi + 1 = len(nd.arms)) {
+                // Past the last arm: the value is no member of the union.
+                var stop <- ir_fresh_tmp(b, "mxnone");
+                ir_push_inst(b.cur_block, ii_call(stop, T.mk_int(), "arrow_match_none", []));
+                ir_set_terminator(b.cur_block, ii_br(join_lbl));
             }
             }
             mi <- mi + 1;
@@ -6993,9 +6995,9 @@ fn ir_emit_expr(b, nd) {
             if (parrt.kind = "any") {
                 var pdc <- ir_emit_expr(b, nd.args[0]);
                 ir_unwrap_any_checked(b, pdc, parrt, any_tag_of("array"));
-                var pvs <- ir_dyn_side(b, ir_emit_expr(b, nd.args[1]), typeof_expr(nd.args[1]));
+                var pvc <- ir_any_cell(b, nd.args[1]);
                 var pd <- ir_fresh_tmp(b, "pushd");
-                ir_push_inst(b.cur_block, ii_call(pd, T.mk_int(), "arrow_push_dyn", [pdc, pvs.t, pvs.p]));
+                ir_push_inst(b.cur_block, ii_call(pd, T.mk_int(), "arrow_push_dyn", [pdc, pvc]));
                 return ir_reg(pd, T.mk_int());
             }
             var arr <- ir_emit_arg(b, nd.args[0]);
@@ -7359,7 +7361,6 @@ fn ir_emit_expr(b, nd) {
         // sees them correctly.
         var old_vars <- alloc_vars[0];
         var old_types <- var_types[0];
-        var old_layouts <- struct_layouts[0];
         var old_arr_types <- array_elem_types[0];
         var old_decl_types <- decl_types[0];
         var cap_outer_types <- [];
@@ -7374,7 +7375,6 @@ fn ir_emit_expr(b, nd) {
         }
         alloc_vars[0] <- [];
         var_types[0] <- [];
-        struct_layouts[0] <- [];
         array_elem_types[0] <- [];
         decl_types[0] <- [];
 
@@ -7539,6 +7539,7 @@ fn ir_emit_expr(b, nd) {
                 var rvt3 <- typeof_expr(nd.body);
                 if (nd.ret_type_ann.kind = "union") {
                     if (rvt3.kind != "union") { rv <- ir_union_wrap(sub, rv, rvt3, nd.ret_type_ann); }
+                    else { rv <- ir_union_into(sub, rv, rvt3, nd.ret_type_ann); }
                 } else if (nd.ret_type_ann.kind = "any") {
                     rv <- ir_wrap_any(sub, rv, rvt3);
                 } else {
@@ -7577,7 +7578,6 @@ fn ir_emit_expr(b, nd) {
         // Restore outer compilation state.
         alloc_vars[0] <- old_vars;
         var_types[0] <- old_types;
-        struct_layouts[0] <- old_layouts;
         array_elem_types[0] <- old_arr_types;
         decl_types[0] <- old_decl_types;
 
@@ -7722,10 +7722,9 @@ fn ir_emit_binop(b, nd) {
         // Two raw-tier (`none`) sides also route here: their opaque lane
         // is the magnitude heuristic, which is what dynamic-vs-dynamic
         // comparison always meant (string content, not pointer identity).
-        // `= none` / `!= none` against a union operand
-        // tests the union tag against the none member index (member-index
-        // tags never enter the universal dyn lane). A union with no none
-        // member compares constant-false: nothing is nullable by default.
+        // `= none` / `!= none` against a union operand tests the cell's
+        // tag. A union with no none member compares constant-false:
+        // nothing is nullable by default.
         if ((op = "=" || op = "!=")
             && ((lt.kind = "union" && rt.kind = "none")
                 || (rt.kind = "union" && lt.kind = "none"))) {
@@ -7741,7 +7740,7 @@ fn ir_emit_binop(b, nd) {
             var utg <- ir_fresh_tmp(b, "untag");
             ir_push_inst(b.cur_block, ii_union_tag(utg, ucell));
             var ncmp <- ir_fresh_tmp(b, "ncmp");
-            ir_push_inst(b.cur_block, ii_icmp(ncmp, ir_cmp_op(op), ir_reg(utg, T.mk_int()), ir_const_int(nmi)));
+            ir_push_inst(b.cur_block, ii_icmp(ncmp, ir_cmp_op(op), ir_reg(utg, T.mk_int()), ir_const_int(any_tag_of("none"))));
             return ir_reg(ncmp, T.mk_int());
         }
         // An ordering comparison needs two values of the same kind: an any
@@ -8168,9 +8167,24 @@ fn any_want_of(t): int {
     return any_tag_of(t.kind);
 }
 
-// Wrap a value into a tagged any-cell, keyed by its static type. Already-
-// any values pass through (they are cells); unions cannot be stored into
-// any (their positional tags are meaningless outside their member list).
+// A cell is [tag, payload]. A cell that holds an array, a struct or a fn
+// has a third word: which member of its union the value was stored as, 0
+// when it was not stored as a member of a union. Only these three kinds
+// can be the kind of two members of one union.
+fn cell_has_member_word(tag: int): bool {
+    return tag = any_tag_of("array") || tag = any_tag_of("struct") || tag = any_tag_of("fn");
+}
+fn ir_push_cell(block, dst: str, tag: int, payload, member: int): int {
+    if (cell_has_member_word(tag)) {
+        ir_push_inst(block, ii_union_cell(dst, ir_const_int(tag), payload, ir_const_int(member)));
+    } else {
+        ir_push_inst(block, ii_union_new(dst, ir_const_int(tag), payload));
+    }
+    return 0;
+}
+
+// Wrap a value into a cell, keyed by its static type. An any value
+// already is a cell. A union value is not stored into any.
 fn ir_wrap_any(b, vreg, st): Val {
     if (st.kind = "any") { return vreg; }
     if (st.kind = "union") {
@@ -8178,7 +8192,7 @@ fn ir_wrap_any(b, vreg, st): Val {
         return vreg;
     }
     var dst <- ir_fresh_tmp(b, "aw");
-    ir_push_inst(b.cur_block, ii_union_new(dst, ir_const_int(any_tag_of(st.kind)), vreg));
+    ir_push_cell(b.cur_block, dst, any_tag_of(st.kind), vreg, 0);
     return ir_reg(dst, T.mk_any());
 }
 
@@ -8241,6 +8255,15 @@ fn ir_array_slot_cell(b, expr, eslot) {
     return ir_wrap_any(b, raw, vt);
 }
 
+// The cell an any-typed array stores for a value: an any or a union value
+// keeps its cell, any other value is wrapped by its static type.
+fn ir_any_cell(b, e): Val {
+    var t <- typeof_expr(e);
+    var v <- ir_emit_expr(b, e);
+    if (t.kind = "any" || t.kind = "union") { return v; }
+    return ir_wrap_any(b, v, t);
+}
+
 // Split a value into (tag, payload) operands for the dyn runtime helpers.
 // A static any is a cell (load both words); a concrete side rides with a
 // constant universal tag; none rides as opaque, keeping the raw tier's
@@ -8290,21 +8313,95 @@ fn ir_emit_cond(b, e) {
 }
 
 fn ir_union_none_ret(b, ut): Val {
-    // The none member of a union: {tag = member index, payload = 0}.
-    var ntag <- union_member_index(ut, {kind: "none"});
     var ndst <- ir_fresh_tmp(b, "unone");
-    ir_push_inst(b.cur_block, ii_union_new(ndst, ir_const_int(ntag), ir_const_int(0)));
+    ir_push_cell(b.cur_block, ndst, any_tag_of("none"), ir_const_int(0), 0);
     return ir_reg(ndst, ut);
+}
+
+// A union value is an any cell: its tag is the kind of the member it
+// holds, so a reader that only knows `any` sees the right value. Members
+// of one union that share a tag (two structs, two arrays, two fns) are
+// told apart by the cell's third word: the member's place in the
+// normalized union, counted from 1. Result<int> and the Result<T> of a
+// generic function have their members at the same places, so a cell
+// crosses between them unchanged.
+fn union_tag_count(ms, tag: int): int {
+    var n <- 0;
+    var i <- 0;
+    while (i < len(ms)) {
+        if (any_want_of(ms[i]) = tag) { n <- n + 1; }
+        i <- i + 1;
+    }
+    return n;
+}
+fn union_tag_shared(ms, idx: int): bool {
+    return union_tag_count(ms, any_want_of(ms[idx])) > 1;
 }
 
 fn ir_union_wrap(b, val, member_type, union_type): Val {
     if (member_type.kind = "any") {
         report_error(0, 0, "cannot widen a value of unknown type (any) into union " + T.type_str(union_type) + "; give the source a concrete member type");
     }
-    var tag <- union_member_index(union_type, member_type);
     var dst <- ir_fresh_tmp(b, "umk");
-    ir_push_inst(b.cur_block, ii_union_new(dst, ir_const_int(tag), val));
+    ir_push_cell(b.cur_block, dst, any_want_of(member_type), val, union_member_index(union_type, member_type) + 1);
     return ir_reg(dst, union_type);
+}
+
+// Do the two normalized member lists hold, place by place, a member that
+// accepts the other list's?
+fn union_places_agree(fms, tms): bool {
+    if (len(fms) != len(tms)) { return false; }
+    var i <- 0;
+    while (i < len(fms)) {
+        if (!T.union_member_accepts(tms[i], fms[i])) { return false; }
+        i <- i + 1;
+    }
+    return true;
+}
+
+// A union value stored at another union type keeps its cell, unless the
+// member it holds has another place there: then the cell is rebuilt with
+// that place, 0 when it is no member there.
+fn ir_union_into(b, cell, from_t, to_t): Val {
+    var fms <- T.union_normalize(from_t.members);
+    var tms <- T.union_normalize(to_t.members);
+    if (union_places_agree(fms, tms)) { return cell; }
+    var cur <- cell;
+    var i <- 0;
+    while (i < len(fms)) {
+        var tag <- any_want_of(fms[i]);
+        if (union_tag_count(tms, tag) > 1) {
+            var from_place <- -1;
+            if (union_tag_shared(fms, i)) { from_place <- i + 1; }
+            var to_place <- union_member_index(to_t, fms[i]) + 1;
+            if (from_place != to_place) {
+                var moved <- ir_fresh_tmp(b, "uinto");
+                ir_push_inst(b.cur_block, ii_call(moved, T.mk_int(), "arrow_union_retag", [cell, cur, ir_const_int(tag), ir_const_int(from_place), ir_const_int(to_place)]));
+                cur <- ir_reg(moved, to_t);
+            }
+        }
+        i <- i + 1;
+    }
+    return cur;
+}
+
+// Sets dst to whether the cell holds the member at place idx of union ut.
+fn ir_union_is(b, dst: str, cell, ut, idx: int): int {
+    var ms <- T.union_normalize(ut.members);
+    if (idx < 0 || idx >= len(ms)) {
+        ir_push_inst(b.cur_block, ii_icmp(dst, "eq", ir_const_int(0), ir_const_int(1)));
+        return 0;
+    }
+    if (union_tag_shared(ms, idx)) {
+        var held <- ir_fresh_tmp(b, "uis");
+        ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_union_is", [cell, ir_const_int(any_want_of(ms[idx])), ir_const_int(idx + 1)]));
+        ir_push_inst(b.cur_block, ii_icmp(dst, "ne", ir_reg(held, T.mk_int()), ir_const_int(0)));
+        return 0;
+    }
+    var tg <- ir_fresh_tmp(b, "utag");
+    ir_push_inst(b.cur_block, ii_union_tag(tg, cell));
+    ir_push_inst(b.cur_block, ii_icmp(dst, "eq", ir_reg(tg, T.mk_int()), ir_const_int(any_want_of(ms[idx]))));
+    return 0;
 }
 
 // Format a union value: load its tag, then an if-chain selecting the member
@@ -8312,8 +8409,6 @@ fn ir_union_wrap(b, val, member_type, union_type): Val {
 // members use the print* path (with newline) and nested ones use format*.
 fn ir_emit_format_union(b, cell_val, members, top_level: bool): int {
     var ms <- T.union_normalize(members);
-    var tag <- ir_fresh_tmp(b, "utag");
-    ir_push_inst(b.cur_block, ii_union_tag(tag, cell_val));
     var payload <- ir_fresh_tmp(b, "upay");
     ir_push_inst(b.cur_block, ii_union_payload(payload, cell_val));
     var join_lbl <- ir_fresh_block_lbl(b, "ujoin");
@@ -8323,7 +8418,7 @@ fn ir_emit_format_union(b, cell_val, members, top_level: bool): int {
         var next_lbl <- join_lbl;
         if (i + 1 < len(ms)) { next_lbl <- ir_fresh_block_lbl(b, "utest"); }
         var cmp <- ir_fresh_tmp(b, "ucmp");
-        ir_push_inst(b.cur_block, ii_icmp(cmp, "eq", ir_reg(tag, T.mk_int()), ir_const_int(i)));
+        ir_union_is(b, cmp, cell_val, T.mk_union(members), i);
         var brc <- ir_fresh_tmp(b, "br");
         ir_set_terminator(b.cur_block, ii_cond_br(brc, ir_reg(cmp, T.mk_int()), do_lbl, next_lbl));
         var do_bb <- ir_block(do_lbl);
@@ -8374,7 +8469,7 @@ fn ir_coerce_slot_value(b, expr, slot_t) {
             var raw <- ir_emit_value_for_slot(b, expr, mem);
             return ir_union_wrap(b, raw, mem, slot_t);
         }
-        return ir_emit_expr(b, expr);
+        return ir_union_into(b, ir_emit_expr(b, expr), vt, slot_t);
     }
     return ir_emit_value_for_slot(b, expr, slot_t);
 }
@@ -8484,16 +8579,16 @@ fn ir_emit_stmt(b, stmt): int {
             var rslot_eff: any <- rslot;
             if (eff_any) { rslot_eff <- T.mk_any(); }
             var v: any <- ir_emit_value_for_slot(b, stmt.expr, rslot_eff);
-            // Return coercion: a member value returned from a union-typed
-            // function is wrapped in a {tag, payload} cell, so callers (which
-            // type the call as the union) receive a real union value. A struct
-            // or array return whose fields hold unions is wrapped field-wise by
-            // ir_emit_value_for_slot above; values already of union type pass
-            // through unchanged.
+            // A member value returned from a union-typed function is
+            // wrapped into a union cell; a struct or array return whose
+            // fields hold unions is wrapped field-wise by
+            // ir_emit_value_for_slot above.
             var rvt <- typeof_expr(stmt.expr);
             if (rslot.kind = "union") {
                 if (rvt.kind != "union") {
                     v <- ir_union_wrap(b, v, rvt, rslot);
+                } else {
+                    v <- ir_union_into(b, v, rvt, rslot);
                 }
             }
             // Tagged-any return edges: an any-returning function wraps a
@@ -8553,11 +8648,14 @@ fn ir_emit_stmt(b, stmt): int {
             ir_push_inst(b.cur_block, ii_bc_d_to_i(i64r, ir_reg(dr, T.mk_float())));
             v <- ir_reg(i64r, T.mk_float());
         }
-        // Union coercion: a member value stored into a union-typed slot is
-        // wrapped in a {tag, payload} cell. Values already of union type
-        // (e.g. from a union-returning call) pass through unchanged.
-        if (slot_t.kind = "union" && rhs_t.kind != "union") {
-            v <- ir_union_wrap(b, v, rhs_t, slot_t);
+        // A member value stored into a union-typed variable is wrapped
+        // into a union cell.
+        if (slot_t.kind = "union") {
+            if (rhs_t.kind != "union") {
+                v <- ir_union_wrap(b, v, rhs_t, slot_t);
+            } else {
+                v <- ir_union_into(b, v, rhs_t, slot_t);
+            }
         }
         // Tagged-any coercion: a concrete value stored into a slot declared
         // any is wrapped into a tagged cell. (The reverse edge — a tagged
@@ -8623,9 +8721,9 @@ fn ir_emit_stmt(b, stmt): int {
         if (isat.kind = "any") {
             var ispay <- ir_unwrap_any_checked(b, ir_emit_expr(b, stmt.obj), isat, any_tag_of("array"));
             var isi <- ir_emit_arg_want(b, stmt.index, any_tag_of("int"));
-            var isv <- ir_dyn_side(b, ir_emit_expr(b, stmt.value), typeof_expr(stmt.value));
+            var isv <- ir_any_cell(b, stmt.value);
             var isd <- ir_fresh_tmp(b, "isetd");
-            ir_push_inst(b.cur_block, ii_call(isd, T.mk_int(), "arrow_iset_dyn", [ispay, isi, isv.t, isv.p]));
+            ir_push_inst(b.cur_block, ii_call(isd, T.mk_int(), "arrow_iset_dyn", [ispay, isi, isv]));
             return 0;
         }
         // Element writes are array-only — expected tag 4 strictly.
@@ -8682,8 +8780,6 @@ fn ir_emit_stmt(b, stmt): int {
         var cell <- ir_emit_expr(b, stmt.scrutinee);
         var ut <- typeof_expr(stmt.scrutinee);
         if (ut.kind != "union") { return 0; }
-        var tag <- ir_fresh_tmp(b, "mtag");
-        ir_push_inst(b.cur_block, ii_union_tag(tag, cell));
         var join_lbl <- ir_fresh_block_lbl(b, "mjoin");
         var mi <- 0;
         while (mi < len(stmt.arms)) {
@@ -8698,7 +8794,7 @@ fn ir_emit_stmt(b, stmt): int {
             var next_lbl <- join_lbl;
             if (mi + 1 < len(stmt.arms)) { next_lbl <- ir_fresh_block_lbl(b, "mnext"); }
             var cmp <- ir_fresh_tmp(b, "mcmp");
-            ir_push_inst(b.cur_block, ii_icmp(cmp, "eq", ir_reg(tag, T.mk_int()), ir_const_int(midx)));
+            ir_union_is(b, cmp, cell, ut, midx);
             if (arm.is_lit) {
                 var vchk_lbl <- ir_fresh_block_lbl(b, "mval");
                 var brt <- ir_fresh_tmp(b, "br");
@@ -8990,12 +9086,10 @@ fn emit_function_via_ir(nd, mod) {
     // Save type-tracking state and start fresh for this function's body.
     var old_vars <- alloc_vars[0];
     var old_types <- var_types[0];
-    var old_layouts <- struct_layouts[0];
     var old_arr_types <- array_elem_types[0];
     var old_decl_types <- decl_types[0];
     alloc_vars[0] <- [];
     var_types[0] <- [];
-    struct_layouts[0] <- [];
     array_elem_types[0] <- [];
     decl_types[0] <- [];
     var old_fn <- current_fn[0];
@@ -9025,13 +9119,6 @@ fn emit_function_via_ir(nd, mod) {
     while (gi < len(old_arr_types)) {
         if (is_global(old_arr_types[gi].var_name)) {
             push(array_elem_types[0], old_arr_types[gi]);
-        }
-        gi <- gi + 1;
-    }
-    gi <- 0;
-    while (gi < len(old_layouts)) {
-        if (is_global(old_layouts[gi].var_name)) {
-            push(struct_layouts[0], old_layouts[gi]);
         }
         gi <- gi + 1;
     }
@@ -9085,7 +9172,6 @@ fn emit_function_via_ir(nd, mod) {
         ir_set_terminator(b.cur_block, ii_ret(ir_const_int(0)));
         alloc_vars[0] <- old_vars;
         var_types[0] <- old_types;
-        struct_layouts[0] <- old_layouts;
         array_elem_types[0] <- old_arr_types;
         decl_types[0] <- old_decl_types;
         current_fn[0] <- old_fn;
@@ -9172,7 +9258,6 @@ fn emit_function_via_ir(nd, mod) {
     // Restore caller's type-tracking state.
     alloc_vars[0] <- old_vars;
     var_types[0] <- old_types;
-    struct_layouts[0] <- old_layouts;
     array_elem_types[0] <- old_arr_types;
     decl_types[0] <- old_decl_types;
     current_fn[0] <- old_fn;

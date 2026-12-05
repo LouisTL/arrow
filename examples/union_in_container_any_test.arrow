@@ -1,0 +1,71 @@
+// EXPECT: ok
+//OUT: {v: "x"}
+//OUT: {v: 5}
+//OUT: x!
+//OUT: 6
+//OUT: [1, "a"]
+//OUT: a
+//OUT: 1
+//OUT: a
+//OUT: 2
+//OUT: a?
+//OUT: a.
+//OUT: ["a", "a", "a"]
+//OUT: [{ok: 1}, {err: "bad"}]
+//OUT: {ok: 1}
+//OUT: {err: "bad"}
+//OUT: 2
+//OUT: bad
+//OUT: bad
+//OUT: z
+//OUT: true
+//OUT: false
+
+// A union value inside a struct or an array keeps its kind when the
+// container is read through any or through a type parameter, and when it
+// is assigned to a wider union.
+
+type Box <- {v: int | str};
+type Ok<T> <- {ok: T};
+type Err <- {err: str};
+type Result<T> <- Ok<T> | Err;
+
+fn show(x) { print(x); }
+fn field(x) { return x.v; }
+fn second(xs) { return xs[1]; }
+fn each<T>(xs: [T]): int { var n <- 0; for (x in xs) { print(x); n <- n + 1; } return n; }
+fn last<T>(xs: [T]): T { return xs[len(xs) - 1]; }
+fn add(xs, v) { push(xs, v); }
+fn put(xs, i, v) { xs[i] <- v; }
+
+var b: Box <- {v: "x"};
+var c: Box <- {v: 5};
+show(b);
+show(c);
+print(field(b) + "!");
+print(field(c) + 1);
+
+var us: [int | str] <- [1, "a"];
+show(us);
+print(second(us));
+print(each(us));
+add(us, second(us));
+put(us, 0, second(us));
+match (us[2]) { n: int => { print(n); } s: str => { print(s + "?"); } }
+match (last(us)) { n: int => { print(n); } s: str => { print(s + "."); } }
+print(us);
+
+var rs: [Result<int>] <- [{ok: 1}, {err: "bad"}];
+show(rs);
+print(each(rs));
+add(rs, second(rs));
+match (rs[2]) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+match (last(rs)) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+
+var narrow: none | str <- "z";
+var wide: str | none | int <- narrow;
+match (wide) { n: int => { print(n); } s: str => { print(s); } none => { print("none"); } }
+var maybe: str | none <- none;
+print(maybe = none);
+wide <- maybe;
+print(wide != none);

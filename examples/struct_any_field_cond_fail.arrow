@@ -1,0 +1,12 @@
+// EXPECT: runtime_fail
+//OUT: start
+//ERR: Error: expected bool in any, got int
+
+// A condition read from a struct literal's field that holds an any value
+// must be a bool.
+
+fn same(x) { return x; }
+var p <- {a: same(1), b: same(true)};
+if (p.b) { print("start"); }
+if (p.a) { print("ran"); }
+print("end");

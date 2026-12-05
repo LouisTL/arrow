@@ -1,0 +1,16 @@
+// EXPECT: runtime_fail
+//OUT: A
+//ERR: Error: match expression had no matching arm
+
+// A match expression stops the program when the value is no member of
+// the union. Here an untyped function stored an int in an [A | B].
+
+type A <- {a: int};
+type B <- {b: str};
+fn put(xs, v) { xs[0] <- v; }
+fn name_of(ys: [A | B]): str { return match (ys[0]) { x: A => "A", y: B => "B" }; }
+var ys: [A | B] <- [{a: 1}];
+print(name_of(ys));
+put(ys, 5);
+print(name_of(ys));
+print("end");

@@ -1,0 +1,10 @@
+// EXPECT: runtime_fail
+//OUT: start
+//ERR: Error: expected array in any, got int
+
+// A `for` over an any value that holds neither a str nor an array.
+
+fn f(x) { return x; }
+print("start");
+for (c in f(5)) { print(c); }
+print("not reached");

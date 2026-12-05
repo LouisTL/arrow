@@ -1735,7 +1735,7 @@ class Interpreter:
                             if bn is None and isinstance(scrutinee, Identifier):
                                 bn = scrutinee.name
                             if bn is not None:
-                                self.env.declare(bn, val)
+                                self.env.declare(bn, val, chosen.ptype_kind)
                                 self._bind_match_fields(chosen, val)
                         for s in chosen.body:
                             self._exec(s)
@@ -1773,7 +1773,8 @@ class Interpreter:
                 elif isinstance(collection, str):
                     items = list(collection)
                 else:
-                    raise RuntimeError_("for-in requires an array or string")
+                    _builtin_check(collection, "indexable")
+                    items = []
                 outer = self.env
                 for item in items:
                     self.env = Environment(parent=outer)
@@ -1914,7 +1915,7 @@ class Interpreter:
                         if bn is None and isinstance(scrutinee, Identifier):
                             bn = scrutinee.name
                         if bn is not None:
-                            self.env.declare(bn, val)
+                            self.env.declare(bn, val, chosen.ptype_kind)
                             self._bind_match_fields(chosen, val)
                     return self._eval(chosen.value)
                 finally:

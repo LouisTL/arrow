@@ -1,0 +1,18 @@
+// EXPECT: runtime_fail
+//OUT: 1
+//OUT: 2.5
+//ERR: Error: expected int in any, got float
+
+// A field of a struct literal that holds an any value keeps the value's
+// kind: reading it into a typed variable is checked.
+
+fn same(x) { return x; }
+fn as_int(x): int {
+    var t <- {v: x};
+    print(t.v);
+    var n: int <- t.v;
+    return n;
+}
+var p <- {a: same(1)};
+print(p.a);
+print(as_int(2.5));

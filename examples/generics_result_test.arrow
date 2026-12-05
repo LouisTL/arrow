@@ -1,0 +1,59 @@
+// EXPECT: ok
+//OUT: true
+//OUT: false
+//OUT: 5
+//OUT: 0
+//OUT: {ok: 21}
+//OUT: {err: "neg"}
+//OUT: 21
+//OUT: 5
+//OUT: bad
+//OUT: s
+//OUT: s!
+//OUT: {ok: 1}
+//OUT: 7
+//OUT: 2.5
+//OUT: none left
+//OUT: [{ok: 2.5}, {err: "none left"}]
+
+// A union of two structs crosses a generic function in both directions:
+// passed in, returned as it came, built inside, and inside an array.
+
+type Ok<T> <- {ok: T};
+type Err <- {err: str};
+type Result<T> <- Ok<T> | Err;
+
+fn parse(n: int): Result<int> { if (n < 0) { return {err: "neg"}; } return {ok: n}; }
+fn is_ok<T>(r: Result<T>): bool { match (r) { v: Ok<T> => { return true; } e: Err => { return false; } } return false; }
+fn unwrap_or<T>(r: Result<T>, d: T): T { match (r) { v: Ok<T> => { return v.ok; } e: Err => { return d; } } return d; }
+fn map_int<T>(r: Result<T>, f: (T) => int): Result<int> {
+    match (r) { v: Ok<T> => { return {ok: f(v.ok)}; } e: Err => { return e; } }
+    return {err: "?"};
+}
+fn ok_of<T>(v: T): Result<T> { return {ok: v}; }
+fn err_of<T>(v: T, why: str): Result<T> { return {err: why}; }
+fn pass<T>(r: Result<T>): Result<T> { return r; }
+fn first_of<T>(rs: [Result<T>]): Result<T> { return rs[0]; }
+fn all_of<T>(v: T): [Result<T>] { var out: [Result<T>] <- [{ok: v}, {err: "none left"}]; return out; }
+
+print(is_ok(parse(1)));
+print(is_ok(parse(-1)));
+print(unwrap_or(parse(5), 0));
+print(unwrap_or(parse(-5), 0));
+print(map_int(parse(20), (x) => x + 1));
+print(map_int(parse(-20), (x) => x + 1));
+match (map_int(parse(20), (x) => x + 1)) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+
+match (ok_of(5)) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+match (err_of(5, "bad")) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+var kept: Result<str> <- ok_of("s");
+match (kept) { v: Ok<str> => { print(v.ok); } e: Err => { print(e.err); } }
+match (pass(kept)) { v: Ok<str> => { print(v.ok + "!"); } e: Err => { print(e.err); } }
+print(ok_of(1));
+
+var rs: [Result<int>] <- [{ok: 7}, {err: "x"}];
+match (first_of(rs)) { v: Ok<int> => { print(v.ok); } e: Err => { print(e.err); } }
+var made <- all_of(2.5);
+match (made[0]) { v: Ok<float> => { print(v.ok); } e: Err => { print(e.err); } }
+match (made[1]) { v: Ok<float> => { print(v.ok); } e: Err => { print(e.err); } }
+print(made);
