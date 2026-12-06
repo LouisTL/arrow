@@ -2366,10 +2366,10 @@ fn emit_string_helpers() {
     // of these calls, and inlining them all cost more time when the
     // compiler was built than it saved when it ran.
     // The count of a string: 1 or more holders; -1 never freed; -2 freed
-    // while ARROW_STR_POISON is set, where a freed string is overwritten
+    // while ARROW_CHECK_FREED is set, where a freed string is overwritten
     // and kept so that a later use of it shows.
-    emit("@arrow_str_poison = global i64 0");
-    emit("@.rt.strpoison = private constant [17 x i8] c\"ARROW_STR_POISON\\00\"");
+    emit("@arrow_check_freed = global i64 0");
+    emit("@.rt.checkfreed = private constant [18 x i8] c\"ARROW_CHECK_FREED\\00\"");
     emit("@.rt.strfreed = private constant [45 x i8] c\"Error: a string was used after it was freed\\0A\\00\"");
     emit("define i64 @arrow_str_retain(i64 %s) noinline {");
     emit("entry:");
@@ -2443,8 +2443,8 @@ fn emit_string_helpers() {
     emit("  %last = icmp eq i64 %less, 0");
     emit("  br i1 %last, label %gone, label %done");
     emit("gone:");
-    emit("  %poison = load i64, ptr @arrow_str_poison");
-    emit("  %keep = icmp ne i64 %poison, 0");
+    emit("  %check = load i64, ptr @arrow_check_freed");
+    emit("  %keep = icmp ne i64 %check, 0");
     emit("  br i1 %keep, label %mark, label %free");
     emit("mark:");
     emit("  store i64 -2, ptr %word");
@@ -2465,7 +2465,7 @@ fn emit_string_helpers() {
     // word is two halves: the tag, then the count, with the same values
     // as a string's. A cell holds the string, the array or the struct
     // inside it. A freed cell waits in the list of its size for the next
-    // one that is built; while ARROW_STR_POISON is set it is kept
+    // one that is built; while ARROW_CHECK_FREED is set it is kept
     // instead, with the tag 10 that no reader accepts.
     emit("@arrow_cells2 = global ptr null");
     emit("@arrow_cells3 = global ptr null");
@@ -2627,8 +2627,8 @@ fn emit_string_helpers() {
     emit("  call i64 @arrow_struct_release(i64 %pay)");
     emit("  br label %empty");
     emit("empty:");
-    emit("  %poison = load i64, ptr @arrow_str_poison");
-    emit("  %keep = icmp ne i64 %poison, 0");
+    emit("  %check = load i64, ptr @arrow_check_freed");
+    emit("  %keep = icmp ne i64 %check, 0");
     emit("  br i1 %keep, label %mark, label %free");
     emit("mark:");
     emit("  store i32 -2, ptr %word");
@@ -2660,7 +2660,7 @@ fn emit_string_helpers() {
     // list keeps a long chain of structs from nesting one call per link.
     // A freed array header waits in @arrow_headers and a freed struct in
     // the list of its number of fields for the next one that is built;
-    // while ARROW_STR_POISON is set they are kept instead, an array with
+    // while ARROW_CHECK_FREED is set they are kept instead, an array with
     // the length -1 and a struct with no field.
     emit("@arrow_headers = global ptr null");
     emit("@arrow_structs = global [32 x ptr] zeroinitializer");
@@ -2866,7 +2866,7 @@ fn emit_string_helpers() {
     // value. A box holds its value and an arrow fn value holds its boxes.
     // A freed box waits in @arrow_boxes for the next one, and a freed
     // arrow fn value of fewer than 8 boxes in the list of its number of
-    // boxes; while ARROW_STR_POISON is set both are kept instead, and a
+    // boxes; while ARROW_CHECK_FREED is set both are kept instead, and a
     // call through a freed arrow fn value stops the program.
     emit("@arrow_boxes = global ptr null");
     emit("@arrow_fn_blocks = global [8 x ptr] zeroinitializer");
@@ -3013,8 +3013,8 @@ fn emit_string_helpers() {
     emit("  call i64 @arrow_fn_release(i64 %value)");
     emit("  br label %empty");
     emit("empty:");
-    emit("  %poison = load i64, ptr @arrow_str_poison");
-    emit("  %keep = icmp ne i64 %poison, 0");
+    emit("  %check = load i64, ptr @arrow_check_freed");
+    emit("  %keep = icmp ne i64 %check, 0");
     emit("  br i1 %keep, label %mark, label %free");
     emit("mark:");
     emit("  store i64 -2, ptr %word");
@@ -3036,8 +3036,8 @@ fn emit_string_helpers() {
     emit("  br i1 %nested, label %out, label %start");
     emit("start:");
     emit("  store i64 1, ptr @arrow_draining");
-    emit("  %poison = load i64, ptr @arrow_str_poison");
-    emit("  %keep = icmp ne i64 %poison, 0");
+    emit("  %check = load i64, ptr @arrow_check_freed");
+    emit("  %keep = icmp ne i64 %check, 0");
     emit("  br label %next");
     emit("next:");
     emit("  %a = load ptr, ptr @arrow_dead_arrays");
@@ -11339,10 +11339,10 @@ fn llvm_emit_main_wrapper() {
     emit("  %argv64 = ptrtoint ptr %argv to i64");
     emit("  store i64 %argv64, ptr @g_argv");
     emit("  call void @arena_init(i64 268435456)");
-    emit("  %poison.env = call ptr @getenv(ptr @.rt.strpoison)");
-    emit("  %poison.set = icmp ne ptr %poison.env, null");
-    emit("  %poison.on = zext i1 %poison.set to i64");
-    emit("  store i64 %poison.on, ptr @arrow_str_poison");
+    emit("  %check.env = call ptr @getenv(ptr @.rt.checkfreed)");
+    emit("  %check.set = icmp ne ptr %check.env, null");
+    emit("  %check.on = zext i1 %check.set to i64");
+    emit("  store i64 %check.on, ptr @arrow_check_freed");
     emit("  %ml = call i64 @__main_logic()");
     emit("  ret i64 0");
     emit("}");
