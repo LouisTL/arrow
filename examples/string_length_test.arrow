@@ -1,0 +1,74 @@
+// EXPECT: ok
+//OUT: 24
+//OUT: hd
+//OUT: 0-1-2-3-4-10
+//OUT: 14
+//OUT: 8192
+//OUT: ba
+//OUT: world5
+//OUT: world5
+//OUT: []0
+//OUT: []0
+//OUT: true
+//OUT: 3
+//OUT: A11
+//OUT: 2
+//OUT: 1
+//OUT: 7
+//OUT: 7
+//OUT: true
+//OUT: true
+//OUT: 5
+//OUT: 0
+
+// The length of a string is kept with it: every way of building a
+// string gives one that len, an index, substring and + agree on.
+
+var s <- "hello, world";
+print(len(s) + str_len(s));
+print(s[0] + s[len(s) - 1]);
+
+// concatenation, with numbers turned into text
+var built <- "";
+var i <- 0;
+while (i < 5) { built <- built + i + "-"; i <- i + 1; }
+print(built + len(built));
+var n <- 0 - 12345;
+print(len("" + n) + len("" + 0) + len("" + 1.5) + len("" + true));
+var long <- "ab";
+i <- 0;
+while (i < 12) { long <- long + long; i <- i + 1; }
+print(len(long));
+print(long[8191] + long[8190]);
+
+// substring: an end past the string stops at its length, a start past
+// the end gives the empty string
+print(substring(s, 7, 12) + len(substring(s, 7, 12)));
+print(substring(s, 7, 99) + len(substring(s, 7, 99)));
+print("[" + substring(s, 5, 2) + "]" + len(substring(s, 5, 2)));
+print("[" + substring(s, 20, 30) + "]" + len(substring(s, 20, 30)));
+print(substring(s, 0, len(s)) = s);
+print(len(substring(substring(s, 1, 9), 2, 5) + substring(s, 3, 3)));
+
+// one character
+var one <- from_char_code(65);
+print(one + len(one) + len(s[4]));
+var commas <- 0;
+for (ch in "a,b,c") { if (ch = ",") { commas <- commas + len(ch); } }
+print(commas);
+
+// through an any value
+fn last(a: any): any { return a[len(a) - 1]; }
+fn size(a: any): int { return len(a); }
+print(last("xyz" + 1));
+print(size(last("q")) + size("four") + size("" + 4 + 5));
+
+// field names and the text of a file
+var names <- keys({alpha: 1, be: 2});
+print(len(names[0]) + len(names[1]));
+match (read_file("examples/string_length_test.arrow")) {
+    text: str => { print(len(text) > 100); print(text[len(text) - 1] = "\n"); print(len(substring(text, 0, 5))); }
+    gone: none => { print("no file"); }
+}
+var empty <- "";
+print(len(empty) + len(empty + empty) + len(substring(s, 3, 3)));

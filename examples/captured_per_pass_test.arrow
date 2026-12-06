@@ -1,0 +1,117 @@
+// EXPECT: ok
+//OUT: box0:1
+//OUT: box1:11
+//OUT: box2:21
+//OUT: box0:2
+//OUT: box2:22
+//OUT: cell0 even0 shared3!
+//OUT: t00
+//OUT: t01
+//OUT: cell1 odd shared3!
+//OUT: t10
+//OUT: t11
+//OUT: cell2 even2 shared3!
+//OUT: t20
+//OUT: t21
+//OUT: w1?
+//OUT: w2?
+//OUT: w3?
+//OUT: w1!
+//OUT: w3!
+//OUT: 1
+//OUT: 2
+//OUT: 3
+//OUT: 4
+//OUT: int 1
+//OUT: str two2
+//OUT: int 3
+//OUT: 12 12
+
+// A variable declared in the body of a loop is a new variable on every
+// pass: the arrow fns made in one pass share it, those of another pass
+// have their own.
+
+// At the top level.
+var fns: [any] <- [];
+var k <- 0;
+while (k < 3) {
+    var box <- ["box" + k];
+    var count <- k * 10;
+    push(fns, () => { count <- count + 1; return box[0] + ":" + count; });
+    k <- k + 1;
+}
+print(fns[0]()); print(fns[1]()); print(fns[2]()); print(fns[0]()); print(fns[2]());
+
+// In a function, in an if block and in a loop inside the loop.
+fn build(n: int): [any] {
+    var out: [any] <- [];
+    var shared <- "shared" + n;
+    var j <- 0;
+    while (j < n) {
+        var cell <- ["cell" + j];
+        if (j % 2 = 0) {
+            var even <- "even" + j;
+            push(out, () => cell[0] + " " + even + " " + shared);
+        } else {
+            push(out, () => cell[0] + " odd " + shared);
+        }
+        var inner <- 0;
+        while (inner < 2) {
+            var tag <- "t" + j + inner;
+            push(out, () => tag);
+            inner <- inner + 1;
+        }
+        j <- j + 1;
+    }
+    shared <- shared + "!";
+    return out;
+}
+var made <- build(3);
+var m <- 0;
+while (m < len(made)) { print(made[m]()); m <- m + 1; }
+
+// The variable of a for loop.
+var words <- ["w" + 1, "w" + 2, "w" + 3];
+var readers: [any] <- [];
+for (w in words) { push(readers, () => w + "?"); }
+print(readers[0]()); print(readers[1]()); print(readers[2]());
+fn collect(items: [str]): [any] {
+    var out: [any] <- [];
+    for (it in items) { push(out, (suffix) => it + suffix); }
+    return out;
+}
+var col <- collect(words);
+print(col[0]("!")); print(col[2]("!"));
+
+// A variable declared before the loop is one variable for every pass.
+fn counters(): [any] {
+    var out: [any] <- [];
+    var total <- 0;
+    var p <- 0;
+    while (p < 3) { push(out, () => { total <- total + 1; return total; }); p <- p + 1; }
+    return out;
+}
+var cs <- counters();
+print(cs[0]()); print(cs[1]()); print(cs[2]()); print(cs[0]());
+
+// The name a match arm binds, in a loop.
+var seen: [any] <- [];
+var vals: [int | str] <- [1, "two" + 2, 3];
+for (v in vals) {
+    match (v) {
+        n: int => { push(seen, () => "int " + n); }
+        s: str => { push(seen, () => "str " + s); }
+    }
+}
+print(seen[0]()); print(seen[1]()); print(seen[2]());
+
+// An arrow fn that calls itself through a variable declared in a loop.
+var sums: [any] <- [];
+var step <- 1;
+while (step < 4) {
+    var sum: (int) => int <- (n) => n;
+    sum <- (n) => { if (n <= 0) { return 0; } return step + sum(n - 1); };
+    push(sums, sum);
+    step <- step + 1;
+}
+print(sums[0](3) + " " + sums[2](3));

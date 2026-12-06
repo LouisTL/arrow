@@ -1,0 +1,135 @@
+// EXPECT: ok
+//OUT: kept1
+//OUT: was b2!
+//OUT: was 3!
+//OUT: first10
+//OUT: second2
+//OUT: hi1!!
+//OUT: 42
+//OUT: s1
+//OUT: s2
+//OUT: int 2, str odd3!
+//OUT: odd5 kept, then 0, odd7
+//OUT: even odd7
+//OUT: 5
+//OUT: odd7+
+//OUT: g11
+//OUT: 1
+//OUT: 20
+//OUT: // EXPECT
+//OUT: no missing1
+//OUT: word1 thing2
+//OUT: gone3
+
+// A cell (an any value, a union value) and the string inside it are
+// freed when nothing holds them any more. Each part keeps a value in one
+// holder while the others let go of it.
+
+type Num <- int | str;
+fn pick(n: int): Num { if (n % 2 = 0) { return n; } return "odd" + n; }
+
+// A local and the caller of a function hold an any value.
+fn keep(p: any): any { var q: any <- p; return q; }
+// A parameter that the body assigns holds its value.
+fn retitle(p: any): any { p <- "was " + p; p <- p + "!"; return p; }
+print(keep("kept" + 1));
+print(retitle("b" + 2));
+print(retitle(3));
+
+// A global is read before a call assigns it: the statement holds the
+// value it read.
+var shared: any <- "first" + 1;
+fn replace(): int { shared <- "second" + 2; return 0; }
+fn both(a: any, n: int): str { return "" + a + n; }
+print(both(shared, replace()));
+print(shared);
+
+// Calls through fn values: every argument and result is a cell.
+var twice <- (f, x) => f(f(x));
+var exclaim <- (s) => s + "!";
+var counter <- (n) => { n <- n + 1; n <- n + 1; return n; };
+print(twice(exclaim, "hi" + 1));
+print(counter(40));
+
+// A local declared in a block lets go where the block ends; a return
+// from inside lets go of everything on the way out.
+fn steps(n: int): any {
+    var out: any <- "";
+    var i <- 0;
+    while (i < n) {
+        var step: any <- "s" + i;
+        if (i = 2) {
+            var found: any <- step;
+            return found;
+        }
+        out <- step;
+        i <- i + 1;
+    }
+    return out;
+}
+print(steps(2));
+print(steps(5));
+
+// A match statement: the name an arm binds holds its value, also when
+// the arm assigns the name or the variable the match looked at.
+fn describe(v: Num): str {
+    match (v) {
+        k: int => { return "int " + k; }
+        s: str => { s <- s + "!"; return "str " + s; }
+    }
+    return "?";
+}
+fn rebind(): str {
+    var v: Num <- pick(5);
+    var out <- "";
+    match (v) {
+        k: int => { out <- "int"; }
+        s: str => { v <- 0; out <- s + " kept"; }
+    }
+    match (v) { k: int => { out <- out + ", then " + k; } s: str => { out <- out + "?"; } }
+    match (pick(7)) { k: int => { out <- out + "?"; } s: str => { out <- out + ", " + s; } }
+    return out;
+}
+print(describe(pick(2)) + ", " + describe(pick(3)));
+print(rebind());
+
+// A match expression gives the value of its arm to the statement.
+fn label(n: int): str { return match (pick(n)) { k: int => "even", s: str => s }; }
+fn widen(n: int): any { return match (pick(n)) { k: int => k + 1, s: str => s + "+" }; }
+print(label(4) + " " + label(7));
+print(widen(4));
+print(widen(7));
+
+// A generic function returns the cell it was given.
+fn first<T>(a: T, b: T): T { return a; }
+print(first("g" + 1, "h" + 2) + first(1, 2));
+
+// An element read through an any value.
+fn at(xs: any, i: int): any { return xs[i]; }
+print(at("abc" + 1, 3));
+print(at([10, 20, 30], 1));
+
+// read_file gives a cell.
+fn starts(path: str): str {
+    match (read_file(path)) {
+        text: str => { return substring(text, 0, 9); }
+        gone: none => { return "no " + path; }
+    }
+    return "?";
+}
+print(starts("examples/cell_holders_test.arrow"));
+print(starts("missing" + 1));
+
+// A variable declared in a top-level block lets go where the block
+// ends, unless an arrow fn still reads it.
+var later <- () => "unset";
+var seen: any <- 0;
+if (len("ab") = 2) {
+    var word <- "word" + 1;
+    var thing: any <- "thing" + 2;
+    later <- () => word + " " + thing;
+    var gone: any <- "gone" + 3;
+    seen <- gone;
+}
+print(later());
+print(seen);

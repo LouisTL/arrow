@@ -1,0 +1,56 @@
+// EXPECT: ok
+//OUT: t2t0t1t1t1t2t2et.2.
+//OUT: t3-t0t1t1t1t2oddft.-.3.
+//OUT: t3! none
+//OUT: t7t0t1
+
+// A str local lets go of its string where its block ends: the end of an
+// if or an else, of each pass of a loop, of a match arm. A return from
+// inside lets go of everything on the way out.
+
+fn tag(n: int): str { return "t" + n; }
+fn kind(n: int): int | str { if (n % 2 = 0) { return n; } return "odd"; }
+
+fn blocks(n: int): str {
+    var out <- "";
+    if (n > 0) {
+        var a <- tag(n);
+        out <- out + a;
+    } else {
+        var b <- tag(0 - n) + "-";
+        out <- out + b;
+    }
+    var i <- 0;
+    while (i < 3) {
+        var c <- tag(i);
+        if (i = 1) { var d <- c + c; out <- out + d; }
+        out <- out + c;
+        i <- i + 1;
+    }
+    match (kind(n)) {
+        k: int => { var e <- tag(k) + "e"; out <- out + e; }
+        s: str => { var f <- s + "f"; out <- out + f; }
+    }
+    for (ch in tag(n)) { var g <- ch + "."; out <- out + g; }
+    return out;
+}
+fn early(n: int): str {
+    var i <- 0;
+    while (i < 5) {
+        var step <- tag(i);
+        if (i = n) {
+            var found <- step + "!";
+            return found;
+        }
+        i <- i + 1;
+    }
+    return "none";
+}
+print(blocks(2));
+print(blocks(-3));
+print(early(3) + " " + early(9));
+var total <- "";
+if (str_len(total) = 0) { var top <- tag(7); total <- total + top; }
+var round <- 0;
+while (round < 2) { var each <- tag(round); total <- total + each; round <- round + 1; }
+print(total);

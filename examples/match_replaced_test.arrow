@@ -1,0 +1,146 @@
+// EXPECT: ok
+//OUT: circle1 1
+//OUT: square tag7
+//OUT: circle2 2
+//OUT: sq3 3 2
+//OUT: ["list4"]
+//OUT: text5
+//OUT: none
+//OUT: nothing
+//OUT: text was a square
+//OUT: circle circle42
+//OUT: list text5
+//OUT: square tag54
+//OUT: sq6/8 tag6 6
+//OUT: text swapped8
+//OUT: sq9/9 tag9 9
+//OUT: text swapped9
+//OUT: ["sq16", "tag16"]
+//OUT: 16
+//OUT: text swapped9
+//OUT: circle10 then nothing
+//OUT: sq11 then list sq11
+//OUT: list of 2 then text one12
+//OUT: text13 then list text13
+//OUT: nothing then nothing
+//OUT: square tag15
+//OUT: list sq15
+//OUT: text tag15
+//OUT: circle circle5
+//OUT: square tag6
+//OUT: list sq6
+
+// The names a match arm binds stay usable when the arm replaces what was
+// matched.
+
+type Circle <- {radius: int, label: str};
+type Square <- {side: int, tags: [str]};
+type Figure <- Circle | Square | [str] | str | none;
+
+fn circle(n: int): Circle { return {radius: n, label: "circle" + n}; }
+fn square(n: int): Square { return {side: n, tags: ["sq" + n, "tag" + n]}; }
+fn describe(f: Figure): str {
+    return match (f) {
+        c: Circle => "circle " + c.label,
+        s: Square => "square " + s.tags[1],
+        l: [str] => "list " + l[0],
+        t: str => "text " + t,
+        none => "nothing"
+    };
+}
+fn two(a: str, n: int): str { return a + "/" + n; }
+
+var current: Circle | Square | [str] | str | none <- circle(1);
+var shelf: [Figure] <- [circle(2), square(3), ["list" + 4], "text" + 5, none];
+type Holder <- {item: Figure};
+var holder: Holder <- {item: square(6)};
+
+// A match statement on a global: the arm assigns the global.
+match (current) {
+    c: Circle => { current <- square(7); print(c.label + " " + c.radius); print(describe(current)); }
+    s: Square => { print("square"); }
+    l: [str] => { print("list"); }
+    t: str => { print("text"); }
+    none => { print("none"); }
+}
+
+// A match statement on an element: the arm assigns the element.
+var i <- 0;
+while (i < len(shelf)) {
+    match (shelf[i]) {
+        c: Circle => { shelf[i] <- none; print(c.label + " " + c.radius); }
+        s: Square => { shelf[i] <- "was a square"; print(s.tags[0] + " " + s.side + " " + len(s.tags)); }
+        l: [str] => { shelf[i] <- circle(40 + i); print(l); }
+        t: str => { shelf[i] <- [t, t]; print(t); }
+        n: none => { shelf[i] <- square(50 + i); print("none"); }
+    }
+    i <- i + 1;
+}
+i <- 0;
+while (i < len(shelf)) { print(describe(shelf[i])); i <- i + 1; }
+
+// A match expression on a field: a call in the arm assigns the field.
+fn swap_item(): int { holder.item <- "swapped" + 8; return 8; }
+print(match (holder.item) {
+    c: Circle => c.label,
+    s: Square => two(s.tags[0], swap_item()) + " " + s.tags[1] + " " + s.side,
+    l: [str] => l[0],
+    t: str => t,
+    n: none => "nothing"
+});
+print(describe(holder.item));
+
+// Arms that bind the fields, while a call assigns the global.
+fn swap_current(): int { current <- "swapped" + 9; return 9; }
+current <- square(9);
+print(match (current) {
+    Circle => label,
+    Square => two(tags[0], swap_current()) + " " + tags[1] + " " + side,
+    l: [str] => l[0],
+    t: str => t,
+    none => "nothing"
+});
+print(describe(current));
+current <- square(16);
+match (current) {
+    Circle => { swap_current(); print(label + " " + radius); }
+    Square => { swap_current(); print(tags); print(side); }
+    l: [str] => { print(l); }
+    t: str => { print(t); }
+    none => { print("none"); }
+}
+print(describe(current));
+
+// A local in a function: the arm assigns the local to part of what it
+// bound.
+fn consume(f: Figure): str {
+    var local: Circle | Square | [str] | str | none <- f;
+    var out <- "";
+    match (local) {
+        c: Circle => { local <- none; out <- c.label; }
+        s: Square => { local <- s.tags; out <- s.tags[0]; }
+        l: [str] => { local <- l[0]; out <- "list of " + len(l); }
+        t: str => { local <- [t]; out <- t; }
+        none => { out <- "nothing"; }
+    }
+    return out + " then " + describe(local);
+}
+print(consume(circle(10)));
+print(consume(square(11)));
+print(consume(["one" + 12, "two" + 12]));
+print(consume("text" + 13));
+print(consume(none));
+
+// Arms that build the next value out of what they bound.
+fn grow(f: Figure): Figure {
+    return match (f) {
+        c: Circle => square(c.radius + 1),
+        s: Square => s.tags,
+        l: [str] => l[len(l) - 1],
+        t: str => circle(len(t)),
+        none => none
+    };
+}
+var g: Circle | Square | [str] | str | none <- circle(14);
+var steps <- 0;
+while (steps < 6) { g <- grow(g); print(describe(g)); steps <- steps + 1; }

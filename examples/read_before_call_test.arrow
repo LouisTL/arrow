@@ -1,0 +1,124 @@
+// EXPECT: ok
+//OUT: first1:1
+//OUT: rec1:1
+//OUT: p1:2:1
+//OUT: box1:1
+//OUT: second2/1/gone1
+//OUT: ["third3", "first1:1", "third3"]
+//OUT: rec1 new2
+//OUT: first1:true
+//OUT: first1:true
+//OUT: rec1:false
+//OUT: in order
+//OUT: first1:true
+//OUT: rec1:true
+//OUT: first1!
+//OUT: loose1:2
+//OUT: inner2:1:2
+//OUT: t3:2
+//OUT: ["a2", "b2"]
+//OUT: ["stored", "b1"]
+//OUT: in2 stored
+//OUT: ["a2", "b2"]
+
+// A value read out of a global, an element or a field stays usable while
+// a call in the same statement replaces what it was read from.
+
+type Rec <- {name: str, parts: [str]};
+var names <- ["first" + 1, "second" + 2, "third" + 3];
+var rec: Rec <- {name: "rec" + 1, parts: ["p" + 1, "p" + 2]};
+var boxed: any <- {label: "box" + 1};
+
+fn wipe(): int {
+    names[0] <- "gone" + 0;
+    names[1] <- "gone" + 1;
+    rec <- {name: "new" + 2, parts: ["q" + 3]};
+    boxed <- {label: "other"};
+    return 1;
+}
+fn wiped(): bool { wipe(); return true; }
+fn reset(): int {
+    names <- ["first" + 1, "second" + 2, "third" + 3];
+    rec <- {name: "rec" + 1, parts: ["p" + 1, "p" + 2]};
+    boxed <- {label: "box" + 1};
+    return 0;
+}
+fn both(a: str, n: int): str { return a + ":" + n; }
+fn flag(a: str, ok: bool): str { return a + ":" + ok; }
+fn first(xs: [str], n: int): str { return xs[0] + ":" + len(xs) + ":" + n; }
+fn label(b: any, n: int): str { return "" + b.label + ":" + n; }
+
+// An argument read before the call that replaces it.
+print(both(names[0], wipe()));
+reset();
+print(both(rec.name, wipe()));
+reset();
+print(first(rec.parts, wipe()));
+reset();
+print(label(boxed, wipe()));
+reset();
+
+// Read, call, read again: the second read sees the new value.
+print(names[1] + "/" + wipe() + "/" + names[1]);
+reset();
+var kept <- [names[2], both(names[0], wipe()), names[2]];
+print(kept);
+reset();
+var made <- {a: rec.name, b: wipe(), c: rec.name};
+print(made.a + " " + made.c);
+reset();
+
+// The call sits in a condition.
+print(flag(names[0], wiped() && true));
+reset();
+print(flag(names[0], false || wiped()));
+reset();
+print(flag(rec.name, !wiped()));
+reset();
+if (names[0] = "first1" && wiped() && names[0] = "gone0") { print("in order"); }
+reset();
+
+// The call sits in an arm of a match expression.
+type Sw <- {on: bool} | {off: bool};
+var sw: Sw <- {on: true};
+fn pick(s: Sw, a: str): str {
+    return match (s) { {on: bool} => flag(a, wiped() && on), {off: bool} => a };
+}
+print(pick(sw, names[0]));
+reset();
+print(flag(rec.name, match (sw) { {on: bool} => wiped() && on, {off: bool} => off }));
+reset();
+
+// Through a fn value.
+var apply <- (f, x) => f(x);
+var shout <- (s) => { wipe(); return s + "!"; };
+print(apply(shout, names[0]));
+reset();
+
+// any values read from an array, passed where a str, an array or a
+// struct is wanted.
+var loose: [any] <- ["loose" + 1, ["inner" + 2], {tag: "t" + 3}];
+fn clear(): int { loose[0] <- 0; loose[1] <- 0; loose[2] <- 0; return 2; }
+fn refill(): int { loose <- ["loose" + 1, ["inner" + 2], {tag: "t" + 3}]; return 0; }
+fn tag_of(s: {tag: str}, n: int): str { return s.tag + ":" + n; }
+print(both(loose[0], clear()));
+refill();
+print(first(loose[1], clear()));
+refill();
+print(tag_of(loose[2], clear()));
+
+// The target of a store is read before the value: the call in the value
+// replaces the struct, and the store goes into the one that was read.
+type Outer <- {inner: Rec, items: [str]};
+fn outer(n: int): Outer { return {inner: {name: "in" + n, parts: ["l" + n]}, items: ["a" + n, "b" + n]}; }
+var o: Outer <- outer(1);
+fn swap(): str { o <- outer(2); return "stored"; }
+var old_items <- o.items;
+o.items[0] <- swap();
+print(o.items);
+print(old_items);
+var old_inner <- o.inner;
+o.inner.name <- swap();
+print(o.inner.name + " " + old_inner.name);
+push(o.items, swap());
+print(o.items);
