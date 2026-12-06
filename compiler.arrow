@@ -9510,9 +9510,9 @@ fn ir_wrap_any(b, vreg, st): Val {
     return ir_cell_temp(b, ir_new_cell(b, vreg, st));
 }
 
-// The payload of a cell for a slot of unknown type. Nothing is counted
-// there, so a string, an array, a struct or an arrow fn value is never
-// freed from here on (arrow_any_raw).
+// The payload of a cell for a slot whose type the checker does not know.
+// Nothing is counted there, so a string, an array, a struct or an arrow
+// fn value is never freed from here on (arrow_any_raw).
 fn ir_unwrap_kept(b, vreg): Val {
     var p <- ir_fresh_tmp(b, "auk");
     ir_push_inst(b.cur_block, ii_call(p, T.mk_int(), "arrow_any_raw", [vreg]));
@@ -9669,7 +9669,11 @@ fn ir_emit_arg_want(b, e, want: int) {
 // A value read out of a global, an element, a field or a captured
 // variable uses the reference of that place until a call can replace it
 // (ir_borrow).
-// Nothing is counted in a slot of unknown type (ir_unwrap_kept, ir_pin).
+// Code without annotations carries any values, which are counted like
+// every cell. The checker types every expression of a program it
+// accepts; should it leave one without a type, nothing is counted in the
+// slot that takes it and what goes there is never freed (ir_unwrap_kept,
+// ir_pin).
 // Two values that hold each other are never freed: an arrow fn that
 // calls itself through the local variable that holds it is such a pair.
 fn held_kind(t): str {
@@ -10509,8 +10513,7 @@ fn ir_emit_stmt_node(b, stmt): int {
             slot_t <- get_var_type(stmt.name);
             // The tier key is the declaration: a lookup that reads `any`
             // only means a tagged slot when the name is DECLARED any.
-            // (A miss also reads as any — synthetic desugar temps like
-            // for-in counters must stay raw.)
+            // (A miss also reads as any: a name no pass has typed.)
             if (slot_t.kind = "any" && get_decl_type(stmt.name).kind != "any") {
                 slot_t <- T.mk_unann();
             }
@@ -10891,6 +10894,7 @@ fn ir_emit_stmt_node(b, stmt): int {
         // outer loop's continuation check after a single iteration.
         b.for_idx_counter[0] <- b.for_idx_counter[0] + 1;
         var idx_name <- "_for_idx_" + b.for_idx_counter[0];
+        set_var_type(idx_name, T.mk_int());
 
         var idx_init <- {node: "Assignment", name: idx_name, expr: {node: "NumberLit", value: 0}, type_ann: T.mk_unann(), is_decl: true};
         ir_emit_stmt(b, idx_init);
