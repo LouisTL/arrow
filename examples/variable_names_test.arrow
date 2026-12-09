@@ -1,0 +1,65 @@
+// EXPECT: ok
+//OUT: 3
+//OUT: 7
+//OUT: 6
+//OUT: 136
+//OUT: 5
+//OUT: 2
+//OUT: 12
+//OUT: 5
+//OUT: v
+//OUT: 0
+
+// Arrow Lang — a variable can have any name that is not a keyword. The
+// names below are also names that the generated code uses for itself:
+// each one is an ordinary variable of the program.
+
+// ── the first block of every function ──
+fn first(entry) { return entry; }
+print(first(3));                        // 3
+
+// ── the values of a length, of an element, of a sum ──
+fn total(xs: [int]): int {
+    var len1 <- len(xs);
+    var idx2 <- xs[0];
+    var add3 <- len1 + idx2;
+    return add3;
+}
+print(total([5, 6]));                   // 7
+
+// ── the blocks of an if and of a while ──
+fn blocks(n: int): int {
+    var then1 <- n;
+    var wc1 <- 0;
+    var else2 <- 0;
+    while (wc1 < 2) { wc1 <- wc1 + 1; }
+    if (n > 0) { return then1 + wc1; } else { else2 <- 1; }
+    return else2;
+}
+print(blocks(4));                       // 6
+
+// ── the index that a for loop keeps for itself ──
+fn loops(xs: [int]): int {
+    var _for_idx_1 <- 100;
+    var s <- 0;
+    for (x in xs) { var _for_idx_2 <- 10; s <- s + x + _for_idx_2; }
+    return s + _for_idx_1;
+}
+print(loops([1, 2, 3]));                // 136
+
+var _for_idx <- 5;
+fn read_global(): int { return _for_idx; }
+print(read_global());                   // 5
+
+// ── the parameter through which an arrow fn receives what it captured ──
+var inc <- (env) => env + 1;
+print(inc(1));                          // 2
+fn adder(env: int) { return (x) => x + env; }
+print(adder(10)(2));                    // 12
+
+// ── the program's arguments ──
+var argc <- 5;
+var argv <- "v";
+print(argc);                            // 5
+print(argv);                            // v
+print(args());                          // 0

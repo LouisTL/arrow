@@ -7150,14 +7150,22 @@ fn ir_fresh_block_lbl(b, prefix: str): str {
 }
 
 // Look up a local by name, allocating it (with an alloca in the entry block)
-// if this is the first reference. Returns the slot register name (e.g. "%c").
+// if this is the first reference. Returns the slot register name.
+//
+// Register and label names. A variable's slot is "%<name>.var" and a
+// parameter's incoming value "%<name>.arg". A temporary is a prefix and a
+// number (ir_fresh_tmp), a label too (ir_fresh_block_lbl), and no suffix
+// the renderer adds to a temporary is ".var" or ".arg": no name in a
+// program can be the name of a register or of a label made here. A
+// variable the compiler makes for itself has a name that starts with "$"
+// ("$env", "$idx1"), which no program can write.
 fn ir_get_local_slot(b, name: str): str {
     var i <- 0;
     while (i < len(b.locals)) {
         if (b.locals[i].name = name) { return b.locals[i].reg; }
         i <- i + 1;
     }
-    var reg <- "%" + name;
+    var reg <- "%" + name + ".var";
     push(b.locals, {name: name, reg: reg, boxed: false});
     // Always emit allocas in the entry block (first block of the function).
     // LLVM convention; also keeps alloca out of loops where it would reset each iter.
@@ -7358,7 +7366,7 @@ fn ir_ensure_fn_shim(m, fn_name: str, param_count: int): str {
 
     // Build the shim function: env param + user params, all i64.
     var shim_params <- [];
-    push(shim_params, {name: "env", type: T.mk_int()});
+    push(shim_params, {name: "$env", type: T.mk_int()});
     i <- 0;
     while (i < param_count) {
         push(shim_params, {name: "p" + i, type: T.mk_int()});
@@ -7877,7 +7885,7 @@ fn ir_emit_expr_node(b, nd) {
         if (nm = "args") {
             // Two forms: args() returns argc-1 (script arg count, excluding
             // program name); args(N) returns argv[N+1] as a string. Both use
-            // the @g_argc / @g_argv globals populated by main.
+            // the @arrow_argc / @arrow_argv globals populated by main.
             var tmp <- ir_fresh_tmp(b, "args");
             if (len(nd.args) = 0) {
                 ir_push_inst(b.cur_block, ir_inst("args_count", tmp, T.mk_int(), [], false));
@@ -8096,7 +8104,7 @@ fn ir_emit_expr_node(b, nd) {
         }
 
         // Build the IR Function. Param list = [env, user params...].
-        var ir_params <- [{name: "env", type: T.mk_int()}];
+        var ir_params <- [{name: "$env", type: T.mk_int()}];
         var i <- 0;
         while (i < len(nd.params)) {
             push(ir_params, {name: nd.params[i], type: T.mk_int()});
@@ -8210,7 +8218,7 @@ fn ir_emit_expr_node(b, nd) {
                 var cname <- captures[i];
                 var cslot <- ir_get_local_slot(sub, cname);
                 var load_reg <- ir_fresh_tmp(sub, "cval");
-                ir_push_inst(sub.cur_block, ir_inst("closure_load_cap", load_reg, T.mk_int(), [ir_reg("%env.arg", T.mk_int()), ir_const_int(i)], false));
+                ir_push_inst(sub.cur_block, ir_inst("closure_load_cap", load_reg, T.mk_int(), [ir_reg("%$env.arg", T.mk_int()), ir_const_int(i)], false));
                 ir_push_inst(sub.cur_block, ii_store(ir_reg(load_reg, T.mk_int()), ir_reg(cslot, T.mk_int())));
                 ir_mark_boxed(sub, cname);
                 set_var_type(cname, cap_outer_types[i]);
@@ -8242,7 +8250,6 @@ fn ir_emit_expr_node(b, nd) {
                 ir_get_local_slot(sub, body_vars[i]);
                 i <- i + 1;
             }
-            ir_get_local_slot(sub, "_for_idx");
         }
 
         // if our body contains nested closures that capture our
@@ -10338,11 +10345,11 @@ fn ir_emit_stmt_node(b, stmt): int {
     if (stmt.node = "ForInStmt") {
         // Desugar `for (x in coll) { body }` into:
         //
-        //     _for_idx_N <- 0;
-        //     while (_for_idx_N < len(coll)) {
-        //         x <- coll[_for_idx_N];
+        //     $idxN <- 0;
+        //     while ($idxN < len(coll)) {
+        //         x <- coll[$idxN];
         //         body...
-        //         _for_idx_N <- _for_idx_N + 1;
+        //         $idxN <- $idxN + 1;
         //     }
         //
         // We construct synthetic AST nodes and recurse through ir_emit_stmt /
@@ -10354,7 +10361,7 @@ fn ir_emit_stmt_node(b, stmt): int {
         // counter value leaks into the outer loop's increment, breaking the
         // outer loop's continuation check after a single iteration.
         b.for_idx_counter[0] <- b.for_idx_counter[0] + 1;
-        var idx_name <- "_for_idx_" + b.for_idx_counter[0];
+        var idx_name <- "$idx" + b.for_idx_counter[0];
         set_var_type(idx_name, T.mk_int());
 
         var idx_init <- {node: "Assignment", name: idx_name, expr: {node: "NumberLit", value: 0}, type_ann: T.mk_unann(), is_decl: true};
@@ -10534,8 +10541,6 @@ fn emit_function_via_ir(nd, mod) {
             ir_get_local_slot(b, body_vars[i]);
             i <- i + 1;
         }
-        // for-in loops use a synthetic _for_idx counter — pre-allocate that too.
-        ir_get_local_slot(b, "_for_idx");
 
         // A local or a parameter that an arrow fn captures lives in a
         // box: its slot holds the box, and reads and stores go through it
@@ -10736,8 +10741,8 @@ fn llvm_emit_globals(global_names: [str]) {
         emit("@g_" + global_names[i] + " = global i64 0");
         i <- i + 1;
     }
-    emit("@g_argc = global i64 0");
-    emit("@g_argv = global i64 0");
+    emit("@arrow_argc = global i64 0");
+    emit("@arrow_argv = global i64 0");
     emit("");
 }
 
@@ -10768,9 +10773,9 @@ fn llvm_emit_main_wrapper() {
     emit("define i64 @main(i32 %argc, ptr %argv) {");
     emit("entry:");
     emit("  %argc64 = sext i32 %argc to i64");
-    emit("  store i64 %argc64, ptr @g_argc");
+    emit("  store i64 %argc64, ptr @arrow_argc");
     emit("  %argv64 = ptrtoint ptr %argv to i64");
-    emit("  store i64 %argv64, ptr @g_argv");
+    emit("  store i64 %argv64, ptr @arrow_argv");
     emit("  call void @arena_init(i64 268435456)");
     emit("  %check.env = call ptr @getenv(ptr @.rt.checkfreed)");
     emit("  %check.set = icmp ne ptr %check.env, null");

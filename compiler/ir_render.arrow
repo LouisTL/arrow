@@ -500,14 +500,14 @@ fn ir_render_inst(inst): str {
     }
     if (op = "args_count") {
         // Mirror the existing emit_call args() with no-args path: argc - 1.
-        var s <- inst.dst + ".ac = load i64, ptr @g_argc\n";
+        var s <- inst.dst + ".ac = load i64, ptr @arrow_argc\n";
         s <- s + "  " + inst.dst + " = sub i64 " + inst.dst + ".ac, 1";
         return s;
     }
     if (op = "args_get") {
         // operand = N (i64); a counted copy of argv[N+1] (i64).
         var s <- inst.dst + ".ai = add i64 " + ir_render_operand(inst.operands[0]) + ", 1\n";
-        s <- s + "  " + inst.dst + ".av = load i64, ptr @g_argv\n";
+        s <- s + "  " + inst.dst + ".av = load i64, ptr @arrow_argv\n";
         s <- s + "  " + inst.dst + ".avp = inttoptr i64 " + inst.dst + ".av to ptr\n";
         s <- s + "  " + inst.dst + ".ep = getelementptr ptr, ptr " + inst.dst + ".avp, i64 " + inst.dst + ".ai\n";
         s <- s + "  " + inst.dst + ".sp = load ptr, ptr " + inst.dst + ".ep\n";
