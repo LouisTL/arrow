@@ -1,0 +1,59 @@
+// EXPECT: ok
+//OUT: 7
+//OUT: 1
+//OUT: 103
+//OUT: a
+//OUT: abcde
+//OUT: -4
+//OUT: yx
+//OUT: xy
+//OUT: 9
+//OUT: 3
+//OUT: 13
+//OUT: start
+
+// Arrow Lang — a function can have any name that is not a keyword. The
+// names below are also names of C, of the generated code or of its
+// runtime: each one is an ordinary function of the program, and what
+// has that name outside the program goes on doing its own work.
+
+// ── the function where a C program starts ──
+fn main() { return 7; }
+print(main());                          // 7
+
+// ── functions of the C library, which the runtime calls ──
+fn free(x) { return x; }
+fn strlen(s: str): int { return str_len(s) + 100; }
+fn puts(s) { print(s); }
+print(free(1));                         // 1
+print(strlen("abc"));                   // 103
+puts("a");                              // a
+print("abc" + "de");                    // abcde
+
+// ── a function of the C library that takes an int and gives one ──
+fn labs(x: int): int { return x + 1; }
+print(labs(0 - 5));                     // -4
+
+// ── a function of the runtime ──
+fn arrow_strcat(a: str, b: str): str { return b + a; }
+print(arrow_strcat("x", "y"));          // yx
+print("x" + "y");                       // xy
+
+// ── names that the generated code builds from a function or a variable ──
+fn add(a: int, b: int): int { return a + b; }
+fn add_shim(e: int, a: int, b: int): int { return e + a + b; }
+var plus <- add;
+print(plus(1, 2) + add_shim(1, 2, 3));  // 9
+
+var x <- 1;
+fn g_x(): int { return 2; }
+print(x + g_x());                       // 3
+
+fn __main_logic() { return 1; }
+fn __arrow_1(): int { return 10; }
+var inc <- (n) => n + 1;
+print(__main_logic() + __arrow_1() + inc(1));   // 13
+
+// ── a function that the C startup code calls when a program has one ──
+fn __gmon_start__() { print("called"); return 0; }
+print("start");                         // start

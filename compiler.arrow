@@ -527,7 +527,7 @@ fn mod_rewrite_expr(e, top_names: [str], scope: [str], mod_name: str): int {
 // ── whole-program type + import resolution ──
 // File ids: 0..n-1 index the loaded-module record arrays; -1 is the main
 // file. Every helper below takes the record arrays it reads so state stays
-// local to __main_logic.
+// local to $main.
 
 fn ie_push_at(errs, label: str, ln: int, cl: int, msg: str) {
     push(errs, label + ":" + ln + ":" + cl + ": import error: " + msg);
@@ -1153,7 +1153,7 @@ fn rename_module(stmts, mod_name: str) {
 
 // Walk a stmt list and append each ImportStmt's resolved target onto the
 // shared work lists. Pure: doesn't read or tokenize files itself — that
-// has to happen at __main_logic level so the global parser state can be
+// has to happen at $main level so the global parser state can be
 // re-written. Returns the input list with ImportStmt entries filtered out.
 //
 // The work item carries both the relative-to-importer path AND the raw
@@ -4989,7 +4989,7 @@ fn ir_find_captures(b, body, params: [str], is_expr: bool): [str] {
 // the set of OUR locals that any of them captures. The returned names
 // are the ones that live in a box, which this function and the arrow
 // fns share (ir_new_box). (A global is not boxed: an arrow fn reads it
-// through @g_<n> as it is.)
+// through @<n>.global as it is.)
 fn ir_find_my_captured_locals(b, body): [str] {
     var captured: [str] <- [];
     var refs <- ir_arrow_refs(body);
@@ -6651,7 +6651,7 @@ if (rc_detect = 0) {
 //  ARROW IR — data structures & renderer
 //
 //  The compiler's intermediate representation. User functions and the
-//  synthetic __main_logic wrapper are translated through this layer; an
+//  synthetic $main wrapper are translated through this layer; an
 //  LLVM text renderer at the bottom of the section produces the final
 //  `.ll` file. The shapes are designed to allow a second backend (e.g.
 //  Cranelift, a hand-rolled x86_64 emitter) to consume the same IR
@@ -6762,9 +6762,22 @@ fn ir_set_terminator(bb, term): int {
 
 // ── Function ────────────────────────────────────────
 
-fn ir_function(name: str, params, ret_type) {
+// Symbols. A name of the program never stands alone as a symbol: its
+// function is "<name>.fn", the function that lets it be a value
+// "<name>.shim", its top-level variable "<name>.global". A name of C holds
+// no dot, and a name of the runtime that holds one starts with it, so no
+// name in a program can be the name of one of theirs. A function that the
+// compiler makes for itself is in the list of functions under a name that
+// starts with "$", which no program can write: "$main" is the top-level
+// code, "$arrow1" the first arrow fn.
+fn fn_symbol(name: str): str { return name + ".fn"; }
+fn shim_symbol(name: str): str { return name + ".shim"; }
+fn global_symbol(name: str): str { return name + ".global"; }
+
+fn ir_function(name: str, symbol: str, params, ret_type) {
     return {
         name: name,
+        symbol: symbol,
         params: params,
         ret_type: ret_type,
         blocks: []
@@ -6786,7 +6799,7 @@ fn ir_module() {
         // len(str_table)) sidesteps any quirk in len() called on a struct
         // field after intervening allocations.
         next_str_id: [0],
-        // Track which FnDecls have had a "_shim" wrapper emitted, so that
+        // Track which FnDecls have had a shim emitted, so that
         // higher-order references to the same fn share one shim. Needed for
         // passing regular FnDecls as values (e.g. apply(add, 10, 20)) where
         // the call-site expects a arrow fn value calling convention.
@@ -7036,7 +7049,7 @@ fn ir_render_function_to_lines(f) {
         params_s <- params_s + "i64 %" + f.params[i].name + ".arg";
         i <- i + 1;
     }
-    emit("define " + irr.ir_llvm_type(f.ret_type) + " @" + f.name + "(" + params_s + ") {");
+    emit("define " + irr.ir_llvm_type(f.ret_type) + " @" + f.symbol + "(" + params_s + ") {");
     i <- 0;
     while (i < len(f.blocks)) {
         ir_render_block_to_lines(f.blocks[i]);
@@ -7250,7 +7263,7 @@ fn ir_new_box(b, slot: str, kind: str): int {
 // in a block: then it is a local of the top-level code that the arrow
 // fn captures.
 fn ir_declare_captured(b, name: str, kind: str): int {
-    if (b.func.name = "__main_logic") {
+    if (b.func.name = "$main") {
         if (b.block_depth = 0 || !var_exists(b.arrow_refs, name)) { return 0; }
         ir_get_local_slot(b, name);
         ir_mark_boxed(b, name);
@@ -7345,17 +7358,17 @@ fn ir_to_double_reg(b, val, t): str {
     return d;
 }
 
-// Build a "_shim" wrapper around a regular FnDecl so it can be passed as a
+// Build a shim around a regular FnDecl so it can be passed as a
 // value to higher-order functions, which expect a closure-call convention
 // (i64 env first, then user args). The shim simply discards env and forwards
 // to the real fn. Idempotent: a second call for the same name is a no-op.
 //
-//     fn add(a, b)  =>  define i64 @add_shim(i64 %env, i64 %a, i64 %b) {
-//                         %r = call i64 @add(i64 %a, i64 %b)
+//     fn add(a, b)  =>  define i64 @add.shim(i64 %env, i64 %a, i64 %b) {
+//                         %r = call i64 @add.fn(i64 %a, i64 %b)
 //                         ret i64 %r
 //                       }
 fn ir_ensure_fn_shim(m, fn_name: str, param_count: int): str {
-    var shim_name <- fn_name + "_shim";
+    var shim_name <- shim_symbol(fn_name);
     // Skip if already emitted.
     var i <- 0;
     while (i < len(m.shimmed_fns)) {
@@ -7372,7 +7385,7 @@ fn ir_ensure_fn_shim(m, fn_name: str, param_count: int): str {
         push(shim_params, {name: "p" + i, type: T.mk_int()});
         i <- i + 1;
     }
-    var shim <- ir_function(shim_name, shim_params, T.mk_int());
+    var shim <- ir_function(shim_name, shim_name, shim_params, T.mk_int());
     var bb <- ir_block("entry");
     ir_fn_add_block(shim, bb);
 
@@ -7400,7 +7413,7 @@ fn ir_ensure_fn_shim(m, fn_name: str, param_count: int): str {
         i <- i + 1;
     }
     var rtmp <- "%shim_r";
-    ir_push_inst(bb, ii_call(rtmp, T.mk_int(), fn_name, fwd_args));
+    ir_push_inst(bb, ii_call(rtmp, T.mk_int(), fn_symbol(fn_name), fwd_args));
     // The result is a cell: an any or a union result already is one, a
     // concrete result is wrapped by its type, a result of unknown type
     // as opaque.
@@ -7484,7 +7497,7 @@ fn ir_emit_expr_node(b, nd) {
     }
     if (nd.node = "Identifier") {
         // Locals shadow globals: scan the builder's locals first; only fall
-        // back to a global @g_<n> load if the name isn't found locally.
+        // back to a global @<n>.global load if the name isn't found locally.
         var is_loc <- false;
         var j <- 0;
         while (j < len(b.locals)) {
@@ -7493,7 +7506,7 @@ fn ir_emit_expr_node(b, nd) {
         }
         if (!is_loc && is_global(nd.name)) {
             var tmp <- ir_fresh_tmp(b, "ld");
-            ir_push_inst(b.cur_block, ii_load(tmp, T.mk_int(), ir_reg("@g_" + nd.name, T.mk_int())));
+            ir_push_inst(b.cur_block, ii_load(tmp, T.mk_int(), ir_reg("@" + global_symbol(nd.name), T.mk_int())));
             // A function called before the value is used can assign the
             // global.
             return ir_borrow(b, ir_reg(tmp, T.mk_int()), held_kind(typeof_expr(nd)));
@@ -7918,7 +7931,7 @@ fn ir_emit_expr_node(b, nd) {
                     ir_borrow(b, ir_reg(pair_tmp, T.mk_int()), held_kind(typeof_expr(nd.callee)));
                 }
             } else {
-                ir_push_inst(b.cur_block, ii_load(pair_tmp, T.mk_int(), ir_reg("@g_" + nm, T.mk_int())));
+                ir_push_inst(b.cur_block, ii_load(pair_tmp, T.mk_int(), ir_reg("@" + global_symbol(nm), T.mk_int())));
                 // The function called can assign the variable.
                 ir_borrow(b, ir_reg(pair_tmp, T.mk_int()), held_kind(typeof_expr(nd.callee)));
             }
@@ -7953,7 +7966,7 @@ fn ir_emit_expr_node(b, nd) {
         }
         var tmp <- ir_fresh_tmp(b, "call");
         ir_hold_borrowed(b);
-        ir_push_inst(b.cur_block, ii_call(tmp, T.mk_int(), nm, args));
+        ir_push_inst(b.cur_block, ii_call(tmp, T.mk_int(), fn_symbol(nm), args));
         // A generic callee returns a cell where its signature says T; the
         // call site reads it as the type T was bound to.
         // A function that returns a str, an any or a union value hands
@@ -8079,7 +8092,7 @@ fn ir_emit_expr_node(b, nd) {
 
         // Mint a unique name for the closure's IR function.
         arrow_fn_counter[0] <- arrow_fn_counter[0] + 1;
-        var afn_name <- "__arrow_" + arrow_fn_counter[0];
+        var afn_name <- "$arrow" + arrow_fn_counter[0];
 
         // When the arrow carries a return annotation,
         // register the mangled entry BEFORE the body emits, so block-body
@@ -8110,7 +8123,7 @@ fn ir_emit_expr_node(b, nd) {
             push(ir_params, {name: nd.params[i], type: T.mk_int()});
             i <- i + 1;
         }
-        var afn <- ir_function(afn_name, ir_params, T.mk_int());
+        var afn <- ir_function(afn_name, fn_symbol(afn_name), ir_params, T.mk_int());
         var afn_entry <- ir_block("entry");
         ir_fn_add_block(afn, afn_entry);
 
@@ -8139,7 +8152,7 @@ fn ir_emit_expr_node(b, nd) {
         decl_types[0] <- [];
 
         // Preserve type info for top-level globals into the arrow fn scope.
-        // Inside a closure, references to top-level vars resolve to @g_<n>
+        // Inside a closure, references to top-level vars resolve to @<n>.global
         // loads; typeof_expr needs to see their types so that e.g. `prefix +
         // msg` (string global + any param) typechecks as str-concat instead of
         // int-add.
@@ -8366,7 +8379,7 @@ fn ir_emit_expr_node(b, nd) {
             i <- i + 1;
         }
         var cm_tmp <- ir_fresh_tmp(b, "cm");
-        ir_push_inst(b.cur_block, ii_closure_make(cm_tmp, afn_name, cap_vals));
+        ir_push_inst(b.cur_block, ii_closure_make(cm_tmp, fn_symbol(afn_name), cap_vals));
         ir_temp(b, ir_reg(cm_tmp, T.mk_int()), "fn");
 
         // Register the arrow fn's mangled name in declared_fns with the
@@ -9341,7 +9354,7 @@ fn ir_hold_slot(b, slot: str, kind: str): int {
 // block is let go where the block ends. The value of a captured variable
 // is held by its box.
 fn ir_store_global(b, name: str, v, kind: str, declares: bool): int {
-    var g <- ir_reg("@g_" + name, T.mk_int());
+    var g <- ir_reg("@" + global_symbol(name), T.mk_int());
     ir_slot_kind(b, g.name, name, kind);
     if (kind != "") {
         ir_give(b, v, kind, b.stmt_first);
@@ -9630,7 +9643,7 @@ fn ir_ensure_struct_like(m, st): str {
     }
     var name <- "arrow_like_" + len(m.like_fns);
     push(m.like_fns, fields);
-    var f <- ir_function(name, [{name: "s", type: T.mk_int()}], T.mk_int());
+    var f <- ir_function(name, name, [{name: "s", type: T.mk_int()}], T.mk_int());
     var bb <- ir_block("entry");
     ir_fn_add_block(f, bb);
     var s <- ir_reg("%s.arg", T.mk_int());
@@ -10046,19 +10059,19 @@ fn ir_emit_stmt_node(b, stmt): int {
         //   x <- expr;       (is_decl=false)  walks up: if there's already
         //                                     a local in this function, use
         //                                     it; otherwise, if `x` is a
-        //                                     global, store to @g_x; else
+        //                                     global, store to @x.global; else
         //                                     fall back to local. (The
         //                                     scope checker rejects the
         //                                     last case ahead of time, so
         //                                     it shouldn't happen here.)
         //
-        // At the top-level synthetic frame (__main_logic), top-level vars
-        // ARE the globals, so both forms route to @g_x — unless a match
+        // At the top-level synthetic frame ($main), top-level vars
+        // ARE the globals, so both forms route to @x.global — unless a match
         // arm has given the name a local slot for the arm's body.
         var held <- held_kind(slot_t);
         // Nothing is counted in a slot of unknown type.
         if (slot_t.kind = "" && rhs_t.kind != "any") { ir_pin(b, v, held_kind(rhs_t)); }
-        var is_top_level <- (b.func.name = "__main_logic");
+        var is_top_level <- (b.func.name = "$main");
         if (is_top_level && is_global(stmt.name) && !ir_has_local_slot(b, stmt.name)) {
             ir_store_global(b, stmt.name, v, held, stmt.is_decl);
         } else {
@@ -10441,7 +10454,7 @@ fn emit_function_via_ir(nd, mod) {
         push(params, {name: nd.params[i], type: T.mk_int()});
         i <- i + 1;
     }
-    var f <- ir_function(nd.name, params, T.mk_int());
+    var f <- ir_function(nd.name, fn_symbol(nd.name), params, T.mk_int());
 
     var ent_bb <- ir_block("entry");
     ir_fn_add_block(f, ent_bb);
@@ -10500,7 +10513,7 @@ fn emit_function_via_ir(nd, mod) {
     infer_body(nd.body);
 
     // Type-check the body against any user annotations.
-    if (nd.name != "__main_logic") { tot_check_fn(nd); }
+    if (nd.name != "$main") { tot_check_fn(nd); }
     check_body(nd.body);
 
     // Type errors detected (here or in an earlier function): skip codegen of
@@ -10530,10 +10543,10 @@ fn emit_function_via_ir(nd, mod) {
     // to in the body (including for-in loop vars). This ensures that any
     // shadowed-by-name globals resolve to the local slot when read, not the
     // global — without this, a body that reads `i` before assigning it would
-    // load from @g_i even if a later Assignment creates the local. (In
-    // __main_logic, top-level global names should resolve to globals, so we
+    // load from @i.global even if a later Assignment creates the local. (In
+    // $main, top-level global names should resolve to globals, so we
     // skip this step there.)
-    if (nd.name != "__main_logic") {
+    if (nd.name != "$main") {
         var body_vars: [str] <- [];
         collect_vars(nd.body, body_vars);
         i <- 0;
@@ -10570,7 +10583,7 @@ fn emit_function_via_ir(nd, mod) {
         }
     }
 
-    if (nd.name = "__main_logic") { b.arrow_refs <- ir_arrow_refs(nd.body); }
+    if (nd.name = "$main") { b.arrow_refs <- ir_arrow_refs(nd.body); }
 
     // A parameter the body assigns holds its value like a variable.
     var held_fn <- find_fn(nd.name);
@@ -10600,7 +10613,7 @@ fn emit_function_via_ir(nd, mod) {
     // close the final block. A `| none`-returning fn yields the none
     // member; anything else keeps `ret i64 0`.
     if (b.cur_block.terminator = false) {
-        if (nd.name != "__main_logic" && tot_ret_includes_none(nd.ret_type_ann)) {
+        if (nd.name != "$main" && tot_ret_includes_none(nd.ret_type_ann)) {
             ir_set_terminator(b.cur_block, ii_ret(ir_union_none_ret(b, nd.ret_type_ann)));
         } else {
             ir_set_terminator(b.cur_block, ii_ret(ir_const_int(0)));
@@ -10678,7 +10691,7 @@ fn backend_emit_runtime(b) {
     }
 }
 
-// Emit the program entry point (C-ABI main wrapping __main_logic) and any
+// Emit the program entry point (C-ABI main wrapping $main) and any
 // trailing constants the runtime needs.
 fn backend_emit_main_wrapper(b) {
     if (b.kind = "llvm") {
@@ -10738,7 +10751,7 @@ fn llvm_emit_preamble() {
 fn llvm_emit_globals(global_names: [str]) {
     var i <- 0;
     while (i < len(global_names)) {
-        emit("@g_" + global_names[i] + " = global i64 0");
+        emit("@" + global_symbol(global_names[i]) + " = global i64 0");
         i <- i + 1;
     }
     emit("@arrow_argc = global i64 0");
@@ -10769,7 +10782,7 @@ fn llvm_emit_runtime() {
 }
 
 fn llvm_emit_main_wrapper() {
-    // C main: arena init, capture argc/argv, call __main_logic, return 0.
+    // C main: arena init, capture argc/argv, call $main, return 0.
     emit("define i64 @main(i32 %argc, ptr %argv) {");
     emit("entry:");
     emit("  %argc64 = sext i32 %argc to i64");
@@ -10781,7 +10794,7 @@ fn llvm_emit_main_wrapper() {
     emit("  %check.set = icmp ne ptr %check.env, null");
     emit("  %check.on = zext i1 %check.set to i64");
     emit("  store i64 %check.on, ptr @arrow_check_freed");
-    emit("  %ml = call i64 @__main_logic()");
+    emit("  %ml = call i64 @" + fn_symbol("$main") + "()");
     emit("  ret i64 0");
     emit("}");
     emit("");
@@ -10810,7 +10823,7 @@ fn llvm_link(ll_file: str, exe_file: str): int {
 //
 //  Walks the AST: every user FnDecl is translated into the IR module via
 //  emit_function_via_ir, then rendered to LLVM IR text in ir_lines. Top-
-//  level statements are wrapped into a synthetic __main_logic FnDecl and
+//  level statements are wrapped into a synthetic $main FnDecl and
 //  translated through the same path. Runtime helpers, globals, and the
 //  C main wrapper are appended directly as IR text (they don't need to
 //  be retargeted).
@@ -10880,7 +10893,7 @@ fn prepass_ret_infer(stmts): int {
 }
 
 // Register top-level decl types into the read-only
-// fallback BEFORE plain fns emit (they emit ahead of __main_logic,
+// fallback BEFORE plain fns emit (they emit ahead of $main,
 // whose infer used to be the only registrar; a miss typed globals ""
 // - raw-tier dot/index on what are now cell elements).
 fn prepass_global_types(stmts) {
@@ -11148,7 +11161,7 @@ fn compile_via_ir(stmts, srcs: [str], backend) {
         i <- i + 1;
     }
 
-    // Wrap top-level non-FnDecl stmts into a synthetic __main_logic fn so the
+    // Wrap top-level non-FnDecl stmts into a synthetic $main fn so the
     // same IR translator handles them. The fn returns int; ret 0 is appended
     // by emit_function_via_ir if the body falls off the end without one.
     // The statements of every file share this body: a SourceFile statement
@@ -11168,7 +11181,7 @@ fn compile_via_ir(stmts, srcs: [str], backend) {
     }
     var main_logic_fn <- {
         node: "FnDecl",
-        name: "__main_logic",
+        name: "$main",
         tparams: [],
         gsig: false,
         params: [],
@@ -11176,9 +11189,9 @@ fn compile_via_ir(stmts, srcs: [str], backend) {
         ret_type: T.mk_int(),
         body: top_stmts
     };
-    // Register __main_logic in the function table so calls / lookups resolve.
+    // Register $main in the function table so calls / lookups resolve.
     add_fn({
-        name: "__main_logic",
+        name: "$main",
         param_count: 0,
         ret_type: T.mk_int(),
         param_types_ann: [],
@@ -11291,7 +11304,7 @@ if (args() > 0) {
     }
     src_filename[0] <- input_file;
 
-    // Module resolution runs here in __main_logic where writes to the
+    // Module resolution runs here in $main where writes to the
     // global `toks` actually update the global (functions can't — their
     // assignments would land in locals). Iterative work-list rather than
     // recursion: pop a (path, name), parse, validate, collect that file's
