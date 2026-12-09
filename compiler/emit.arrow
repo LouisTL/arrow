@@ -1,0 +1,3864 @@
+// Arrow Lang compiler — emit module
+//
+// From the statements of a program to the intermediate representation.
+
+import "types" as T;
+import "ast" {var_exists, collect_vars, collect_assigned, match_bind_name};
+import "diag" {type_errors, src_filename};
+import "tables" {
+    current_fn, var_types, decl_types, is_global, set_var_type, get_var_type, set_decl_type,
+    get_decl_type, add_fn, find_fn, set_fn_ret_type
+};
+import "check" {
+    match_expr_result_type, typeof_expr, union_member_index, infer_body, tot_ret_includes_none,
+    tot_check_fn, check_body, generic_call_binds_quiet
+};
+import "ir" {
+    Val, ir_reg, ir_const_int, ir_const_float, ir_const_str, ir_const_str_raw, ir_inst,
+    ir_block, ir_push_inst, ir_set_terminator, fn_symbol, shim_symbol, global_symbol,
+    ir_function, ir_fn_add_block, ir_mod_add_function, ir_mod_add_str, ii_add, ii_sub, ii_mul,
+    ii_sdiv, ii_srem, ii_neg, ii_fadd, ii_fsub, ii_fmul, ii_fdiv, ii_fneg, ii_fcmp,
+    ii_bc_i_to_d, ii_bc_d_to_i, ii_box_alloc, ii_box_load, ii_box_store, ii_sitofp, ii_icmp,
+    ii_strcmp, ii_alloca, ii_load, ii_store, ii_strcat, ii_strlen, ii_int_to_str, ii_char_code,
+    ii_char_at, ii_from_char_code, ii_substring, ii_read_file, ii_file_exists, ii_write_file,
+    ii_append_file, ii_exec_cmd, ii_input, ii_input_with_prompt, ii_array_new, ii_array_len,
+    ii_array_get, ii_array_set, ii_array_push, ii_array_concat, ii_array_pop, ii_union_new,
+    ii_union_tag, ii_union_payload, ii_union_cell, ii_struct_get, ii_struct_set, ii_struct_keys,
+    ii_call, ii_closure_make, ii_closure_call, ii_br, ii_cond_br, ii_ret, ii_print_int,
+    ii_print_str, ii_print_bool, ii_print_float, ii_format_int, ii_format_str_q, ii_format_bool,
+    ii_format_float, ii_print_any, ii_format_any, ii_print_dyn, ii_format_dyn, ii_dyn_cmp,
+    ii_dyn_str, ii_print_lit, ii_print_newline, ii_lnot, ii_ptrtoint
+};
+
+// ═══════════════════════════════════════════
+//  LLVM IR EMITTER
+//  Strategy: everything is i64. Strings are
+//  i8* cast to i64. Simple and uniform.
+//
+//  Type tracking: emit_expr returns {reg, type}
+//  where type is "int" or "str".
+// ═══════════════════════════════════════════
+
+// Arrow function counter
+var arrow_fn_counter <- [0];
+
+fn arm_destructure_emit_bind(b, bn, ptype, arm_nodes) {
+    var pre <- len(b.locals);
+    var saves <- [];
+    if (ptype.kind = "struct_lit") {
+        var i <- 0;
+        while (i < len(ptype.fields)) {
+            var fnm <- ptype.fields[i].name;
+            var dot <- {node: "DotExpr", obj: {node: "Identifier", name: bn, line: 0, col: 0}, field: fnm};
+            var fval <- ir_emit_expr(b, dot);
+            var fslot <- ir_fresh_tmp(b, "mxfd");
+            ir_push_inst(b.func.blocks[0], ii_alloca(fslot, T.mk_int()));
+            ir_push_inst(b.func.blocks[0], ii_store(ir_const_int(0), ir_reg(fslot, T.mk_int())));
+            var swapped <- false;
+            var swap_i <- 0;
+            var sreg <- "";
+            var sbox <- false;
+            var li <- 0;
+            while (li < len(b.locals)) {
+                if (b.locals[li].name = fnm) { swapped <- true; swap_i <- li; }
+                li <- li + 1;
+            }
+            if (swapped) {
+                sreg <- b.locals[swap_i].reg;
+                sbox <- b.locals[swap_i].boxed;
+                b.locals[swap_i].reg <- fslot;
+                b.locals[swap_i].boxed <- false;
+            } else {
+                push(b.locals, {name: fnm, reg: fslot, boxed: false});
+            }
+            ir_arm_store(b, fnm, fslot, fval, held_kind(ptype.fields[i].type), true, arm_nodes);
+            var svt <- get_var_type(fnm);
+            set_var_type(fnm, ptype.fields[i].type);
+            push(saves, {name: fnm, swapped: swapped, swap_i: swap_i, sreg: sreg, sbox: sbox, svt: svt});
+            i <- i + 1;
+        }
+    }
+    return {saves: saves, pre: pre};
+}
+fn arm_destructure_emit_restore(b, rec) {
+    var saves <- rec.saves;
+    var i <- 0;
+    while (i < len(saves)) {
+        var s <- saves[i];
+        set_var_type(s.name, s.svt);
+        if (s.swapped) {
+            b.locals[s.swap_i].reg <- s.sreg;
+            b.locals[s.swap_i].boxed <- s.sbox;
+        }
+        i <- i + 1;
+    }
+    var nl <- [];
+    var k <- 0;
+    while (k < rec.pre) { push(nl, b.locals[k]); k <- k + 1; }
+    b.locals <- nl;
+}
+
+// Walk an arrow-fn body to find references to outer-scope variables — those
+// names become the closure's captured environment. Checks the IR builder's
+// locals list to distinguish parameters and inner declarations from outer
+// references.
+// Collect all identifier references in a body that are NOT in `params`. When
+// walking encounters a nested ArrowFn, recurse into the inner's body — its own
+// params shadow, but anything else its body references is a "free name" that
+// the outer scope might need to provide. This is what enables transitive
+// capture through nested closures: e.g. `(mult) => (x) => x + outer_var`
+// must capture `outer_var` so the inner can read it from env.
+//
+// `params_in` is the list of names that shadow at this scope. The output is
+// flat — outer-scope names that this body, or any nested ArrowFn body,
+// references (after subtracting inner params).
+fn ir_collect_refs(body, params_in: [str], is_expr: bool): [str] {
+    var refs: [str] <- [];
+    var work <- [];
+    if (is_expr = false) {
+        var i <- 0;
+        while (i < len(body)) { push(work, body[i]); i <- i + 1; }
+    } else {
+        push(work, body);
+    }
+    var wi <- 0;
+    while (wi < len(work)) {
+        var nd <- work[wi];
+        wi <- wi + 1;
+        if (nd.node = "Identifier") {
+            if (!var_exists(params_in, nd.name) && !var_exists(refs, nd.name)) {
+                push(refs, nd.name);
+            }
+        }
+        if (nd.node = "ArrowFn") {
+            // Inner's params shadow only inside the inner. Recurse with a
+            // params list = current params ∪ inner.params, so refs the inner
+            // makes to outer-scope names still bubble up.
+            var combined: [str] <- [];
+            var i <- 0; while (i < len(params_in)) { push(combined, params_in[i]); i <- i + 1; }
+            i <- 0; while (i < len(nd.params)) { push(combined, nd.params[i]); i <- i + 1; }
+            var inner_refs <- ir_collect_refs(nd.body, combined, nd.is_expr);
+            i <- 0;
+            while (i < len(inner_refs)) {
+                if (!var_exists(refs, inner_refs[i])) { push(refs, inner_refs[i]); }
+                i <- i + 1;
+            }
+        }
+        if (nd.node = "BinOp")    { push(work, nd.left); push(work, nd.right); }
+        if (nd.node = "UnaryOp")  { push(work, nd.operand); }
+        if (nd.node = "Assignment") {
+            if (!var_exists(params_in, nd.name) && !var_exists(refs, nd.name)) { push(refs, nd.name); }
+            push(work, nd.expr);
+        }
+        if (nd.node = "ReturnStmt" && nd.expr != false) { push(work, nd.expr); }
+        if (nd.node = "PrintStmt") { push(work, nd.expr); }
+        if (nd.node = "IfStmt")    {
+            push(work, nd.cond);
+            var i <- 0; while (i < len(nd.then_body)) { push(work, nd.then_body[i]); i <- i + 1; }
+            i <- 0; while (i < len(nd.else_body)) { push(work, nd.else_body[i]); i <- i + 1; }
+        }
+        if (nd.node = "MatchStmt") {
+            push(work, nd.scrutinee);
+            var mi <- 0; while (mi < len(nd.arms)) { var mj <- 0; while (mj < len(nd.arms[mi].body)) { push(work, nd.arms[mi].body[mj]); mj <- mj + 1; } mi <- mi + 1; }
+        }
+        if (nd.node = "MatchExpr") {
+            push(work, nd.scrutinee);
+            var mxi <- 0;
+            while (mxi < len(nd.arms)) { push(work, nd.arms[mxi].value); mxi <- mxi + 1; }
+        }
+        if (nd.node = "WhileStmt") {
+            push(work, nd.cond);
+            var i <- 0; while (i < len(nd.body)) { push(work, nd.body[i]); i <- i + 1; }
+        }
+        if (nd.node = "ForInStmt") {
+            push(work, nd.iterable);
+            var i <- 0; while (i < len(nd.body)) { push(work, nd.body[i]); i <- i + 1; }
+        }
+        if (nd.node = "Block") {
+            var i <- 0; while (i < len(nd.stmts)) { push(work, nd.stmts[i]); i <- i + 1; }
+        }
+        if (nd.node = "CallExpr") {
+            push(work, nd.callee);
+            var i <- 0; while (i < len(nd.args)) { push(work, nd.args[i]); i <- i + 1; }
+        }
+        if (nd.node = "ArrayLit") {
+            var i <- 0; while (i < len(nd.elements)) { push(work, nd.elements[i]); i <- i + 1; }
+        }
+        if (nd.node = "IndexExpr")    { push(work, nd.obj); push(work, nd.index); }
+        if (nd.node = "IndexAssign")  { push(work, nd.obj); push(work, nd.index); push(work, nd.value); }
+        if (nd.node = "DotExpr")      { push(work, nd.obj); }
+        if (nd.node = "DotAssign")    { push(work, nd.obj); push(work, nd.value); }
+        if (nd.node = "StructLit")    {
+            var i <- 0; while (i < len(nd.fields)) { push(work, nd.fields[i].val); i <- i + 1; }
+        }
+    }
+    return refs;
+}
+
+fn ir_find_captures(b, body, params: [str], is_expr: bool): [str] {
+    // Collect refs (recursing into nested ArrowFn) then filter to those that
+    // resolve in the outer builder's locals — those are the ones we need to
+    // copy into the env for this closure.
+    var refs <- ir_collect_refs(body, params, is_expr);
+    var caps: [str] <- [];
+    var i <- 0;
+    while (i < len(refs)) {
+        var j <- 0;
+        var found <- false;
+        while (j < len(b.locals)) {
+            if (b.locals[j].name = refs[i]) { found <- true; }
+            j <- j + 1;
+        }
+        if (found) { push(caps, refs[i]); }
+        i <- i + 1;
+    }
+    return caps;
+}
+
+// walk the function body finding every nested ArrowFn, and union
+// the set of OUR locals that any of them captures. The returned names
+// are the ones that live in a box, which this function and the arrow
+// fns share (ir_new_box). (A global is not boxed: an arrow fn reads it
+// through @<n>.global as it is.)
+fn ir_find_my_captured_locals(b, body): [str] {
+    var captured: [str] <- [];
+    var refs <- ir_arrow_refs(body);
+    var i <- 0;
+    while (i < len(refs)) {
+        if (ir_has_local_slot(b, refs[i])) { push(captured, refs[i]); }
+        i <- i + 1;
+    }
+    return captured;
+}
+
+// The names that the arrow fns under these statements refer to.
+fn ir_arrow_refs(body): [str] {
+    var captured: [str] <- [];
+    // Walk body with the same shape ir_collect_refs uses, but only harvest
+    // refs from inside ArrowFn nodes. Anything OUR body references at the
+    // top level is just our own usage and doesn't need boxing.
+    var work <- [];
+    var i <- 0;
+    while (i < len(body)) { push(work, body[i]); i <- i + 1; }
+    var wi <- 0;
+    while (wi < len(work)) {
+        var nd <- work[wi];
+        wi <- wi + 1;
+        if (nd.node = "ArrowFn") {
+            // ir_collect_refs descends into nested closures too, so we
+            // get transitively-captured names in a single call.
+            var refs <- ir_collect_refs(nd.body, nd.params, nd.is_expr);
+            var ri <- 0;
+            while (ri < len(refs)) {
+                if (!var_exists(captured, refs[ri])) { push(captured, refs[ri]); }
+                ri <- ri + 1;
+            }
+        }
+        // Descend through compound shapes to reach nested ArrowFns. Use
+        // the same shape lookup as ir_collect_refs.
+        if (nd.node = "BinOp")    { push(work, nd.left); push(work, nd.right); }
+        if (nd.node = "UnaryOp")  { push(work, nd.operand); }
+        if (nd.node = "Assignment") { push(work, nd.expr); }
+        if (nd.node = "ReturnStmt" && nd.expr != false) { push(work, nd.expr); }
+        if (nd.node = "PrintStmt") { push(work, nd.expr); }
+        if (nd.node = "IfStmt")    {
+            push(work, nd.cond);
+            var k <- 0; while (k < len(nd.then_body)) { push(work, nd.then_body[k]); k <- k + 1; }
+            k <- 0; while (k < len(nd.else_body)) { push(work, nd.else_body[k]); k <- k + 1; }
+        }
+        if (nd.node = "MatchStmt") {
+            push(work, nd.scrutinee);
+            var mi <- 0; while (mi < len(nd.arms)) { var mj <- 0; while (mj < len(nd.arms[mi].body)) { push(work, nd.arms[mi].body[mj]); mj <- mj + 1; } mi <- mi + 1; }
+        }
+        if (nd.node = "MatchExpr") {
+            push(work, nd.scrutinee);
+            var mxi <- 0;
+            while (mxi < len(nd.arms)) { push(work, nd.arms[mxi].value); mxi <- mxi + 1; }
+        }
+        if (nd.node = "WhileStmt") {
+            push(work, nd.cond);
+            var k <- 0; while (k < len(nd.body)) { push(work, nd.body[k]); k <- k + 1; }
+        }
+        if (nd.node = "ForInStmt") {
+            push(work, nd.iterable);
+            var k <- 0; while (k < len(nd.body)) { push(work, nd.body[k]); k <- k + 1; }
+        }
+        if (nd.node = "Block") {
+            var k <- 0; while (k < len(nd.stmts)) { push(work, nd.stmts[k]); k <- k + 1; }
+        }
+        if (nd.node = "CallExpr") {
+            push(work, nd.callee);
+            var k <- 0; while (k < len(nd.args)) { push(work, nd.args[k]); k <- k + 1; }
+        }
+        if (nd.node = "ArrayLit") {
+            var k <- 0; while (k < len(nd.elements)) { push(work, nd.elements[k]); k <- k + 1; }
+        }
+        if (nd.node = "IndexExpr")    { push(work, nd.obj); push(work, nd.index); }
+        if (nd.node = "IndexAssign")  { push(work, nd.obj); push(work, nd.index); push(work, nd.value); }
+        if (nd.node = "DotExpr")      { push(work, nd.obj); }
+        if (nd.node = "DotAssign")    { push(work, nd.obj); push(work, nd.value); }
+        if (nd.node = "StructLit")    {
+            var k <- 0; while (k < len(nd.fields)) { push(work, nd.fields[k].val); k <- k + 1; }
+        }
+    }
+    return captured;
+}
+
+// ═══════════════════════════════════════════
+//  ARROW IR — AST → IR translator
+//
+//  A Builder struct carries state across an in-progress function build:
+//    fn           — the IR Function being populated
+//    cur_block    — the basic block currently receiving instructions
+//    locals       — list of {name, reg} mapping source var → alloca slot
+//    tmp_counter  — boxed int for fresh temporary register names
+//    block_counter— boxed int for fresh basic-block labels
+//
+//  The translator covers every AST node the language produces; each
+//  ir_emit_stmt / ir_emit_expr branch maps one source-level construct
+//  onto a sequence of IR instructions appended to the current block.
+// ═══════════════════════════════════════════
+
+fn ir_builder_new(f, entry_bb, mod) {
+    return {
+        func: f,
+        cur_block: entry_bb,
+        locals: [],
+        tmp_counter: [0],
+        block_counter: [0],
+        for_idx_counter: [0],
+        // The owning module — needed by emitters that allocate string
+        // constants or externs (e.g. StringLit, PrintStmt).
+        mod: mod,
+        // An arrow fn body: its returns are cells (see ReturnStmt).
+        is_arrow: false,
+        // What the statement being emitted holds (ir_temp), the slots of
+        // the variables the function lets go of where it returns
+        // (ir_hold_slot), and the same slots for the blocks being emitted,
+        // innermost last (ir_scope_end).
+        temps: [],
+        held: [],
+        scope: [],
+        block_depth: 0,
+        // Where the temps of the statement being emitted begin.
+        stmt_first: 0,
+        // The values the expression being emitted has read out of a place
+        // that a call can change, and still uses (ir_borrow).
+        borrowed: [],
+        // The kind each slot was first stored with (ir_slot_kind).
+        slot_kinds: [],
+        // In the top-level code: the names that arrow fns refer to
+        // (ir_declare_captured).
+        arrow_refs: []
+    };
+}
+
+// Look up whether a variable holds a closure (was assigned an ArrowFn).
+// Returns the {fn_name, param_count} record, or false if not a closure.
+// A call through a closure value. Arguments ride the cell ABI, shaped by
+// the callee's fn type when it has one: a union parameter takes a union
+// cell, every other parameter an any-cell. The result comes back as a
+// cell and is read as the fn type's return (ir_cell_read); without a
+// signature it is a cell.
+fn ir_emit_closure_call(b, pair_val, ftype, arg_nodes) {
+    var args <- [];
+    var i <- 0;
+    while (i < len(arg_nodes)) {
+        var pann <- T.mk_any();
+        if (T.fn_has_sig(ftype) && i < len(ftype.params)) { pann <- ftype.params[i]; }
+        if (pann.kind = "union") {
+            push(args, ir_coerce_slot_value(b, arg_nodes[i], pann));
+        } else {
+            push(args, ir_coerce_slot_value(b, arg_nodes[i], T.mk_any()));
+        }
+        i <- i + 1;
+    }
+    var tmp <- ir_fresh_tmp(b, "cc");
+    ir_hold_borrowed(b);
+    ir_push_inst(b.cur_block, ii_closure_call(tmp, T.mk_int(), pair_val, args));
+    // The result of a call through a fn value is a cell that the caller
+    // holds.
+    ir_cell_temp(b, ir_reg(tmp, T.mk_any()));
+    if (T.fn_has_sig(ftype)) {
+        if (ftype.ret.kind = "none") { return ir_const_int(0); }
+        return ir_cell_read(b, tmp, ftype.ret);
+    }
+    return ir_reg(tmp, T.mk_any());
+}
+
+fn ir_fresh_tmp(b, prefix: str): str {
+    b.tmp_counter[0] <- b.tmp_counter[0] + 1;
+    return "%" + prefix + b.tmp_counter[0];
+}
+
+fn ir_fresh_block_lbl(b, prefix: str): str {
+    b.block_counter[0] <- b.block_counter[0] + 1;
+    return prefix + b.block_counter[0];
+}
+
+// Look up a local by name, allocating it (with an alloca in the entry block)
+// if this is the first reference. Returns the slot register name.
+//
+// Register and label names. A variable's slot is "%<name>.var" and a
+// parameter's incoming value "%<name>.arg". A temporary is a prefix and a
+// number (ir_fresh_tmp), a label too (ir_fresh_block_lbl), and no suffix
+// the renderer adds to a temporary is ".var" or ".arg": no name in a
+// program can be the name of a register or of a label made here. A
+// variable the compiler makes for itself has a name that starts with "$"
+// ("$env", "$idx1"), which no program can write.
+fn ir_get_local_slot(b, name: str): str {
+    var i <- 0;
+    while (i < len(b.locals)) {
+        if (b.locals[i].name = name) { return b.locals[i].reg; }
+        i <- i + 1;
+    }
+    var reg <- "%" + name + ".var";
+    push(b.locals, {name: name, reg: reg, boxed: false});
+    // Always emit allocas in the entry block (first block of the function).
+    // LLVM convention; also keeps alloca out of loops where it would reset each iter.
+    ir_push_inst(b.func.blocks[0], ii_alloca(reg, T.mk_int()));
+    // Empty until its first store: the function's exit reads every str slot.
+    ir_push_inst(b.func.blocks[0], ii_store(ir_const_int(0), ir_reg(reg, T.mk_int())));
+    return reg;
+}
+
+// Mark an existing local slot as `boxed` — the slot stores the address
+// of the variable's box rather than the value itself, made where the
+// variable is declared or received with the arrow fn value. All reads and
+// writes of this name, the declaration included, go through it.
+fn ir_mark_boxed(b, name: str) {
+    var i <- 0;
+    while (i < len(b.locals)) {
+        if (b.locals[i].name = name) {
+            b.locals[i].boxed <- true;
+            return false;
+        }
+        i <- i + 1;
+    }
+    return false;
+}
+
+fn ir_is_boxed(b, name: str): bool {
+    var i <- 0;
+    while (i < len(b.locals)) {
+        if (b.locals[i].name = name) { return b.locals[i].boxed; }
+        i <- i + 1;
+    }
+    return false;
+}
+
+// Box-aware store. If `name`'s slot is boxed, the slot value is a pointer
+// (held as i64) to a heap cell; we load that pointer and box_store the
+// value through it (box_store handles the inttoptr). Otherwise it's a
+// regular alloca and we store the value directly. Used by every
+// Assignment write site so boxing stays transparent at the callsites.
+fn ir_emit_store_to_slot(b, slot: str, name: str, v) {
+    if (ir_is_boxed(b, name)) {
+        var ptr_tmp <- ir_fresh_tmp(b, "bxp");
+        ir_push_inst(b.cur_block, ii_load(ptr_tmp, T.mk_int(), ir_reg(slot, T.mk_int())));
+        var bs_tmp <- ir_fresh_tmp(b, "bsp");
+        ir_push_inst(b.cur_block, ii_box_store(bs_tmp, v, ir_reg(ptr_tmp, T.mk_int())));
+    } else {
+        ir_push_inst(b.cur_block, ii_store(v, ir_reg(slot, T.mk_int())));
+    }
+    return false;
+}
+
+// Non-vivifying lookup: returns true iff the current function already has
+// an alloca for `name`. Distinguishes "first write reaches a global" from
+// "write to an existing local" without accidentally creating a fresh local
+// slot just to ask the question — important for routing in the
+// Assignment codegen below.
+fn ir_has_local_slot(b, name: str): bool {
+    var i <- 0;
+    while (i < len(b.locals)) {
+        if (b.locals[i].name = name) { return true; }
+        i <- i + 1;
+    }
+    return false;
+}
+
+// A captured variable lives in a box, and its slot holds the box: the
+// function holds the box until the variable's block ends or the function
+// returns, and so does each arrow fn that captures the variable, for as
+// long as it lives. The box holds the variable's value.
+fn ir_new_box(b, slot: str, kind: str): int {
+    var box <- ir_fresh_tmp(b, "box");
+    ir_push_inst(b.cur_block, ii_box_alloc(box, box_kind(kind)));
+    ir_push_inst(b.cur_block, ii_store(ir_reg(box, T.mk_int()), ir_reg(slot, T.mk_int())));
+    ir_hold_slot(b, slot, "box");
+    return 0;
+}
+
+// A variable that an arrow fn captures gets a box of its own each time
+// its declaration runs, before its value is made: the value can be an
+// arrow fn that captures the variable. In the top-level code a variable
+// is a global, which an arrow fn reads as it is, unless it is declared
+// in a block: then it is a local of the top-level code that the arrow
+// fn captures.
+fn ir_declare_captured(b, name: str, kind: str): int {
+    if (b.func.name = "$main") {
+        if (b.block_depth = 0 || !var_exists(b.arrow_refs, name)) { return 0; }
+        ir_get_local_slot(b, name);
+        ir_mark_boxed(b, name);
+    }
+    if (!ir_has_local_slot(b, name) || !ir_is_boxed(b, name)) { return 0; }
+    var slot <- ir_get_local_slot(b, name);
+    ir_new_box(b, slot, kind);
+    if (b.block_depth > 0) { push(b.scope, {slot: slot, kind: "box"}); }
+    return 0;
+}
+
+// Gives a match arm's name its value for the arm. An arrow fn receives
+// the variables it captures as boxes, so the slot holds a box when an
+// arrow fn inside the arm reads or assigns the name. The body of a match
+// statement arm can assign the name, so there it holds its value until
+// the arm ends. A field that a match expression arm binds holds its
+// value too: a call in the arm can assign that field of the struct. The
+// name of a match expression arm uses the reference of the value the
+// match looks at.
+fn ir_arm_store(b, name: str, slot: str, v, kind: str, owns: bool, arm_nodes) {
+    if (var_exists(ir_find_my_captured_locals(b, arm_nodes), name)) {
+        ir_mark_boxed(b, name);
+        ir_new_box(b, slot, kind);
+        push(b.scope, {slot: slot, kind: "box"});
+        ir_retain(b, v, kind);
+    } else if (owns && kind != "") {
+        ir_retain(b, v, kind);
+        ir_hold_slot(b, slot, kind);
+        push(b.scope, {slot: slot, kind: kind});
+    }
+    ir_emit_store_to_slot(b, slot, name, v);
+    return 0;
+}
+// What the name of an arm of this type holds: the payload of the cell.
+fn arm_held_kind(ptype): str {
+    if (ptype.kind = "any" || ptype.kind = "union") { return ""; }
+    return held_kind(ptype);
+}
+
+// What the slot of an arrow fn parameter holds. Every argument arrives as
+// a cell; a parameter annotated with a concrete type keeps the payload.
+fn arrow_param_kind(ann): str {
+    if (ann.kind = "str" || ann.kind = "array" || ann.kind = "struct_lit" || ann.kind = "struct" || ann.kind = "fn") { return held_kind(ann); }
+    if (ann.kind = "int" || ann.kind = "float" || ann.kind = "bool") { return ""; }
+    return "cell";
+}
+
+// Map an Arrow BinOp comparison op to the LLVM icmp predicate suffix.
+fn ir_cmp_op(op: str): str {
+    if (op = "=")  { return "eq"; }
+    if (op = "!=") { return "ne"; }
+    if (op = "<")  { return "slt"; }
+    if (op = "<=") { return "sle"; }
+    if (op = ">")  { return "sgt"; }
+    if (op = ">=") { return "sge"; }
+    return "";
+}
+
+// fcmp predicates use the "ordered" family (o*) so NaN comparisons return
+// false on both sides, matching IEEE semantics and what Python does.
+fn ir_fcmp_op(op: str): str {
+    if (op = "=")  { return "oeq"; }
+    if (op = "!=") { return "one"; }
+    if (op = "<")  { return "olt"; }
+    if (op = "<=") { return "ole"; }
+    if (op = ">")  { return "ogt"; }
+    if (op = ">=") { return "oge"; }
+    return "";
+}
+
+fn ir_is_cmp_op(op: str): bool {
+    return op = "=" || op = "!=" || op = "<" || op = "<=" || op = ">" || op = ">=";
+}
+
+fn is_ordering_type(t): bool { return t.kind = "int" || t.kind = "float" || t.kind = "str" || t.kind = "bool"; }
+
+// Cast a Value of i64 storage type to a double-typed register. Used to
+// prepare operands for float arithmetic / comparison sites. Returns the
+// register name (a string like "%fbc7"); callers wrap it in ir_reg(...).
+//
+//   float operand  → bitcast i64 → double  (no value change, just reinterpret)
+//   any other      → sitofp i64 → double    (only a value of unknown type
+//                     gets here: the checker rejects an int next to a float)
+fn ir_to_double_reg(b, val, t): str {
+    if (t.kind = "float") {
+        var d <- ir_fresh_tmp(b, "fbc");
+        ir_push_inst(b.cur_block, ii_bc_i_to_d(d, val));
+        return d;
+    }
+    var d <- ir_fresh_tmp(b, "fsi");
+    ir_push_inst(b.cur_block, ii_sitofp(d, val));
+    return d;
+}
+
+// Build a shim around a regular FnDecl so it can be passed as a
+// value to higher-order functions, which expect a closure-call convention
+// (i64 env first, then user args). The shim simply discards env and forwards
+// to the real fn. Idempotent: a second call for the same name is a no-op.
+//
+//     fn add(a, b)  =>  define i64 @add.shim(i64 %env, i64 %a, i64 %b) {
+//                         %r = call i64 @add.fn(i64 %a, i64 %b)
+//                         ret i64 %r
+//                       }
+fn ir_ensure_fn_shim(m, fn_name: str, param_count: int): str {
+    var shim_name <- shim_symbol(fn_name);
+    // Skip if already emitted.
+    var i <- 0;
+    while (i < len(m.shimmed_fns)) {
+        if (m.shimmed_fns[i] = fn_name) { return shim_name; }
+        i <- i + 1;
+    }
+    push(m.shimmed_fns, fn_name);
+
+    // Build the shim function: env param + user params, all i64.
+    var shim_params <- [];
+    push(shim_params, {name: "$env", type: T.mk_int()});
+    i <- 0;
+    while (i < param_count) {
+        push(shim_params, {name: "p" + i, type: T.mk_int()});
+        i <- i + 1;
+    }
+    var shim <- ir_function(shim_name, shim_name, shim_params, T.mk_int());
+    var bb <- ir_block("entry");
+    ir_fn_add_block(shim, bb);
+
+    // Forward call: incoming args ride the uniform dynamic ABI
+    // (any-cells). Concrete params unwrap-checked; any params pass the
+    // cell through; union params are checked against the union and keep
+    // their cell.
+    var sfi <- find_fn(fn_name);
+    var sb <- ir_builder_new(shim, bb, m);
+    var fwd_args <- [];
+    i <- 0;
+    while (i < param_count) {
+        var sp_ann <- T.mk_any();
+        if (sfi != false && i < len(sfi.param_types_ann)) { sp_ann <- sfi.param_types_ann[i]; }
+        var raw_in <- ir_reg("%p" + i + ".arg", T.mk_int());
+        if (sp_ann.kind = "int" || sp_ann.kind = "str" || sp_ann.kind = "bool" || sp_ann.kind = "float" || sp_ann.kind = "array" || sp_ann.kind = "struct" || sp_ann.kind = "struct_lit" || sp_ann.kind = "fn") {
+            var uw <- "%p" + i + ".uw";
+            ir_push_inst(bb, ii_call(uw, T.mk_int(), "arrow_any_unwrap", [raw_in, ir_const_int(any_want_of(sp_ann))]));
+            push(fwd_args, ir_reg(uw, T.mk_int()));
+        } else if (sp_ann.kind = "union") {
+            push(fwd_args, ir_union_from_any(sb, raw_in, sp_ann));
+        } else {
+            push(fwd_args, raw_in);
+        }
+        i <- i + 1;
+    }
+    var rtmp <- "%shim_r";
+    ir_push_inst(bb, ii_call(rtmp, T.mk_int(), fn_symbol(fn_name), fwd_args));
+    // The result is a cell: an any or a union result already is one, a
+    // concrete result is wrapped by its type, a result of unknown type
+    // as opaque.
+    var s_rk <- "";
+    var s_rt <- T.mk_unann();
+    if (sfi != false) { s_rk <- sfi.ret_type.kind; s_rt <- sfi.ret_type; }
+    if (s_rk = "any" || s_rk = "union") {
+        ir_set_terminator(bb, ii_ret(ir_reg(rtmp, T.mk_int())));
+    } else {
+        ir_push_cell(bb, "%shim_c", any_want_of(s_rt), ir_reg(rtmp, T.mk_int()), 0);
+        // The cell holds the str, the array, the struct or the arrow fn
+        // value from here on.
+        if (s_rk = "str") {
+            ir_push_inst(bb, ii_call("%shim_d", T.mk_int(), "arrow_str_release", [ir_reg(rtmp, T.mk_int())]));
+        }
+        if (s_rk = "array") {
+            ir_push_inst(bb, ii_call("%shim_d", T.mk_int(), "arrow_array_release", [ir_reg(rtmp, T.mk_int())]));
+        }
+        if (s_rk = "struct" || s_rk = "struct_lit") {
+            ir_push_inst(bb, ii_call("%shim_d", T.mk_int(), "arrow_struct_release", [ir_reg(rtmp, T.mk_int())]));
+        }
+        if (s_rk = "fn") {
+            ir_push_inst(bb, ii_call("%shim_d", T.mk_int(), "arrow_fn_release", [ir_reg(rtmp, T.mk_int())]));
+        }
+        ir_set_terminator(bb, ii_ret(ir_reg("%shim_c", T.mk_int())));
+    }
+
+    ir_mod_add_function(m, shim);
+    return shim_name;
+}
+
+fn ir_emit_expr(b, nd) {
+    var first <- len(b.borrowed);
+    var v <- ir_emit_expr_node(b, nd);
+    // What the expression read on its way is used up; its own value
+    // stays when it is the last thing read.
+    if (len(b.borrowed) > first && v.kind = "reg") {
+        var last <- b.borrowed[len(b.borrowed) - 1];
+        if (last.reg = v.name) {
+            ir_forget_borrowed(b, first);
+            push(b.borrowed, last);
+            return v;
+        }
+    }
+    ir_forget_borrowed(b, first);
+    return v;
+}
+fn ir_emit_expr_node(b, nd) {
+    if (nd.node = "NumberLit") {
+        return ir_const_int(nd.value);
+    }
+    if (nd.node = "FloatLit") {
+        // Build the double constant and bitcast it to i64 for our uniform
+        // i64-everywhere storage. The literal text is passed through to LLVM
+        // verbatim — LLVM rounds decimal floats to nearest double using IEEE
+        // round-to-nearest, matching the interpreter's Python conversion.
+        var d_tmp <- ir_fresh_tmp(b, "fconst");
+        ir_push_inst(b.cur_block, ii_bc_d_to_i(d_tmp, ir_const_float(nd.value)));
+        return ir_reg(d_tmp, T.mk_float());
+    }
+    if (nd.node = "StringLit") {
+        // Pool the string in the module table. Return a const_str value
+        // whose id refers to the pooled entry; render sites inttoptr or use
+        // ptr directly depending on context.
+        var sid <- ir_mod_add_str(b.mod, nd.value);
+        // The const_str renders as `@<id>` — for use inside expression positions
+        // we need it as an i64 (the IR's universal integer for pointers). Emit
+        // a ptrtoint into a fresh register.
+        var tmp <- ir_fresh_tmp(b, "s");
+        ir_push_inst(b.cur_block, ii_ptrtoint(tmp, ir_const_str(sid)));
+        return ir_reg(tmp, T.mk_str());
+    }
+    if (nd.node = "BoolLit") {
+        if (nd.value = "true") { return ir_const_int(1); }
+        return ir_const_int(0);
+    }
+    if (nd.node = "NoneLit") {
+        // none is payload 0; its static kind ("none")
+        // drives wrapping (tag 9), formatting, and comparison routing.
+        return ir_const_int(0);
+    }
+    if (nd.node = "Identifier") {
+        // Locals shadow globals: scan the builder's locals first; only fall
+        // back to a global @<n>.global load if the name isn't found locally.
+        var is_loc <- false;
+        var j <- 0;
+        while (j < len(b.locals)) {
+            if (b.locals[j].name = nd.name) { is_loc <- true; }
+            j <- j + 1;
+        }
+        if (!is_loc && is_global(nd.name)) {
+            var tmp <- ir_fresh_tmp(b, "ld");
+            ir_push_inst(b.cur_block, ii_load(tmp, T.mk_int(), ir_reg("@" + global_symbol(nd.name), T.mk_int())));
+            // A function called before the value is used can assign the
+            // global.
+            return ir_borrow(b, ir_reg(tmp, T.mk_int()), held_kind(typeof_expr(nd)));
+        }
+        // Reference to a regular FnDecl as a value (e.g. apply(add, 10, 20)).
+        // Wrap in a arrow fn value so the call-site's closure-call convention
+        // works. Skip arrow vars — those are already arrow fn values assigned
+        // to globals/locals and handled by the cases above.
+        if (!is_loc) {
+            var fi_ref <- find_fn(nd.name);
+            if (fi_ref != false && !fi_ref.is_arrow_var) {
+                var shim_name <- ir_ensure_fn_shim(b.mod, nd.name, fi_ref.param_count);
+                var cm_tmp <- ir_fresh_tmp(b, "fnref");
+                ir_push_inst(b.cur_block, ii_closure_make(cm_tmp, shim_name, []));
+                return ir_temp(b, ir_reg(cm_tmp, T.mk_int()), "fn");
+            }
+        }
+        var slot <- ir_get_local_slot(b, nd.name);
+        var tmp <- ir_fresh_tmp(b, "ld");
+        ir_push_inst(b.cur_block, ii_load(tmp, T.mk_int(), ir_reg(slot, T.mk_int())));
+        if (ir_is_boxed(b, nd.name)) {
+            // boxed slot holds a heap-cell pointer (as i64); the
+            // actual value lives one indirection further. box_load handles
+            // the inttoptr + load.
+            var deref <- ir_fresh_tmp(b, "bx");
+            ir_push_inst(b.cur_block, ii_box_load(deref, ir_reg(tmp, T.mk_int())));
+            // An arrow fn called before the value is used can assign the
+            // variable.
+            return ir_borrow(b, ir_reg(deref, T.mk_int()), held_kind(typeof_expr(nd)));
+        }
+        return ir_reg(tmp, T.mk_int());
+    }
+    if (nd.node = "MatchExpr") {
+        var cell <- ir_emit_expr(b, nd.scrutinee);
+        var ut <- typeof_expr(nd.scrutinee);
+        var R <- match_expr_result_type(nd);
+        var r_is_union <- false;
+        if (R.kind = "union") { r_is_union <- true; }
+        var res_slot <- ir_fresh_tmp(b, "mres");
+        ir_push_inst(b.func.blocks[0], ii_alloca(res_slot, T.mk_int()));
+        var join_lbl <- ir_fresh_block_lbl(b, "mxjoin");
+        // One arm runs: what a call in an arm would hold is held before
+        // the first arm, and what an arm reads is used up in the arm.
+        if (match_arms_call(nd)) { ir_hold_borrowed(b); }
+        var arms_read <- len(b.borrowed);
+        var mi <- 0;
+        while (mi < len(nd.arms)) {
+            var arm <- nd.arms[mi];
+            if (arm.wild) {
+                // Coerce the arm value into the result type (3c).
+                var wfirst <- len(b.temps);
+                var wv <- ir_coerce_slot_value(b, arm.value, R);
+                ir_match_arm_done(b, wv, R, wfirst);
+                ir_forget_borrowed(b, arms_read);
+                ir_push_inst(b.cur_block, ii_store(wv, ir_reg(res_slot, T.mk_int())));
+                if (b.cur_block.terminator = false) { ir_set_terminator(b.cur_block, ii_br(join_lbl)); }
+            } else {
+            var do_lbl <- ir_fresh_block_lbl(b, "mxarm");
+            var next_lbl <- ir_fresh_block_lbl(b, "mxnext");
+            var cmp <- ir_fresh_tmp(b, "mxcmp");
+            ir_arm_is(b, cmp, cell, ut, arm.ptype);
+            if (arm.is_lit) {
+                var vchk_lbl <- ir_fresh_block_lbl(b, "mxval");
+                var brt <- ir_fresh_tmp(b, "br");
+                ir_set_terminator(b.cur_block, ii_cond_br(brt, ir_reg(cmp, T.mk_int()), vchk_lbl, next_lbl));
+                var vchk_bb <- ir_block(vchk_lbl);
+                ir_fn_add_block(b.func, vchk_bb);
+                b.cur_block <- vchk_bb;
+                var lpay <- ir_fresh_tmp(b, "mxlpay");
+                ir_push_inst(b.cur_block, ii_union_payload(lpay, cell));
+                var veq <- ir_fresh_tmp(b, "mxveq");
+                if (arm.lit_kind = "str") {
+                    var sid <- ir_mod_add_str(b.mod, arm.lit);
+                    var lptr <- ir_fresh_tmp(b, "mxls");
+                    ir_push_inst(b.cur_block, ii_ptrtoint(lptr, ir_const_str(sid)));
+                    ir_push_inst(b.cur_block, ii_strcmp(veq, "eq", ir_reg(lpay, T.mk_str()), ir_reg(lptr, T.mk_str())));
+                } else {
+                    var kconst <- ir_const_int(0);
+                    if (arm.lit_kind = "bool") {
+                        if (arm.lit = "true") { kconst <- ir_const_int(1); }
+                    } else {
+                        kconst <- ir_const_int(arm.lit);
+                    }
+                    ir_push_inst(b.cur_block, ii_icmp(veq, "eq", ir_reg(lpay, T.mk_int()), kconst));
+                }
+                var brv <- ir_fresh_tmp(b, "br");
+                ir_set_terminator(b.cur_block, ii_cond_br(brv, ir_reg(veq, T.mk_int()), do_lbl, next_lbl));
+            } else {
+                var brc <- ir_fresh_tmp(b, "br");
+                ir_set_terminator(b.cur_block, ii_cond_br(brc, ir_reg(cmp, T.mk_int()), do_lbl, next_lbl));
+            }
+            var do_bb <- ir_block(do_lbl);
+            ir_fn_add_block(b.func, do_bb);
+            b.cur_block <- do_bb;
+            var bn <- match_bind_name(arm, nd.scrutinee);
+            var swapped <- false;
+            var swap_i <- -1;
+            var add_idx <- -1;
+            var saved_reg <- "";
+            var saved_boxed <- false;
+            var saved_vt <- T.mk_unann();
+            var fld_rec <- {saves: [], pre: 0};
+            var arm_scope <- len(b.scope);
+            if (bn != "") {
+                var payload <- ir_fresh_tmp(b, "mxpay");
+                ir_push_inst(b.cur_block, ii_union_payload(payload, cell));
+                var slot <- ir_fresh_tmp(b, "mxbind");
+                ir_push_inst(b.func.blocks[0], ii_alloca(slot, T.mk_int()));
+                ir_push_inst(b.func.blocks[0], ii_store(ir_const_int(0), ir_reg(slot, T.mk_int())));
+                var li <- 0;
+                var found <- false;
+                while (li < len(b.locals)) {
+                    if (b.locals[li].name = bn) { found <- true; swap_i <- li; }
+                    li <- li + 1;
+                }
+                if (found) {
+                    saved_reg <- b.locals[swap_i].reg;
+                    saved_boxed <- b.locals[swap_i].boxed;
+                    b.locals[swap_i].reg <- slot;
+                    b.locals[swap_i].boxed <- false;
+                    swapped <- true;
+                } else {
+                    add_idx <- len(b.locals);
+                    push(b.locals, {name: bn, reg: slot, boxed: false});
+                }
+                var arm_nodes <- [arm.value];
+                ir_arm_store(b, bn, slot, ir_reg(payload, arm.ptype), arm_held_kind(arm.ptype), false, arm_nodes);
+                saved_vt <- get_var_type(bn);
+                set_var_type(bn, arm.ptype);
+                fld_rec <- arm_destructure_emit_bind(b, bn, arm.ptype, arm_nodes);
+            }
+            // Coerce the arm value into the result type (3c).
+            var afirst <- len(b.temps);
+            var av <- ir_coerce_slot_value(b, arm.value, R);
+            ir_match_arm_done(b, av, R, afirst);
+            ir_forget_borrowed(b, arms_read);
+            ir_scope_end(b, arm_scope);
+            ir_push_inst(b.cur_block, ii_store(av, ir_reg(res_slot, T.mk_int())));
+            if (bn != "") {
+                arm_destructure_emit_restore(b, fld_rec);
+                set_var_type(bn, saved_vt);
+                if (swapped) {
+                    b.locals[swap_i].reg <- saved_reg;
+                    b.locals[swap_i].boxed <- saved_boxed;
+                } else {
+                    var nl <- [];
+                    var ri <- 0;
+                    while (ri < len(b.locals)) { if (ri != add_idx) { push(nl, b.locals[ri]); } ri <- ri + 1; }
+                    b.locals <- nl;
+                }
+            }
+            if (b.cur_block.terminator = false) { ir_set_terminator(b.cur_block, ii_br(join_lbl)); }
+            var next_bb <- ir_block(next_lbl);
+            ir_fn_add_block(b.func, next_bb);
+            b.cur_block <- next_bb;
+            if (mi + 1 = len(nd.arms)) {
+                // Past the last arm: the value is no member of the union.
+                var stop <- ir_fresh_tmp(b, "mxnone");
+                ir_push_inst(b.cur_block, ii_call(stop, T.mk_int(), "arrow_match_none", []));
+                ir_set_terminator(b.cur_block, ii_br(join_lbl));
+            }
+            }
+            mi <- mi + 1;
+        }
+        var join_bb <- ir_block(join_lbl);
+        ir_fn_add_block(b.func, join_bb);
+        b.cur_block <- join_bb;
+        var result <- ir_fresh_tmp(b, "mxresv");
+        ir_push_inst(b.cur_block, ii_load(result, T.mk_int(), ir_reg(res_slot, T.mk_int())));
+        ir_temp(b, ir_reg(result, R), held_kind(R));
+        return ir_reg(result, R);
+    }
+    if (nd.node = "BinOp") {
+        return ir_emit_binop(b, nd);
+    }
+    if (nd.node = "UnaryOp") {
+        // Any-typed operands route through the dyn binop machinery:
+        // raw sub on a cell pointer corrupts it.
+        if (nd.op = "-" && typeof_expr(nd.operand).kind = "any") {
+            return ir_emit_binop(b, {node: "BinOp", op: "-", left: {node: "NumberLit", value: "0"}, right: nd.operand});
+        }
+        var operand <- ir_emit_expr(b, nd.operand);
+        if (nd.op = "-") {
+            // Float-aware: if the operand is float, bitcast to double, fneg,
+            // bitcast back. Otherwise integer `sub i64 0, x`.
+            var ot <- typeof_expr(nd.operand);
+            if (ot.kind = "float") {
+                var dd <- ir_to_double_reg(b, operand, ot);
+                var fr <- ir_fresh_tmp(b, "fr");
+                ir_push_inst(b.cur_block, ii_fneg(fr, ir_reg(dd, T.mk_float())));
+                var i64r <- ir_fresh_tmp(b, "fi");
+                ir_push_inst(b.cur_block, ii_bc_d_to_i(i64r, ir_reg(fr, T.mk_float())));
+                return ir_reg(i64r, T.mk_float());
+            }
+            var tmp <- ir_fresh_tmp(b, "neg");
+            ir_push_inst(b.cur_block, ii_neg(tmp, operand));
+            return ir_reg(tmp, T.mk_int());
+        }
+        if (nd.op = "!") {
+            var lo <- ir_unwrap_any_checked(b, operand, typeof_expr(nd.operand), any_tag_of("bool"));
+            var tmp <- ir_fresh_tmp(b, "not");
+            ir_push_inst(b.cur_block, ii_lnot(tmp, lo));
+            return ir_reg(tmp, T.mk_int());
+        }
+        print("ir_emit_expr UnaryOp: unsupported op " + nd.op);
+        return ir_const_int(0);
+    }
+    if (nd.node = "CallExpr") {
+        // Indirect call: when the callee isn't a plain identifier it's some
+        // expression that produces a arrow fn value (e.g. `make_inc()(5)`,
+        // `arr[0](x)`, `obj.field(x)`). Evaluate the callee as an i64 pair
+        // pointer and route through closure_call, which passes the boxes
+        // of the captured variables before the args.
+        if (nd.callee.node != "Identifier") {
+            // An any-typed callee holds a tag-6 cell — verify
+            // and unwrap to the raw arrow fn value. (`: any` keeps the
+            // reassignment legal under the fixed-type rule: Imm and
+            // Val shapes both flow through this slot.)
+            var callee_val: any <- ir_emit_expr(b, nd.callee);
+            var ect <- typeof_expr(nd.callee);
+            if (ect.kind = "any") {
+                var euw <- ir_fresh_tmp(b, "ecuw");
+                ir_push_inst(b.cur_block, ii_call(euw, T.mk_int(), "arrow_any_unwrap", [callee_val, ir_const_int(6)]));
+                callee_val <- ir_reg(euw, T.mk_int());
+            }
+            return ir_emit_closure_call(b, callee_val, ect, nd.args);
+        }
+        var nm <- nd.callee.name;
+
+        // Built-ins that map to dedicated IR ops.
+        if (nm = "len") {
+            var argt <- typeof_expr(nd.args[0]);
+            var tmp <- ir_fresh_tmp(b, "len");
+            if (argt.kind = "any") {
+                // The operand is a cell — dispatch by tag at
+                // runtime (str -> strlen, else array word 0).
+                var lcell <- ir_emit_expr(b, nd.args[0]);
+                ir_unwrap_any_checked(b, lcell, argt, 8);
+                var lds <- ir_dyn_side(b, lcell, argt);
+                ir_push_inst(b.cur_block, ii_call(tmp, T.mk_int(), "arrow_dyn_len", [lds.t, lds.p]));
+                return ir_reg(tmp, T.mk_int());
+            }
+            var arg <- ir_emit_arg(b, nd.args[0]);
+            // Strings: strlen via existing helper (renderer handles strlen op).
+            // Arrays: array_len op (loads slot 0 of the array layout).
+            if (argt.kind = "str") {
+                ir_push_inst(b.cur_block, ii_strlen(tmp, arg));
+            } else {
+                ir_push_inst(b.cur_block, ii_array_len(tmp, arg));
+            }
+            return ir_reg(tmp, T.mk_int());
+        }
+        if (nm = "push") {
+            var parrt <- typeof_expr(nd.args[0]);
+            if (parrt.kind = "any") {
+                var pdc <- ir_emit_expr(b, nd.args[0]);
+                ir_unwrap_any_checked(b, pdc, parrt, any_tag_of("array"));
+                var pvc <- ir_any_cell(b, nd.args[1]);
+                var pd <- ir_fresh_tmp(b, "pushd");
+                ir_push_inst(b.cur_block, ii_call(pd, T.mk_int(), "arrow_push_dyn", [pdc, pvc]));
+                return ir_reg(pd, T.mk_int());
+            }
+            var arr <- ir_emit_arg(b, nd.args[0]);
+            var pelem <- T.mk_unann();
+            if (parrt.kind = "array") { pelem <- parrt.elem; }
+            var val <- ir_array_slot_cell(b, nd.args[1], pelem);
+            var tmp <- ir_fresh_tmp(b, "push");
+            ir_push_inst(b.cur_block, ii_array_push(tmp, arr, val));
+            return ir_reg(tmp, T.mk_int());
+        }
+        if (nm = "pop") {
+            var popt <- typeof_expr(nd.args[0]);
+            if (popt.kind = "any") {
+                var pdp <- ir_unwrap_any_checked(b, ir_emit_expr(b, nd.args[0]), popt, any_tag_of("array"));
+                var pdt <- ir_fresh_tmp(b, "popd");
+                ir_push_inst(b.cur_block, ii_array_pop(pdt, T.mk_int(), pdp));
+                return ir_cell_temp(b, ir_reg(pdt, T.mk_any()));
+            }
+            var arr <- ir_emit_arg(b, nd.args[0]);
+            var tmp <- ir_fresh_tmp(b, "pop");
+            ir_push_inst(b.cur_block, ii_array_pop(tmp, T.mk_int(), arr));
+            // The statement holds the cell that left the array.
+            ir_cell_temp(b, ir_reg(tmp, T.mk_any()));
+            return ir_cell_read(b, tmp, typeof_expr(nd));
+        }
+        if (nm = "keys") {
+            var s <- ir_emit_arg_want(b, nd.args[0], 5);
+            var tmp <- ir_fresh_tmp(b, "keys");
+            ir_push_inst(b.cur_block, ii_struct_keys(tmp, s));
+            return ir_temp(b, ir_reg(tmp, T.mk_array(T.mk_str())), "array");
+        }
+
+        // Cluster-3 string + IO builtins.
+        if (nm = "str_len") {
+            var arg <- ir_emit_arg_want(b, nd.args[0], 3);
+            var tmp <- ir_fresh_tmp(b, "sl");
+            ir_push_inst(b.cur_block, ii_strlen(tmp, arg));
+            return ir_reg(tmp, T.mk_int());
+        }
+        if (nm = "char_code") {
+            var arg <- ir_emit_arg_want(b, nd.args[0], 3);
+            var tmp <- ir_fresh_tmp(b, "cc");
+            ir_push_inst(b.cur_block, ii_char_code(tmp, arg));
+            return ir_reg(tmp, T.mk_int());
+        }
+        if (nm = "char_at") {
+            var sarg <- ir_emit_arg_want(b, nd.args[0], 3);
+            var iarg <- ir_emit_arg_want(b, nd.args[1], 0);
+            var tmp <- ir_fresh_tmp(b, "ca");
+            ir_push_inst(b.cur_block, ii_char_at(tmp, sarg, iarg));
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
+        }
+        if (nm = "from_char_code") {
+            var arg <- ir_emit_arg_want(b, nd.args[0], 0);
+            var tmp <- ir_fresh_tmp(b, "fcc");
+            ir_push_inst(b.cur_block, ii_from_char_code(tmp, arg));
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
+        }
+        if (nm = "substring") {
+            var sarg <- ir_emit_arg_want(b, nd.args[0], 3);
+            var stargv <- ir_emit_arg_want(b, nd.args[1], 0);
+            var edarg <- ir_emit_arg_want(b, nd.args[2], 0);
+            var tmp <- ir_fresh_tmp(b, "sub");
+            ir_push_inst(b.cur_block, ii_substring(tmp, sarg, stargv, edarg));
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
+        }
+        if (nm = "read_file") {
+            var arg <- ir_emit_arg_want(b, nd.args[0], 3);
+            var tmp <- ir_fresh_tmp(b, "rf");
+            ir_push_inst(b.cur_block, ii_read_file(tmp, arg));
+            return ir_cell_temp(b, ir_reg(tmp, T.read_file_type()));
+        }
+        if (nm = "file_exists") {
+            var arg <- ir_emit_arg_want(b, nd.args[0], 3);
+            var tmp <- ir_fresh_tmp(b, "fe");
+            ir_push_inst(b.cur_block, ii_file_exists(tmp, arg));
+            return ir_reg(tmp, T.mk_bool());
+        }
+        if (nm = "write_file") {
+            var parg <- ir_emit_arg_want(b, nd.args[0], 3);
+            var carg <- ir_emit_arg_want(b, nd.args[1], 3);
+            var tmp <- ir_fresh_tmp(b, "wf");
+            ir_push_inst(b.cur_block, ii_write_file(tmp, parg, carg));
+            return ir_reg(tmp, T.mk_bool());
+        }
+        if (nm = "append_file") {
+            var parg <- ir_emit_arg_want(b, nd.args[0], 3);
+            var carg <- ir_emit_arg_want(b, nd.args[1], 3);
+            var tmp <- ir_fresh_tmp(b, "af");
+            ir_push_inst(b.cur_block, ii_append_file(tmp, parg, carg));
+            return ir_reg(tmp, T.mk_bool());
+        }
+        if (nm = "exec_cmd") {
+            var arg <- ir_emit_arg_want(b, nd.args[0], 3);
+            var tmp <- ir_fresh_tmp(b, "ec");
+            ir_push_inst(b.cur_block, ii_exec_cmd(tmp, arg));
+            return ir_reg(tmp, T.mk_int());
+        }
+        if (nm = "exit") {
+            var xarg <- ir_emit_arg_want(b, nd.args[0], 0);
+            var xtmp <- ir_fresh_tmp(b, "exit");
+            ir_push_inst(b.cur_block, ir_inst("exit", xtmp, T.mk_int(), [xarg], false));
+            return ir_const_int(0);
+        }
+        if (nm = "int") {
+            var farg <- ir_emit_arg_want(b, nd.args[0], any_tag_of("float"));
+            var f2i <- ir_fresh_tmp(b, "f2i");
+            ir_push_inst(b.cur_block, ii_call(f2i, T.mk_int(), "arrow_float_to_int", [farg]));
+            return ir_reg(f2i, T.mk_int());
+        }
+        if (nm = "float") {
+            var narg <- ir_emit_arg_want(b, nd.args[0], any_tag_of("int"));
+            var i2f <- ir_fresh_tmp(b, "i2f");
+            ir_push_inst(b.cur_block, ii_sitofp(i2f, narg));
+            var fbits <- ir_fresh_tmp(b, "fi");
+            ir_push_inst(b.cur_block, ii_bc_d_to_i(fbits, ir_reg(i2f, T.mk_float())));
+            return ir_reg(fbits, T.mk_float());
+        }
+        if (nm = "input") {
+            var tmp <- ir_fresh_tmp(b, "in");
+            if (len(nd.args) >= 1) {
+                var parg <- ir_emit_arg_want(b, nd.args[0], 3);
+                ir_push_inst(b.cur_block, ii_input_with_prompt(tmp, parg));
+            } else {
+                ir_push_inst(b.cur_block, ii_input(tmp));
+            }
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
+        }
+        if (nm = "args") {
+            // Two forms: args() returns argc-1 (script arg count, excluding
+            // program name); args(N) returns argv[N+1] as a string. Both use
+            // the @arrow_argc / @arrow_argv globals populated by main.
+            var tmp <- ir_fresh_tmp(b, "args");
+            if (len(nd.args) = 0) {
+                ir_push_inst(b.cur_block, ir_inst("args_count", tmp, T.mk_int(), [], false));
+                return ir_reg(tmp, T.mk_int());
+            }
+            var iarg <- ir_emit_arg_want(b, nd.args[0], 0);
+            ir_push_inst(b.cur_block, ir_inst("args_get", tmp, T.mk_str(), [iarg], false));
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
+        }
+
+        // A variable holding a closure: a local (which shadows a function of
+        // the same name) or a global that is not a function. Load the pair
+        // from wherever the variable lives and call through it.
+        var is_loc <- false;
+        var j <- 0;
+        while (j < len(b.locals)) {
+            if (b.locals[j].name = nm) { is_loc <- true; }
+            j <- j + 1;
+        }
+        var fi_lookup <- find_fn(nm);
+        if (is_loc || (fi_lookup = false && is_global(nm))) {
+            var pair_tmp <- ir_fresh_tmp(b, "pair");
+            if (is_loc) {
+                var slot <- ir_get_local_slot(b, nm);
+                ir_push_inst(b.cur_block, ii_load(pair_tmp, T.mk_int(), ir_reg(slot, T.mk_int())));
+                if (ir_is_boxed(b, nm)) {
+                    var deref <- ir_fresh_tmp(b, "bxpair");
+                    ir_push_inst(b.cur_block, ii_box_load(deref, ir_reg(pair_tmp, T.mk_int())));
+                    pair_tmp <- deref;
+                    ir_borrow(b, ir_reg(pair_tmp, T.mk_int()), held_kind(typeof_expr(nd.callee)));
+                }
+            } else {
+                ir_push_inst(b.cur_block, ii_load(pair_tmp, T.mk_int(), ir_reg("@" + global_symbol(nm), T.mk_int())));
+                // The function called can assign the variable.
+                ir_borrow(b, ir_reg(pair_tmp, T.mk_int()), held_kind(typeof_expr(nd.callee)));
+            }
+            // A callee variable DECLARED any holds a tagged cell: verify
+            // the tag and unwrap to the raw arrow fn value.
+            if (get_decl_type(nm).kind = "any") {
+                var cuw <- ir_fresh_tmp(b, "cuw");
+                ir_push_inst(b.cur_block, ii_call(cuw, T.mk_int(), "arrow_any_unwrap", [ir_reg(pair_tmp, T.mk_int()), ir_const_int(6)]));
+                pair_tmp <- cuw;
+            }
+            return ir_emit_closure_call(b, ir_reg(pair_tmp, T.mk_int()), typeof_expr(nd.callee), nd.args);
+        }
+
+        // Generic user-function call. Arguments are evaluated left-to-right.
+        // A member argument passed to a union-typed parameter is wrapped in a
+        // {tag, payload} cell so the callee (where the param is a union) reads
+        // a real union value.
+        var cfi <- find_fn(nm);
+        var args <- [];
+        var i <- 0;
+        while (i < len(nd.args)) {
+            var pann <- T.mk_unann();
+            if (cfi != false && i < len(cfi.param_types_ann)) { pann <- cfi.param_types_ann[i]; }
+            // ir_coerce_slot_value owns every slot-keyed coercion: union
+            // params wrap member values, any-annotated params receive a
+            // tagged cell (wrap by the arg's static type; statically-any
+            // args pass through as cells), and its raw/none tail unwraps
+            // tagged values bound for concrete or unannotated params.
+            var av <- ir_coerce_slot_value(b, nd.args[i], pann);
+            push(args, av);
+            i <- i + 1;
+        }
+        var tmp <- ir_fresh_tmp(b, "call");
+        ir_hold_borrowed(b);
+        ir_push_inst(b.cur_block, ii_call(tmp, T.mk_int(), fn_symbol(nm), args));
+        // A generic callee returns a cell where its signature says T; the
+        // call site reads it as the type T was bound to.
+        // A function that returns a str, an any or a union value hands
+        // its caller a reference.
+        if (cfi != false) {
+            if (cfi.gsig != false) {
+                if (cfi.gsig.ret.kind = "tparam") {
+                    ir_cell_temp(b, ir_reg(tmp, T.mk_any()));
+                    return ir_cell_read(b, tmp, T.tp_subst(cfi.gsig.ret, generic_call_binds_quiet(nd, cfi)));
+                }
+            }
+            ir_temp(b, ir_reg(tmp, T.mk_int()), held_kind(cfi.ret_type));
+        }
+        return ir_reg(tmp, T.mk_int());
+    }
+    if (nd.node = "ArrayLit") {
+        var alit <- typeof_expr(nd);
+        var aelem <- T.mk_unann();
+        if (alit.kind = "array") { aelem <- alit.elem; }
+        var elems <- [];
+        var i <- 0;
+        while (i < len(nd.elements)) {
+            push(elems, ir_array_slot_cell(b, nd.elements[i], aelem));
+            i <- i + 1;
+        }
+        var tmp <- ir_fresh_tmp(b, "arr");
+        ir_push_inst(b.cur_block, ii_array_new(tmp, T.mk_int(), elems));
+        return ir_temp(b, ir_reg(tmp, T.mk_array(T.mk_int())), "array");
+    }
+    if (nd.node = "IndexExpr") {
+        // Dispatch on the object's static type (via typeof_expr — populated
+        // by infer_body and friends in the prep dance). Strings get char_at
+        // semantics, arrays get array_get. Anything else falls back to array
+        // since `any`-typed values are most commonly arrays in practice.
+        // A statically-any object must be indexable — tag 3 (str)
+        // or 4 (array); want 8 is the indexable sentinel. An any index
+        // must hold an int. A cell-held str passing the check
+        // still routes through array_get (static dispatch), matching
+        // the raw regime for that edge.
+        var ot <- typeof_expr(nd.obj);
+        if (ot.kind = "any") {
+            // Dispatch by the cell's tag at runtime; the
+            // result is a cell (str-cell for chars, opaque for raw
+            // array elements).
+            var icell <- ir_emit_expr(b, nd.obj);
+            // Keep the want-8 indexable trap (message + exit 1) before
+            // dispatching; the result is discarded.
+            var ichk <- ir_fresh_tmp(b, "ichk");
+            ir_push_inst(b.cur_block, ii_call(ichk, T.mk_int(), "arrow_any_unwrap", [icell, ir_const_int(8)]));
+            var ids <- ir_dyn_side(b, icell, ot);
+            var iidx <- ir_emit_arg_want(b, nd.index, any_tag_of("int"));
+            var itmp <- ir_fresh_tmp(b, "dyi");
+            ir_push_inst(b.cur_block, ii_call(itmp, T.mk_int(), "arrow_dyn_index", [ids.t, ids.p, iidx]));
+            return ir_cell_temp(b, ir_reg(itmp, T.mk_any()));
+        }
+        var obj <- ir_unwrap_any_checked(b, ir_emit_expr(b, nd.obj), typeof_expr(nd.obj), 8);
+        var gidx <- ir_emit_arg_want(b, nd.index, any_tag_of("int"));
+        if (ot.kind = "str") {
+            var tmp <- ir_fresh_tmp(b, "ca");
+            ir_push_inst(b.cur_block, ii_char_at(tmp, obj, gidx));
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
+        }
+        var tmp <- ir_fresh_tmp(b, "idx");
+        ir_push_inst(b.cur_block, ii_array_get(tmp, T.mk_int(), obj, gidx));
+        var et <- typeof_expr(nd);
+        return ir_borrow(b, ir_cell_read(b, tmp, et), held_kind(et));
+    }
+    if (nd.node = "DotExpr") {
+        // A statically-any object must hold a struct (tag 5).
+        var obj <- ir_unwrap_any_checked(b, ir_emit_expr(b, nd.obj), typeof_expr(nd.obj), any_tag_of("struct"));
+        // Pool the field name in the module's string table.
+        var fid <- ir_mod_add_str(b.mod, nd.field);
+        var tmp <- ir_fresh_tmp(b, "dot");
+        ir_push_inst(b.cur_block, ii_struct_get(tmp, T.mk_int(), obj, fid));
+        // The slot holds a cell. Read per the dot's
+        // own static type.
+        var dft <- typeof_expr(nd);
+        if (dft.kind = "any") {
+            return ir_borrow(b, ir_reg(tmp, T.mk_any()), "cell");
+        }
+        if (dft.kind = "int" || dft.kind = "str" || dft.kind = "bool" || dft.kind = "float" || dft.kind = "array" || dft.kind = "struct" || dft.kind = "struct_lit" || dft.kind = "fn" || dft.kind = "none") {
+            var dcheck <- ir_unwrap_any_checked(b, ir_reg(tmp, T.mk_any()), T.mk_any(), any_want_of(dft));
+            return ir_borrow(b, ir_reg(dcheck.name, dft), held_kind(dft));
+        }
+        if (dft.kind = "union") {
+            // The slot holds the union's own cell word — pass it through.
+            return ir_borrow(b, ir_reg(tmp, dft), "cell");
+        }
+        return ir_borrow(b, ir_reg(tmp, T.mk_any()), "cell");
+    }
+    if (nd.node = "StructLit") {
+        // Pool field names; build the struct_new instruction with {key_id, val} entries.
+        var fields <- [];
+        var i <- 0;
+        while (i < len(nd.fields)) {
+            // Each AST field is {key: <str>, val: <expr>}; pool the name and
+            // emit the value expression.
+            var key_id <- ir_mod_add_str(b.mod, nd.fields[i].key);
+            // Every field slot holds an any-cell.
+            // Concrete values wrap; any values keep their cell; union
+            // words pass through (their own cell kind, spec 1.9); ""
+            // wraps as opaque so raw-unknown words become honest cells.
+            var fvt <- typeof_expr(nd.fields[i].val);
+            var val <- ir_emit_expr(b, nd.fields[i].val);
+            if (fvt.kind != "union") { val <- ir_wrap_any(b, val, fvt); }
+            push(fields, {key_id: key_id, val: ir_into_slot(b, val)});
+            i <- i + 1;
+        }
+        var tmp <- ir_fresh_tmp(b, "sl");
+        // Replace the operands list with [] since the renderer reads from extra.
+        var inst <- ir_inst("struct_new", tmp, T.mk_struct(), [], fields);
+        ir_push_inst(b.cur_block, inst);
+        return ir_temp(b, ir_reg(tmp, T.mk_struct()), "struct");
+    }
+    if (nd.node = "ArrowFn") {
+        // 1) Find captures in the body.
+        // 2) Build a new IR Function with `env` as first param + user params.
+        //    The Function body loads each capture from env into a local, then
+        //    runs the body via ir_emit_stmt.
+        // 3) In the current block, emit a closure_make instruction that
+        //    builds the arrow fn value with the boxes of the captures.
+        var captures <- ir_find_captures(b, nd.body, nd.params, nd.is_expr);
+
+        // Mint a unique name for the closure's IR function.
+        arrow_fn_counter[0] <- arrow_fn_counter[0] + 1;
+        var afn_name <- "$arrow" + arrow_fn_counter[0];
+
+        // When the arrow carries a return annotation,
+        // register the mangled entry BEFORE the body emits, so block-body
+        // ReturnStmts (which key on find_fn of the mangled name) see the
+        // annotation as rslot and wrap/unwrap accordingly. Callers already
+        // type the call annotation-first (typeof_expr returns ret_type_ann
+        // when set), so this aligns the body half with the caller half.
+        // set_fn_ret_type skips annotated entries, so the later
+        // inferred-type mirror becomes a no-op rather than a conflict.
+        if (nd.ret_type_ann.kind != "") {
+            if (find_fn(afn_name) = false) {
+                add_fn({
+                    name: afn_name,
+                    param_count: len(nd.params),
+                    ret_type: nd.ret_type_ann,
+                    param_types_ann: nd.param_types_ann,
+                    ret_type_ann: nd.ret_type_ann,
+                    is_arrow_var: false,
+                    gsig: false
+                });
+            }
+        }
+
+        // Build the IR Function. Param list = [env, user params...].
+        var ir_params <- [{name: "$env", type: T.mk_int()}];
+        var i <- 0;
+        while (i < len(nd.params)) {
+            push(ir_params, {name: nd.params[i], type: T.mk_int()});
+            i <- i + 1;
+        }
+        var afn <- ir_function(afn_name, fn_symbol(afn_name), ir_params, T.mk_int());
+        var afn_entry <- ir_block("entry");
+        ir_fn_add_block(afn, afn_entry);
+
+        // Sub-builder for the closure body. Reuses the outer module so
+        // string constants pool together.
+        var sub <- ir_builder_new(afn, afn_entry, b.mod);
+        sub.is_arrow <- true;
+
+        // Save the outer var-types so we can restore later. We need fresh
+        // var_types for the closure scope (params + captures + locals).
+        // Captures keep their outer types so subsequent typeof_expr in body
+        // sees them correctly.
+        var old_types <- var_types[0];
+        var old_decl_types <- decl_types[0];
+        var cap_outer_types <- [];
+        var cap_decl_types <- [];
+        i <- 0;
+        while (i < len(captures)) {
+            push(cap_outer_types, get_var_type(captures[i]));
+            // The decl type travels with the capture, so the
+            // closure body still knows which slots hold cells.
+            push(cap_decl_types, get_decl_type(captures[i]));
+            i <- i + 1;
+        }
+        var_types[0] <- [];
+        decl_types[0] <- [];
+
+        // Preserve type info for top-level globals into the arrow fn scope.
+        // Inside a closure, references to top-level vars resolve to @<n>.global
+        // loads; typeof_expr needs to see their types so that e.g. `prefix +
+        // msg` (string global + any param) typechecks as str-concat instead of
+        // int-add.
+        var gi <- 0;
+        while (gi < len(old_types)) {
+            if (is_global(old_types[gi].name)) {
+                push(var_types[0], old_types[gi]);
+            }
+            gi <- gi + 1;
+        }
+        gi <- 0;
+        while (gi < len(old_decl_types)) {
+            if (is_global(old_decl_types[gi].name)) {
+                push(decl_types[0], old_decl_types[gi]);
+            }
+            gi <- gi + 1;
+        }
+
+        // Param prologue: allocate a slot for each user param and copy the arg in.
+        // pinit[i] is the register each slot was initialized from.
+        var pinit: [str] <- [];
+        i <- 0;
+        while (i < len(nd.params)) {
+            var pname <- nd.params[i];
+            var pslot <- ir_get_local_slot(sub, pname);
+            // Params MASK the global fallback - register
+            // annotation-or-any so a param sharing a global's name never
+            // types by the global (the a/b-vs-globals collision).
+            var pmt <- T.mk_any();
+            if (i < len(nd.param_types_ann)) {
+                if (nd.param_types_ann[i].kind != "") { pmt <- nd.param_types_ann[i]; }
+            }
+            set_var_type(pname, pmt);
+            if (pmt.kind = "any") { set_decl_type(pname, T.mk_any()); }
+            // Annotation-first: an annotated closure param uses its
+            // annotation, and an explicitly-any param joins the tagged
+            // tier (call sites wrap arguments into cells) — enrolled as
+            // declared-any for typeof's tier gate. Unannotated stays raw.
+            var pann3 <- T.mk_unann();
+            if (i < len(nd.param_types_ann)) { pann3 <- nd.param_types_ann[i]; }
+            // Concrete-annotated params arrive as cells
+            // on EVERY call path now — unwrap-check against the
+            // annotation (trap message matches the interp) and store
+            // the raw payload. Other kinds store the incoming as-is.
+            if (pann3.kind = "int" || pann3.kind = "float" || pann3.kind = "bool" || pann3.kind = "str" || pann3.kind = "array" || pann3.kind = "fn" || pann3.kind = "struct_lit" || pann3.kind = "struct") {
+                var pauc <- ir_fresh_tmp(sub, "pauc");
+                ir_push_inst(sub.cur_block, ii_call(pauc, T.mk_int(), "arrow_any_unwrap", [ir_reg("%" + pname + ".arg", T.mk_int()), ir_const_int(any_want_of(pann3))]));
+                ir_push_inst(sub.cur_block, ii_store(ir_reg(pauc, T.mk_int()), ir_reg(pslot, T.mk_int())));
+                push(pinit, pauc);
+            } else if (pann3.kind = "union") {
+                var pchecked <- ir_union_from_any(sub, ir_reg("%" + pname + ".arg", T.mk_any()), pann3);
+                ir_push_inst(sub.cur_block, ii_store(pchecked, ir_reg(pslot, T.mk_int())));
+                push(pinit, pchecked.name);
+            } else {
+                ir_push_inst(sub.cur_block, ii_store(ir_reg("%" + pname + ".arg", T.mk_int()), ir_reg(pslot, T.mk_int())));
+                push(pinit, "%" + pname + ".arg");
+            }
+            if (pann3.kind = "any") { set_decl_type(pname, pann3); }
+            if (pann3.kind != "") {
+                set_var_type(pname, pann3);
+            } else {
+                set_var_type(pname, T.mk_unann());
+            }
+            i <- i + 1;
+        }
+
+        // Capture prologue: load each capture from env into a local slot.
+        // the env stores box POINTERS (not values). Loading them
+        // into the local slot gives the slot a box pointer; we mark the
+        // slot as boxed so reads dereference and writes store through.
+        // This is what makes inner-fn `n <- n + 1` propagate back to the
+        // outer fn's `n` — they share the same heap cell.
+        if (len(captures) > 0) {
+            i <- 0;
+            while (i < len(captures)) {
+                var cname <- captures[i];
+                var cslot <- ir_get_local_slot(sub, cname);
+                var load_reg <- ir_fresh_tmp(sub, "cval");
+                ir_push_inst(sub.cur_block, ir_inst("closure_load_cap", load_reg, T.mk_int(), [ir_reg("%$env.arg", T.mk_int()), ir_const_int(i)], false));
+                ir_push_inst(sub.cur_block, ii_store(ir_reg(load_reg, T.mk_int()), ir_reg(cslot, T.mk_int())));
+                ir_mark_boxed(sub, cname);
+                set_var_type(cname, cap_outer_types[i]);
+                push(decl_types[0], {name: cname, dtype: cap_decl_types[i]});
+                i <- i + 1;
+            }
+        }
+
+        // Body. ArrowFn bodies can be either a list of statements (block form)
+        // or a single expression (expression form).
+        var ret_type_inferred <- T.mk_any();
+
+        // For block-body forms, pre-populate sub.locals with every name
+        // assigned to in the body BEFORE the boxing pass runs. Mirrors
+        // emit_function_via_ir for regular FnDecls. We also need infer_body
+        // to run first so var_types is populated for typeof_expr lookups
+        // during emission. Expression-body forms have no declarations, so
+        // they skip this step.
+        if (!nd.is_expr) {
+            var old_cur <- current_fn[0];
+            current_fn[0] <- afn_name;
+            infer_body(nd.body);
+            current_fn[0] <- old_cur;
+
+            var body_vars: [str] <- [];
+            collect_vars(nd.body, body_vars);
+            i <- 0;
+            while (i < len(body_vars)) {
+                ir_get_local_slot(sub, body_vars[i]);
+                i <- i + 1;
+            }
+        }
+
+        // if our body contains nested closures that capture our
+        // locals (including our params or our own captures), box those
+        // locals so the nested closures share writable state with us.
+        // This pass runs BEFORE body emission so reads/writes throughout
+        // the body see the boxed slot. We do it here uniformly for both
+        // expr-body and block-body ArrowFns — otherwise expression-body
+        // forms like `(a) => (b) => (c) => a + b + c` would skip boxing
+        // for `a` and the inner closures would receive raw values
+        // instead of box pointers, then inttoptr them into bogus
+        // pointers and segfault.
+        var inner_body_list <- nd.body;
+        if (nd.is_expr) {
+            inner_body_list <- [nd.body];
+        }
+        var inner_box <- ir_find_my_captured_locals(sub, inner_body_list);
+        var ibi <- 0;
+        while (ibi < len(inner_box)) {
+            ir_mark_boxed(sub, inner_box[ibi]);
+            ibi <- ibi + 1;
+        }
+
+        // A captured parameter lives in a box from the start. One that
+        // the body assigns holds its value like a variable.
+        var arrow_assigned <- collect_assigned(inner_body_list);
+        var ipi <- 0;
+        while (ipi < len(nd.params)) {
+            var hkind <- "cell";
+            if (ipi < len(nd.param_types_ann)) { hkind <- arrow_param_kind(nd.param_types_ann[ipi]); }
+            var hval <- ir_reg(pinit[ipi], T.mk_int());
+            var hslot <- ir_get_local_slot(sub, nd.params[ipi]);
+            if (ir_is_boxed(sub, nd.params[ipi])) {
+                ir_new_box(sub, hslot, hkind);
+                ir_retain(sub, hval, hkind);
+                ir_slot_kind(sub, hslot, nd.params[ipi], hkind);
+                ir_emit_store_to_slot(sub, hslot, nd.params[ipi], hval);
+            } else if (hkind != "" && var_exists(arrow_assigned, nd.params[ipi])) {
+                ir_retain(sub, hval, hkind);
+                ir_slot_kind(sub, hslot, nd.params[ipi], hkind);
+                ir_hold_slot(sub, hslot, hkind);
+            }
+            ipi <- ipi + 1;
+        }
+
+        if (nd.is_expr) {
+            if (nd.ret_type_ann.kind != "") {
+                // An annotated expression body returns
+                // through the same slot machinery as a ReturnStmt —
+                // the value is built for the annotation, wrapped for an
+                // any return, checked-unwrapped for a concrete one, and
+                // union members are wrapped.
+                var rv <- ir_emit_value_for_slot(sub, nd.body, nd.ret_type_ann);
+                var rvt3 <- typeof_expr(nd.body);
+                if (nd.ret_type_ann.kind = "union") {
+                    if (rvt3.kind != "union") { rv <- ir_union_wrap(sub, rv, rvt3, nd.ret_type_ann); }
+                    else { rv <- ir_union_into(sub, rv, rvt3, nd.ret_type_ann); }
+                } else if (nd.ret_type_ann.kind = "any") {
+                    rv <- ir_wrap_any(sub, rv, rvt3);
+                } else {
+                    rv <- ir_wrap_any(sub, rv, nd.ret_type_ann);
+                }
+                ir_give(sub, rv, "cell", 0);
+                ir_release_stmt_temps(sub, 0);
+                ir_set_terminator(sub.cur_block, ii_ret(rv));
+                ret_type_inferred <- nd.ret_type_ann;
+            } else {
+                var v: any <- ir_emit_expr(sub, nd.body);
+                // Arrows are only called
+                // dynamically — the result is a cell. Concrete bodies
+                // wrap by their type; any bodies are already cells;
+                // "" wraps opaque.
+                var ebt <- typeof_expr(nd.body);
+                if (ebt.kind != "any" && ebt.kind != "union") {
+                    v <- ir_wrap_any(sub, v, ebt);
+                }
+                ir_give(sub, v, "cell", 0);
+                ir_release_stmt_temps(sub, 0);
+                ir_set_terminator(sub.cur_block, ii_ret(v));
+                ret_type_inferred <- T.mk_any();
+            }
+        } else {
+            i <- 0;
+            while (i < len(nd.body)) {
+                ir_emit_stmt(sub, nd.body[i]);
+                i <- i + 1;
+            }
+            if (sub.cur_block.terminator = false) {
+                ir_set_terminator(sub.cur_block, ii_ret(ir_new_cell(sub, ir_const_int(0), {kind: "none"})));
+            }
+            // After infer_body, declared_fns[afn_name].ret_type holds the
+            // inferred return type (or any if inference couldn't decide).
+            var fi_after <- find_fn(afn_name);
+            if (fi_after != false) { ret_type_inferred <- fi_after.ret_type; }
+        }
+        ir_fn_release_at_exit(sub);
+
+        // Restore outer compilation state.
+        var_types[0] <- old_types;
+        decl_types[0] <- old_decl_types;
+
+        // Add the new function to the module.
+        ir_mod_add_function(b.mod, afn);
+
+        // Now emit closure_make in the OUTER (current) block. Captures' values
+        // are loaded from outer locals.
+        var cap_vals <- [];
+        i <- 0;
+        while (i < len(captures)) {
+            var cap_slot <- ir_get_local_slot(b, captures[i]);
+            var cap_tmp <- ir_fresh_tmp(b, "cap");
+            ir_push_inst(b.cur_block, ii_load(cap_tmp, T.mk_int(), ir_reg(cap_slot, T.mk_int())));
+            push(cap_vals, ir_reg(cap_tmp, T.mk_int()));
+            i <- i + 1;
+        }
+        var cm_tmp <- ir_fresh_tmp(b, "cm");
+        ir_push_inst(b.cur_block, ii_closure_make(cm_tmp, fn_symbol(afn_name), cap_vals));
+        ir_temp(b, ir_reg(cm_tmp, T.mk_int()), "fn");
+
+        // Register the arrow fn's mangled name in declared_fns with the
+        // inferred return type. This lets typeof_expr resolve the correct
+        // return type when the call is made via the var the closure is
+        // assigned to (the surrounding Assignment will mirror this onto the
+        // var's entry too).
+        if (find_fn(afn_name) = false) {
+            add_fn({
+                name: afn_name,
+                param_count: len(nd.params),
+                ret_type: ret_type_inferred,
+                param_types_ann: nd.param_types_ann,
+                ret_type_ann: T.mk_unann(),
+                is_arrow_var: false,
+                gsig: false
+            });
+        } else {
+            set_fn_ret_type(afn_name, ret_type_inferred);
+        }
+
+        // Stash {pair_value, fn_name, param_count, ret_type} in a side struct
+        // so the surrounding Assignment can record it as a closure variable
+        // and mirror the ret_type onto the var's declared_fns entry.
+        return {
+            kind: "reg",
+            name: cm_tmp,
+            type: T.mk_int(),
+            // Marker so ir_emit_stmt's Assignment branch recognizes this came
+            // from an ArrowFn and registers a closure_var entry.
+            arrow_fn_name: afn_name,
+            arrow_param_count: len(nd.params),
+            arrow_ret_type: ret_type_inferred
+        };
+    }
+
+    // Fallback — unsupported node. Return a sentinel const_int(0) so that
+    // we at least produce valid (but semantically wrong) IR for any node the
+    // emitter doesn't explicitly handle, rather than crashing.
+    print("ir_emit_expr: unsupported node " + nd.node);
+    return ir_const_int(0);
+}
+
+fn ir_emit_binop(b, nd) {
+    var op <- nd.op;
+
+    if (op = "&&") {
+        // Short-circuit: allocate a result slot (entry-block alloca), store 0,
+        // eval LHS and branch on it; the true path evaluates RHS and stores;
+        // join block loads the result.
+        var res_slot_name <- ir_fresh_tmp(b, "and_res");
+        ir_push_inst(b.func.blocks[0], ii_alloca(res_slot_name, T.mk_int()));
+        ir_push_inst(b.cur_block, ii_store(ir_const_int(0), ir_reg(res_slot_name, T.mk_int())));
+
+        // Each operand lets go of what it held when it ends, and the
+        // right one runs on one path only: what a call in either would
+        // hold is held before the first.
+        if (expr_has_call(nd)) { ir_hold_borrowed(b); }
+        var lhs <- ir_emit_cond(b, nd.left);
+
+        var rhs_lbl <- ir_fresh_block_lbl(b, "and_r");
+        var end_lbl <- ir_fresh_block_lbl(b, "and_e");
+        var br_tmp  <- ir_fresh_tmp(b, "br");
+        ir_set_terminator(b.cur_block, ii_cond_br(br_tmp, lhs, rhs_lbl, end_lbl));
+
+        var rhs_bb <- ir_block(rhs_lbl);
+        ir_fn_add_block(b.func, rhs_bb);
+        b.cur_block <- rhs_bb;
+        var rhs <- ir_emit_cond(b, nd.right);
+        ir_push_inst(b.cur_block, ii_store(rhs, ir_reg(res_slot_name, T.mk_int())));
+        ir_set_terminator(b.cur_block, ii_br(end_lbl));
+
+        var end_bb <- ir_block(end_lbl);
+        ir_fn_add_block(b.func, end_bb);
+        b.cur_block <- end_bb;
+
+        var result_tmp <- ir_fresh_tmp(b, "andres");
+        ir_push_inst(b.cur_block, ii_load(result_tmp, T.mk_int(), ir_reg(res_slot_name, T.mk_int())));
+        return ir_reg(result_tmp, T.mk_int());
+    }
+
+    if (op = "||") {
+        // Mirror of && with the default set to 1; LHS true short-circuits to end.
+        var res_slot_name <- ir_fresh_tmp(b, "or_res");
+        ir_push_inst(b.func.blocks[0], ii_alloca(res_slot_name, T.mk_int()));
+        ir_push_inst(b.cur_block, ii_store(ir_const_int(1), ir_reg(res_slot_name, T.mk_int())));
+
+        if (expr_has_call(nd)) { ir_hold_borrowed(b); }
+        var lhs <- ir_emit_cond(b, nd.left);
+
+        var rhs_lbl <- ir_fresh_block_lbl(b, "or_r");
+        var end_lbl <- ir_fresh_block_lbl(b, "or_e");
+        var br_tmp  <- ir_fresh_tmp(b, "br");
+        // LHS true → skip to end; LHS false → compute RHS.
+        ir_set_terminator(b.cur_block, ii_cond_br(br_tmp, lhs, end_lbl, rhs_lbl));
+
+        var rhs_bb <- ir_block(rhs_lbl);
+        ir_fn_add_block(b.func, rhs_bb);
+        b.cur_block <- rhs_bb;
+        var rhs <- ir_emit_cond(b, nd.right);
+        ir_push_inst(b.cur_block, ii_store(rhs, ir_reg(res_slot_name, T.mk_int())));
+        ir_set_terminator(b.cur_block, ii_br(end_lbl));
+
+        var end_bb <- ir_block(end_lbl);
+        ir_fn_add_block(b.func, end_bb);
+        b.cur_block <- end_bb;
+
+        var result_tmp <- ir_fresh_tmp(b, "orres");
+        ir_push_inst(b.cur_block, ii_load(result_tmp, T.mk_int(), ir_reg(res_slot_name, T.mk_int())));
+        return ir_reg(result_tmp, T.mk_int());
+    }
+
+    // Arithmetic and comparison — both operands are eagerly evaluated.
+    var lhs <- ir_emit_expr(b, nd.left);
+    var rhs <- ir_emit_expr(b, nd.right);
+
+    if (ir_is_cmp_op(op)) {
+        // Use @arrow_safe_strcmp when either side is statically a str —
+        // otherwise integer icmp. For "any vs any" we also route through
+        // strcmp because the safe variant tolerates either pointer or int
+        // operands.
+        var lt <- typeof_expr(nd.left);
+        var rt <- typeof_expr(nd.right);
+        // Tagged-any comparison: split each side into (tag, payload) —
+        // concrete sides ride with constant tags, none rides as opaque —
+        // and 3-way compare in the runtime, then icmp the result vs 0.
+        // Two raw-tier (`none`) sides also route here: their opaque lane
+        // is the magnitude heuristic, which is what dynamic-vs-dynamic
+        // comparison always meant (string content, not pointer identity).
+        // `= none` / `!= none` against a union operand tests the cell's
+        // tag. A union with no none member compares constant-false:
+        // nothing is nullable by default.
+        if ((op = "=" || op = "!=")
+            && ((lt.kind = "union" && rt.kind = "none")
+                || (rt.kind = "union" && lt.kind = "none"))) {
+            var ucell <- lhs;
+            var uty <- lt;
+            if (rt.kind = "union") { ucell <- rhs; uty <- rt; }
+            var nmi <- union_member_index(uty, {kind: "none"});
+            if (nmi < 0) {
+                var cres <- 0;
+                if (op = "!=") { cres <- 1; }
+                return ir_const_int(cres);
+            }
+            var utg <- ir_fresh_tmp(b, "untag");
+            ir_push_inst(b.cur_block, ii_union_tag(utg, ucell));
+            var ncmp <- ir_fresh_tmp(b, "ncmp");
+            ir_push_inst(b.cur_block, ii_icmp(ncmp, ir_cmp_op(op), ir_reg(utg, T.mk_int()), ir_const_int(any_tag_of("none"))));
+            return ir_reg(ncmp, T.mk_int());
+        }
+        // An ordering comparison needs two values of the same kind: an any
+        // side next to an int, float, str or bool is checked as that type,
+        // and two any sides must carry the same tag.
+        var ordered <- (op != "=" && op != "!=");
+        if (ordered && lt.kind = "any" && is_ordering_type(rt)) {
+            lhs <- ir_unwrap_any_checked(b, lhs, lt, any_want_of(rt));
+            lt <- rt;
+        } else if (ordered && rt.kind = "any" && is_ordering_type(lt)) {
+            rhs <- ir_unwrap_any_checked(b, rhs, rt, any_want_of(lt));
+            rt <- lt;
+        }
+        if (lt.kind = "any" || rt.kind = "any"
+            || lt.kind = "none" || rt.kind = "none"
+            || (lt.kind = "" && rt.kind = "")) {
+            var ls <- ir_dyn_side(b, lhs, lt);
+            var rs <- ir_dyn_side(b, rhs, rt);
+            if (ordered) {
+                var samek <- ir_fresh_tmp(b, "samek");
+                ir_push_inst(b.cur_block, ii_call(samek, T.mk_int(), "arrow_dyn_same_kind", [ls.t, rs.t]));
+            }
+            var dc <- ir_fresh_tmp(b, "dcmp");
+            ir_push_inst(b.cur_block, ii_dyn_cmp(dc, ls.t, ls.p, rs.t, rs.p));
+            var dtmp <- ir_fresh_tmp(b, "scmp");
+            ir_push_inst(b.cur_block, ii_icmp(dtmp, ir_cmp_op(op), ir_reg(dc, T.mk_int()), ir_const_int(0)));
+            return ir_reg(dtmp, T.mk_int());
+        }
+        if (lt.kind = "str" || rt.kind = "str") {
+            var tmp <- ir_fresh_tmp(b, "scmp");
+            ir_push_inst(b.cur_block, ii_strcmp(tmp, ir_cmp_op(op), lhs, rhs));
+            return ir_reg(tmp, T.mk_int());
+        }
+        // Float comparison: if either side is statically float, promote both
+        // to double and use fcmp. The other-side promotion handles mixed
+        // int/float comparisons like `2 < 1.5`.
+        if (lt.kind = "float" || rt.kind = "float") {
+            var ld <- ir_to_double_reg(b, lhs, lt);
+            var rd <- ir_to_double_reg(b, rhs, rt);
+            var tmp <- ir_fresh_tmp(b, "fc");
+            ir_push_inst(b.cur_block, ii_fcmp(tmp, ir_fcmp_op(op), ir_reg(ld, T.mk_float()), ir_reg(rd, T.mk_float())));
+            return ir_reg(tmp, T.mk_bool());
+        }
+        var tmp <- ir_fresh_tmp(b, "cmp");
+        ir_push_inst(b.cur_block, ii_icmp(tmp, ir_cmp_op(op), lhs, rhs));
+        return ir_reg(tmp, T.mk_int());
+    }
+    if (op = "+") {
+        // Distinguish string concat from integer add via static typing.
+        // typeof_expr knows `+` of any-strings returns str; for the IR layer
+        // this means emitting a strcat (call to @arrow_strcat) rather than
+        // an integer add. Mixed str+int is supported by converting the int
+        // operand to a string via int_to_str.
+        var lt <- typeof_expr(nd.left);
+        var rt <- typeof_expr(nd.right);
+        if (lt.kind = "str" || rt.kind = "str") {
+            var lhs_s: any <- lhs;
+            var rhs_s: any <- rhs;
+            if (lt.kind = "int") {
+                var t <- ir_fresh_tmp(b, "i2s");
+                ir_push_inst(b.cur_block, ii_int_to_str(t, lhs));
+                lhs_s <- ir_str_temp(b, ir_reg(t, T.mk_str()));
+            }
+            if (rt.kind = "int") {
+                var t <- ir_fresh_tmp(b, "i2s");
+                ir_push_inst(b.cur_block, ii_int_to_str(t, rhs));
+                rhs_s <- ir_str_temp(b, ir_reg(t, T.mk_str()));
+            }
+            if (lt.kind = "float" || lt.kind = "bool") { lhs_s <- ir_concat_text(b, lhs, lt); }
+            if (rt.kind = "float" || rt.kind = "bool") { rhs_s <- ir_concat_text(b, rhs, rt); }
+            // Tagged-any sides convert to a string by tag before the concat.
+            if (lt.kind = "any") {
+                var lds <- ir_dyn_side(b, lhs, lt);
+                var lt2 <- ir_fresh_tmp(b, "dstr");
+                ir_push_inst(b.cur_block, ii_dyn_str(lt2, lds.t, lds.p));
+                lhs_s <- ir_str_temp(b, ir_reg(lt2, T.mk_str()));
+            }
+            if (rt.kind = "any") {
+                var rds <- ir_dyn_side(b, rhs, rt);
+                var rt2 <- ir_fresh_tmp(b, "dstr");
+                ir_push_inst(b.cur_block, ii_dyn_str(rt2, rds.t, rds.p));
+                rhs_s <- ir_str_temp(b, ir_reg(rt2, T.mk_str()));
+            }
+            // A none side of str concatenation renders
+            // as the text "none" (interp _format parity).
+            if (lt.kind = "none") {
+                var lns <- ir_mod_add_str(b.mod, "none");
+                var lnp <- ir_fresh_tmp(b, "nstr");
+                ir_push_inst(b.cur_block, ii_ptrtoint(lnp, ir_const_str(lns)));
+                lhs_s <- ir_reg(lnp, T.mk_str());
+            }
+            if (rt.kind = "none") {
+                var rns <- ir_mod_add_str(b.mod, "none");
+                var rnp <- ir_fresh_tmp(b, "nstr");
+                ir_push_inst(b.cur_block, ii_ptrtoint(rnp, ir_const_str(rns)));
+                rhs_s <- ir_reg(rnp, T.mk_str());
+            }
+            var tmp <- ir_fresh_tmp(b, "scat");
+            ir_push_inst(b.cur_block, ii_strcat(tmp, lhs_s, rhs_s));
+            return ir_str_temp(b, ir_reg(tmp, T.mk_str()));
+        }
+        var pf <- (lt.kind = "float" || rt.kind = "float");
+        var la <- ir_arith_any(b, lhs, lt, pf);
+        lhs <- la.v;
+        lt <- la.t;
+        var ra <- ir_arith_any(b, rhs, rt, pf);
+        rhs <- ra.v;
+        rt <- ra.t;
+        // Array concatenation — both sides are arrays, lower to a runtime
+        // helper that allocates a fresh array and copies elements. The result
+        // carries the joined element type from typeof_expr so prints format
+        // correctly.
+        if (lt.kind = "array" && rt.kind = "array") {
+            var tmp <- ir_fresh_tmp(b, "acat");
+            ir_push_inst(b.cur_block, ii_array_concat(tmp, lhs, rhs));
+            return ir_temp(b, ir_reg(tmp, T.mk_array(T.types_join(lt.elem, rt.elem))), "array");
+        }
+        if (lt.kind = "float" || rt.kind = "float") {
+            return ir_emit_fbinop(b, "fadd", lhs, lt, rhs, rt);
+        }
+        var tmp <- ir_fresh_tmp(b, "add");
+        ir_push_inst(b.cur_block, ii_add(tmp, lhs, rhs));
+        return ir_reg(tmp, T.mk_int());
+    }
+
+    // Numeric arithmetic — route through float if either side is float.
+    var lt <- typeof_expr(nd.left);
+    var rt <- typeof_expr(nd.right);
+    var use_float <- (lt.kind = "float" || rt.kind = "float");
+    var la2 <- ir_arith_any(b, lhs, lt, use_float);
+    lhs <- la2.v;
+    lt <- la2.t;
+    var ra2 <- ir_arith_any(b, rhs, rt, use_float);
+    rhs <- ra2.v;
+    rt <- ra2.t;
+
+    if (op = "-") {
+        if (use_float) { return ir_emit_fbinop(b, "fsub", lhs, lt, rhs, rt); }
+        var tmp <- ir_fresh_tmp(b, "sub"); ir_push_inst(b.cur_block, ii_sub(tmp, lhs, rhs)); return ir_reg(tmp, T.mk_int());
+    }
+    if (op = "*") {
+        if (use_float) { return ir_emit_fbinop(b, "fmul", lhs, lt, rhs, rt); }
+        var tmp <- ir_fresh_tmp(b, "mul"); ir_push_inst(b.cur_block, ii_mul(tmp, lhs, rhs)); return ir_reg(tmp, T.mk_int());
+    }
+    if (op = "/") {
+        if (use_float) { return ir_emit_fbinop(b, "fdiv", lhs, lt, rhs, rt); }
+        var tmp <- ir_fresh_tmp(b, "div"); ir_push_inst(b.cur_block, ii_sdiv(tmp, lhs, rhs)); return ir_reg(tmp, T.mk_int());
+    }
+    if (op = "%") {
+        // '%' takes ints only; the checker rejects a float operand.
+        var tmp <- ir_fresh_tmp(b, "rem"); ir_push_inst(b.cur_block, ii_srem(tmp, lhs, rhs)); return ir_reg(tmp, T.mk_int());
+    }
+
+    print("ir_emit_binop: unsupported op " + op);
+    return ir_const_int(0);
+}
+
+// An any operand of an arithmetic operation is checked as the operation's
+// numeric kind: float when the other side is float, int otherwise. The
+// operand reads as that kind afterwards.
+fn ir_arith_any(b, v, t, as_float: bool) {
+    if (t.kind != "any") { return {v: v, t: t}; }
+    if (as_float) {
+        var f <- ir_unwrap_any_checked(b, v, t, 1);
+        return {v: ir_reg(f.name, T.mk_float()), t: T.mk_float()};
+    }
+    var i <- ir_unwrap_any_checked(b, v, t, 0);
+    return {v: ir_reg(i.name, T.mk_int()), t: T.mk_int()};
+}
+
+// Helper for arithmetic when at least one side is float. Promotes both sides
+// to double, emits the named float op, then bitcasts the result back to i64
+// for storage. Returns an ir_reg holding the i64-storage form of the result.
+fn ir_emit_fbinop(b, fop: str, lhs, lt, rhs, rt): Val {
+    var ld <- ir_to_double_reg(b, lhs, lt);
+    var rd <- ir_to_double_reg(b, rhs, rt);
+    var fr <- ir_fresh_tmp(b, "fr");
+    if (fop = "fadd") { ir_push_inst(b.cur_block, ii_fadd(fr, ir_reg(ld, T.mk_float()), ir_reg(rd, T.mk_float()))); }
+    else if (fop = "fsub") { ir_push_inst(b.cur_block, ii_fsub(fr, ir_reg(ld, T.mk_float()), ir_reg(rd, T.mk_float()))); }
+    else if (fop = "fmul") { ir_push_inst(b.cur_block, ii_fmul(fr, ir_reg(ld, T.mk_float()), ir_reg(rd, T.mk_float()))); }
+    else if (fop = "fdiv") { ir_push_inst(b.cur_block, ii_fdiv(fr, ir_reg(ld, T.mk_float()), ir_reg(rd, T.mk_float()))); }
+    var i64r <- ir_fresh_tmp(b, "fi");
+    ir_push_inst(b.cur_block, ii_bc_d_to_i(i64r, ir_reg(fr, T.mk_float())));
+    return ir_reg(i64r, T.mk_float());
+}
+
+// ── Typed printing of composite values ──────────────
+//
+// Walks the static type at each `print(x)` call site and emits IR that
+// composes the formatted output. Primitives use the dedicated runtime
+// helpers (arrow_print_int / _str / _bool); arrays emit an inline runtime
+// loop that calls back into ir_emit_format_value with top_level=false for
+// each element; struct_lits unroll their fields at compile time. Nested
+// composites recurse the codegen — there's no runtime type tag.
+//
+// top_level=true:  trailing newline; scalar strings printed without quotes.
+// top_level=false: no newline; scalar strings printed with surrounding quotes.
+
+// Pool a literal string in the module string table, then emit code that calls
+// arrow_print_lit on it. Used for all the static glue between formatted parts:
+// "[", "]", ", ", "{", "}", and field-name labels like "name: ".
+fn ir_emit_lit(b, text: str): int {
+    var sid <- ir_mod_add_str(b.mod, text);
+    var tmp <- ir_fresh_tmp(b, "lit");
+    ir_push_inst(b.cur_block, ii_ptrtoint(tmp, ir_const_str(sid)));
+    ir_push_inst(b.cur_block, ii_print_lit(ir_reg(tmp, T.mk_int())));
+    return 0;
+}
+
+fn ir_emit_format_value(b, val, t, top_level: bool): int {
+    if (t.kind = "none" && !top_level) {
+        ir_emit_lit(b, "none");
+        return 0;
+    }
+    if (t.kind = "none") {
+        var nsid <- ir_mod_add_str(b.mod, "none");
+        var nptr <- ir_fresh_tmp(b, "pn");
+        ir_push_inst(b.cur_block, ii_ptrtoint(nptr, ir_const_str(nsid)));
+        if (top_level) {
+            var pcast <- ir_fresh_tmp(b, "pp");
+            ir_push_inst(b.cur_block, ii_print_str(pcast, ir_reg(nptr, T.mk_str())));
+        } else {
+            ir_push_inst(b.cur_block, ii_format_str_q(ir_reg(nptr, T.mk_str())));
+        }
+        return 0;
+    }
+    if (t.kind = "int") {
+        if (top_level) { ir_push_inst(b.cur_block, ii_print_int(val)); }
+        else { ir_push_inst(b.cur_block, ii_format_int(val)); }
+        return 0;
+    }
+    if (t.kind = "str") {
+        if (top_level) {
+            var cast_reg <- ir_fresh_tmp(b, "pp");
+            ir_push_inst(b.cur_block, ii_print_str(cast_reg, val));
+        } else {
+            ir_push_inst(b.cur_block, ii_format_str_q(val));
+        }
+        return 0;
+    }
+    if (t.kind = "bool") {
+        if (top_level) { ir_push_inst(b.cur_block, ii_print_bool(val)); }
+        else { ir_push_inst(b.cur_block, ii_format_bool(val)); }
+        return 0;
+    }
+    if (t.kind = "float") {
+        if (top_level) { ir_push_inst(b.cur_block, ii_print_float(val)); }
+        else { ir_push_inst(b.cur_block, ii_format_float(val)); }
+        return 0;
+    }
+    if (t.kind = "array") {
+        ir_emit_format_array(b, val, t.elem);
+        if (top_level) { ir_push_inst(b.cur_block, ii_print_newline()); }
+        return 0;
+    }
+    if (t.kind = "struct_lit") {
+        ir_emit_format_struct(b, val, t.fields);
+        if (top_level) { ir_push_inst(b.cur_block, ii_print_newline()); }
+        return 0;
+    }
+    if (t.kind = "any") {
+        // Tagged cell: exact runtime dispatch. Raw-tier none keeps the
+        // heuristic fallback below.
+        if (top_level) { ir_push_inst(b.cur_block, ii_print_dyn(val)); }
+        else { ir_push_inst(b.cur_block, ii_format_dyn(val)); }
+        return 0;
+    }
+    if (t.kind = "union") {
+        ir_emit_format_union(b, val, t.members, top_level);
+        return 0;
+    }
+    // Fallback for any/struct/unknown — use the runtime any-dispatcher,
+    // which heuristically picks int vs string based on the value's
+    // magnitude. Catches cases where static inference couldn't recover an
+    // element type, like an unannotated function return or a field whose
+    // type joined across mixed-shape literals to `any`. For untyped structs
+    // (the `struct` kind, distinct from `struct_lit`) we still fall back to
+    // int — there's no general way to walk an opaque struct at runtime.
+    if (t.kind = "any" || t.kind = "") {
+        if (top_level) { ir_push_inst(b.cur_block, ii_print_any(val)); }
+        else { ir_push_inst(b.cur_block, ii_format_any(val)); }
+        return 0;
+    }
+    if (top_level) { ir_push_inst(b.cur_block, ii_print_int(val)); }
+    else { ir_push_inst(b.cur_block, ii_format_int(val)); }
+    return 0;
+}
+
+// Emit `[a, b, c]` for an array value. No newline — the caller adds one if
+// this is a top-level print. Walks the array via a runtime loop driven by
+// an alloca'd index counter (the existing while-stmt pattern).
+fn ir_emit_format_array(b, arr_val: Val, elem_type): int {
+    ir_emit_lit(b, "[");
+
+    // len_reg = array_len(arr_val)
+    var len_reg <- ir_fresh_tmp(b, "alen");
+    ir_push_inst(b.cur_block, ii_array_len(len_reg, arr_val));
+
+    // Index counter slot — allocated in the entry block (LLVM convention,
+    // and avoids re-allocating on each loop iteration).
+    var idx_slot <- ir_fresh_tmp(b, "fidx");
+    ir_push_inst(b.func.blocks[0], ii_alloca(idx_slot, T.mk_int()));
+    ir_push_inst(b.cur_block, ii_store(ir_const_int(0), ir_reg(idx_slot, T.mk_int())));
+
+    var cond_lbl <- ir_fresh_block_lbl(b, "fac");
+    var body_lbl <- ir_fresh_block_lbl(b, "fab");
+    var sep_lbl  <- ir_fresh_block_lbl(b, "fas");
+    var elem_lbl <- ir_fresh_block_lbl(b, "fae");
+    var end_lbl  <- ir_fresh_block_lbl(b, "faE");
+
+    ir_set_terminator(b.cur_block, ii_br(cond_lbl));
+
+    // cond: i < len → body, else end
+    var cond_bb <- ir_block(cond_lbl);
+    ir_fn_add_block(b.func, cond_bb);
+    b.cur_block <- cond_bb;
+    var i_c <- ir_fresh_tmp(b, "fi");
+    ir_push_inst(b.cur_block, ii_load(i_c, T.mk_int(), ir_reg(idx_slot, T.mk_int())));
+    var cmp <- ir_fresh_tmp(b, "fcmp");
+    ir_push_inst(b.cur_block, ii_icmp(cmp, "slt", ir_reg(i_c, T.mk_int()), ir_reg(len_reg, T.mk_int())));
+    var br_t1 <- ir_fresh_tmp(b, "br");
+    ir_set_terminator(b.cur_block, ii_cond_br(br_t1, ir_reg(cmp, T.mk_int()), body_lbl, end_lbl));
+
+    // body: if i = 0 → elem (skip separator), else → sep block
+    var body_bb <- ir_block(body_lbl);
+    ir_fn_add_block(b.func, body_bb);
+    b.cur_block <- body_bb;
+    var i_b <- ir_fresh_tmp(b, "fi");
+    ir_push_inst(b.cur_block, ii_load(i_b, T.mk_int(), ir_reg(idx_slot, T.mk_int())));
+    var is_first <- ir_fresh_tmp(b, "ffirst");
+    ir_push_inst(b.cur_block, ii_icmp(is_first, "eq", ir_reg(i_b, T.mk_int()), ir_const_int(0)));
+    var br_t2 <- ir_fresh_tmp(b, "br");
+    ir_set_terminator(b.cur_block, ii_cond_br(br_t2, ir_reg(is_first, T.mk_int()), elem_lbl, sep_lbl));
+
+    // sep: print ", " then fall through to elem
+    var sep_bb <- ir_block(sep_lbl);
+    ir_fn_add_block(b.func, sep_bb);
+    b.cur_block <- sep_bb;
+    ir_emit_lit(b, ", ");
+    ir_set_terminator(b.cur_block, ii_br(elem_lbl));
+
+    // elem: load arr[i], format it, then i = i+1, jump to cond
+    var elem_bb <- ir_block(elem_lbl);
+    ir_fn_add_block(b.func, elem_bb);
+    b.cur_block <- elem_bb;
+    var i_e <- ir_fresh_tmp(b, "fi");
+    ir_push_inst(b.cur_block, ii_load(i_e, T.mk_int(), ir_reg(idx_slot, T.mk_int())));
+    var elem_reg <- ir_fresh_tmp(b, "felem");
+    ir_push_inst(b.cur_block, ii_array_get(elem_reg, T.mk_int(), arr_val, ir_reg(i_e, T.mk_int())));
+    // A union anywhere in the element type formats by the static type
+    // (a union's cell is its own, not an any cell); everything else
+    // formats by its cell's tag.
+    if (elem_type.kind = "union" || T.union_in_container(elem_type)) {
+        ir_emit_format_value(b, ir_cell_read(b, elem_reg, elem_type), elem_type, false);
+    } else {
+        ir_push_inst(b.cur_block, ii_format_dyn(ir_reg(elem_reg, T.mk_any())));
+    }
+    // increment counter
+    var i_n <- ir_fresh_tmp(b, "fi");
+    ir_push_inst(b.cur_block, ii_load(i_n, T.mk_int(), ir_reg(idx_slot, T.mk_int())));
+    var nx <- ir_fresh_tmp(b, "fnext");
+    ir_push_inst(b.cur_block, ii_add(nx, ir_reg(i_n, T.mk_int()), ir_const_int(1)));
+    ir_push_inst(b.cur_block, ii_store(ir_reg(nx, T.mk_int()), ir_reg(idx_slot, T.mk_int())));
+    ir_set_terminator(b.cur_block, ii_br(cond_lbl));
+
+    // end: print "]"
+    var end_bb <- ir_block(end_lbl);
+    ir_fn_add_block(b.func, end_bb);
+    b.cur_block <- end_bb;
+    ir_emit_lit(b, "]");
+    return 0;
+}
+
+// Emit `{name: val, ...}` for a struct value. No newline (caller handles top
+// level). Fields are unrolled at compile time using the static struct_lit
+// type — we know names and per-field types up front.
+fn ir_emit_format_struct(b, struct_val, fields): int {
+    ir_emit_lit(b, "{");
+    var i <- 0;
+    while (i < len(fields)) {
+        var f <- fields[i];
+        if (i > 0) { ir_emit_lit(b, ", "); }
+        ir_emit_lit(b, f.name + ": ");
+        // Fetch the field's value via struct_get. The runtime returns i64
+        // regardless; format_value re-interprets it through f.type.
+        var fid <- ir_mod_add_str(b.mod, f.name);
+        var fld_reg <- ir_fresh_tmp(b, "fld");
+        ir_push_inst(b.cur_block, ii_struct_get(fld_reg, T.mk_int(), struct_val, fid));
+        // The slot holds a cell — unwrap per f.type.
+        if (f.type.kind = "any") {
+            ir_emit_format_value(b, ir_reg(fld_reg, T.mk_any()), f.type, false);
+        } else {
+            if (f.type.kind = "union") {
+                ir_emit_format_value(b, ir_reg(fld_reg, T.mk_int()), f.type, false);
+            } else {
+                var fuw <- ir_unwrap_any(b, ir_reg(fld_reg, T.mk_any()), T.mk_any());
+                ir_emit_format_value(b, ir_reg(fuw.name, f.type), f.type, false);
+            }
+        }
+        i <- i + 1;
+    }
+    ir_emit_lit(b, "}");
+    return 0;
+}
+
+// Wrap a member value in a {tag, payload} union cell. tag = the member's
+// index in the normalized union (exact type match, or a struct value whose
+// field types are narrower than the member's — see union_member_index).
+// Universal tags for tagged `any` cells (see spec-tagged-any). Cells share
+// the union {tag, payload} layout but use this fixed namespace, because
+// `any`'s member set is open. 7 = opaque: the value crossed a none -> any
+// edge, so its kind is statically unknown; opaque payloads keep the old
+// magnitude-heuristic semantics.
+fn any_tag_of(k: str): int {
+    if (k = "int") { return 0; }
+    if (k = "float") { return 1; }
+    if (k = "bool") { return 2; }
+    if (k = "str") { return 3; }
+    if (k = "array") { return 4; }
+    if (k = "struct_lit") { return 5; }
+    if (k = "struct") { return 5; }
+    if (k = "fn") { return 6; }
+    if (k = "none") { return 9; }
+    return 7;
+}
+
+// The tag a value of static type t carries in a cell, which is also the
+// tag a checked unwrap expects for it.
+fn any_want_of(t): int {
+    return any_tag_of(t.kind);
+}
+
+// A cell is [tag, payload]. A cell that holds an array, a struct or a fn
+// has a third word: which member of which union the value was stored as
+// (union_word), 0 when it was not stored as a member of a union. Only
+// these three kinds can be the kind of two members of one union.
+fn cell_has_member_word(tag: int): bool {
+    return tag = any_tag_of("array") || tag = any_tag_of("struct") || tag = any_tag_of("fn");
+}
+// A new cell, which holds the string given to it. Its builder holds the
+// cell.
+fn ir_push_cell(block, dst: str, tag: int, payload, member: int): int {
+    if (cell_has_member_word(tag)) {
+        ir_push_inst(block, ii_union_cell(dst, ir_const_int(tag), payload, ir_const_int(member)));
+    } else {
+        ir_push_inst(block, ii_union_new(dst, ir_const_int(tag), payload));
+    }
+    return 0;
+}
+
+// Wrap a value into a cell, keyed by its static type. An any value and a
+// union value already are cells. The statement holds a cell built here;
+// ir_new_cell leaves it to its caller.
+fn ir_new_cell(b, vreg, st): Val {
+    var dst <- ir_fresh_tmp(b, "aw");
+    ir_push_cell(b.cur_block, dst, any_tag_of(st.kind), vreg, 0);
+    return ir_reg(dst, T.mk_any());
+}
+fn ir_wrap_any(b, vreg, st): Val {
+    if (st.kind = "any" || st.kind = "union") { return vreg; }
+    return ir_cell_temp(b, ir_new_cell(b, vreg, st));
+}
+
+// The payload of a cell for a slot whose type the checker does not know.
+// Nothing is counted there, so a string, an array, a struct or an arrow
+// fn value is never freed from here on (arrow_any_raw).
+fn ir_unwrap_kept(b, vreg): Val {
+    var p <- ir_fresh_tmp(b, "auk");
+    ir_push_inst(b.cur_block, ii_call(p, T.mk_int(), "arrow_any_raw", [vreg]));
+    return ir_reg(p, T.mk_int());
+}
+
+// v goes into an element or a field, which holds a reference of its own:
+// the statement's, when it built or received v with one, and a new one
+// otherwise.
+fn ir_into_slot(b, v) {
+    ir_give(b, v, "cell", b.stmt_first);
+    return v;
+}
+
+// Unwrap a statically-any value to its raw payload word, keyed by the
+// STATIC type (many emitters stamp approximate types on registers, so the
+// register type cannot be trusted). The invariant "static any implies
+// tagged cell" makes the payload load unconditional under the gate.
+fn ir_unwrap_any(b, vreg, st) {
+    if (st.kind != "any") { return vreg; }
+    var p <- ir_fresh_tmp(b, "auw");
+    ir_push_inst(b.cur_block, ii_union_payload(p, vreg));
+    // The payload is a raw i64 word; stamp int so downstream call/store
+    // rendering treats it as a value (none would render as void).
+    return ir_reg(p, T.mk_int());
+}
+
+// Checked unwrap: like ir_unwrap_any, but verifies the cell tag
+// against `want` at runtime — a universal tag from any_tag_of, or 8 =
+// "indexable" (str or array). Tag 7 (opaque) passes any expectation;
+// every other tag must be the expected one. A mismatch prints
+// `Error: expected <kind> in any, got <kind>` and exits 1.
+fn ir_unwrap_any_checked(b, vreg, st, want: int): Val {
+    if (st.kind != "any") { return vreg; }
+    var c <- ir_fresh_tmp(b, "auc");
+    ir_push_inst(b.cur_block, ii_call(c, T.mk_int(), "arrow_any_unwrap", [vreg, ir_const_int(want)]));
+    return ir_reg(c, T.mk_int());
+}
+
+// Read a cell as a value of static type t: an any value is the cell
+// itself, a union value is its own cell word, a concrete value is the
+// payload after a tag check, and a value of unknown type is the payload
+// as it is. Array slots, popped elements and generic returns bound to a
+// concrete type all read this way.
+fn ir_cell_read(b, cellreg: str, t): Val {
+    if (t.kind = "any") { return ir_reg(cellreg, T.mk_any()); }
+    if (t.kind = "union") { return ir_reg(cellreg, t); }
+    if (cell_read_checks(t)) {
+        var c <- ir_unwrap_any_checked(b, ir_reg(cellreg, T.mk_any()), T.mk_any(), any_want_of(t));
+        return ir_reg(c.name, t);
+    }
+    var p <- ir_unwrap_kept(b, ir_reg(cellreg, T.mk_any()));
+    return ir_reg(p.name, t);
+}
+fn cell_read_checks(t): bool {
+    return t.kind = "int" || t.kind = "str" || t.kind = "bool" || t.kind = "float" || t.kind = "array" || t.kind = "struct" || t.kind = "struct_lit" || t.kind = "fn" || t.kind = "none";
+}
+
+// The cell stored into an array slot of static element type eslot. A
+// concrete value is wrapped by its own static type; an any value is
+// checked against eslot and keeps its cell; a union value is its own
+// cell word; a value of unknown type is wrapped by eslot.
+fn ir_array_slot_cell(b, expr, eslot) {
+    return ir_into_slot(b, ir_array_slot_built(b, expr, eslot));
+}
+fn ir_array_slot_built(b, expr, eslot) {
+    if (eslot.kind = "union") { return ir_coerce_slot_value(b, expr, eslot); }
+    if (eslot.kind = "any" || eslot.kind = "") { return ir_coerce_slot_value(b, expr, T.mk_any()); }
+    var vt <- typeof_expr(expr);
+    if (vt.kind = "any") {
+        var cell <- ir_emit_expr(b, expr);
+        ir_unwrap_any_checked(b, cell, vt, any_want_of(eslot));
+        return cell;
+    }
+    var raw <- ir_coerce_slot_value(b, expr, eslot);
+    if (vt.kind = "") { return ir_wrap_any(b, raw, eslot); }
+    return ir_wrap_any(b, raw, vt);
+}
+
+// The cell an any-typed array stores for a value: an any or a union value
+// keeps its cell, any other value is wrapped by its static type.
+fn ir_any_cell(b, e): Val {
+    var t <- typeof_expr(e);
+    var v <- ir_emit_expr(b, e);
+    return ir_into_slot(b, ir_wrap_any(b, v, t));
+}
+
+// Split a value into (tag, payload) operands for the dyn runtime helpers.
+// A static any is a cell (load both words); a concrete side rides with a
+// constant universal tag; none rides as opaque, keeping the raw tier's
+// heuristic semantics inside the helper.
+fn ir_dyn_side(b, vreg, st) {
+    if (st.kind = "any") {
+        var t <- ir_fresh_tmp(b, "dt");
+        ir_push_inst(b.cur_block, ii_union_tag(t, vreg));
+        var p <- ir_fresh_tmp(b, "dp");
+        ir_push_inst(b.cur_block, ii_union_payload(p, vreg));
+        return {t: ir_reg(t, T.mk_int()), p: ir_reg(p, T.mk_int())};
+    }
+    return {t: ir_const_int(any_want_of(st)), p: vreg};
+}
+
+// Does this container type hold an `any` position at any depth? Mirrors
+// union_in_container for the tagged tier: such slots route through the
+// coercion path so every any position wraps its value.
+fn contains_dyn(t): bool {
+    if (t.kind = "any") { return true; }
+    if (t.kind = "array") { return contains_dyn(t.elem); }
+    if (t.kind = "struct_lit") {
+        var i <- 0;
+        while (i < len(t.fields)) {
+            if (contains_dyn(t.fields[i].type)) { return true; }
+            i <- i + 1;
+        }
+    }
+    return false;
+}
+
+// Emit a call argument bound for a RAW-TIER target: builtins and
+// unannotated params. A statically-any argument is unwrapped to its
+// payload here. Annotation-aware call paths route through
+// ir_coerce_slot_value instead and never reach this for tagged targets.
+fn ir_emit_arg(b, e) {
+    return ir_unwrap_any(b, ir_emit_expr(b, e), typeof_expr(e));
+}
+
+fn ir_emit_arg_want(b, e, want: int) {
+    return ir_unwrap_any_checked(b, ir_emit_expr(b, e), typeof_expr(e), want);
+}
+
+// ── What is counted and what holds it ───────────────────────────────
+//
+// A string built when the program runs, a cell (an any value, a union
+// value), an array, a struct and an arrow fn value are freed when
+// nothing holds them any more. A cell holds the string, the array, the
+// struct or the arrow fn value inside it; an array holds the cell of
+// each element and a struct the cell of each field; an arrow fn value
+// holds the box of each variable it captures, and the box holds the
+// variable's value (ir_new_box). Each of these holds a reference of its
+// own:
+//   - the statement that built or received the value, until it ends
+//     (ir_temp);
+//   - a variable of type str, any, a union, an array, a struct or a fn
+//     type: a local until its block ends, a global until it is assigned
+//     again, a parameter that the function assigns until the function
+//     returns (ir_store_local, ir_scope_end, ir_store_global);
+//   - an element or a field, until it is assigned again or its array or
+//     struct is freed (ir_into_slot);
+//   - the name a match statement arm binds and the fields a match arm
+//     binds, until the arm ends;
+//   - the caller of a function that returns one (ir_give).
+// A parameter that is never assigned uses its caller's reference, which
+// outlives the call, and so does the name a match expression arm binds.
+// A value read out of a global, an element, a field or a captured
+// variable uses the reference of that place until a call can replace it
+// (ir_borrow).
+// Code without annotations carries any values, which are counted like
+// every cell. The checker types every expression of a program it
+// accepts; should it leave one without a type, nothing is counted in the
+// slot that takes it and what goes there is never freed (ir_unwrap_kept,
+// ir_pin).
+// Two values that hold each other are never freed: an arrow fn that
+// calls itself through the local variable that holds it is such a pair.
+fn held_kind(t): str {
+    if (t.kind = "str") { return "str"; }
+    if (t.kind = "any" || t.kind = "union") { return "cell"; }
+    if (t.kind = "array") { return "array"; }
+    if (t.kind = "struct" || t.kind = "struct_lit") { return "struct"; }
+    if (t.kind = "fn") { return "fn"; }
+    return "";
+}
+// The number that tells a box what its value is (arrow_box_release).
+fn box_kind(kind: str): int {
+    if (kind = "str") { return 1; }
+    if (kind = "cell") { return 2; }
+    if (kind = "array") { return 3; }
+    if (kind = "struct") { return 4; }
+    if (kind = "fn") { return 5; }
+    return 0;
+}
+fn ir_count_call(b, routine: str, v): int {
+    ir_push_inst(b.cur_block, ii_call(ir_fresh_tmp(b, "ref"), T.mk_int(), routine, [v]));
+    return 0;
+}
+fn ir_retain(b, v, kind: str): int {
+    if (kind = "str") { return ir_count_call(b, "arrow_str_retain", v); }
+    if (kind = "cell") { return ir_count_call(b, "arrow_cell_retain", v); }
+    if (kind = "array" || kind = "struct" || kind = "fn") { return ir_count_call(b, "arrow_obj_retain", v); }
+    return 0;
+}
+fn ir_release(b, v, kind: str): int {
+    if (kind = "str") { return ir_count_call(b, "arrow_str_release", v); }
+    if (kind = "cell") { return ir_count_call(b, "arrow_cell_release", v); }
+    if (kind = "array") { return ir_count_call(b, "arrow_array_release", v); }
+    if (kind = "struct") { return ir_count_call(b, "arrow_struct_release", v); }
+    if (kind = "fn") { return ir_count_call(b, "arrow_fn_release", v); }
+    if (kind = "box") { return ir_count_call(b, "arrow_box_release", v); }
+    return 0;
+}
+fn ir_pin(b, v, kind: str): int {
+    if (kind = "str") { return ir_count_call(b, "arrow_str_pin", v); }
+    if (kind = "cell") { return ir_count_call(b, "arrow_cell_pin", v); }
+    if (kind = "array" || kind = "struct" || kind = "fn") { return ir_count_call(b, "arrow_obj_pin", v); }
+    return 0;
+}
+
+// A value read out of a global, an array or a struct is held by that
+// place, not by the statement, and stays valid until code of the program
+// runs: a call can assign the global or the element. b.borrowed lists the
+// values the expression being emitted has read that way and still uses.
+// Before a call the statement takes a reference to each of them
+// (ir_hold_borrowed). A value is used up once the expression it is an
+// operand of has been emitted (ir_emit_expr).
+fn ir_borrow(b, v, kind: str) {
+    if (kind != "") { push(b.borrowed, {reg: v.name, kind: kind}); }
+    return v;
+}
+fn ir_forget_borrowed(b, first: int): int {
+    while (len(b.borrowed) > first) { pop(b.borrowed); }
+    return 0;
+}
+fn ir_hold_borrowed(b): int {
+    var i <- 0;
+    while (i < len(b.borrowed)) {
+        var v <- ir_reg(b.borrowed[i].reg, T.mk_int());
+        ir_retain(b, v, b.borrowed[i].kind);
+        ir_temp(b, v, b.borrowed[i].kind);
+        i <- i + 1;
+    }
+    b.borrowed <- [];
+    return 0;
+}
+
+// Whether evaluating this expression can run code of the program: a call
+// to a function or through a fn value. Any call counts, and so does a
+// node this does not know.
+fn expr_has_call(nd): bool {
+    var k <- nd.node;
+    if (k = "NumberLit" || k = "FloatLit" || k = "StringLit" || k = "BoolLit" || k = "NoneLit" || k = "Identifier" || k = "ArrowFn") { return false; }
+    if (k = "BinOp") { return expr_has_call(nd.left) || expr_has_call(nd.right); }
+    if (k = "UnaryOp") { return expr_has_call(nd.operand); }
+    if (k = "DotExpr") { return expr_has_call(nd.obj); }
+    if (k = "IndexExpr") { return expr_has_call(nd.obj) || expr_has_call(nd.index); }
+    if (k = "ArrayLit") {
+        var i <- 0;
+        while (i < len(nd.elements)) {
+            if (expr_has_call(nd.elements[i])) { return true; }
+            i <- i + 1;
+        }
+        return false;
+    }
+    if (k = "StructLit") {
+        var i <- 0;
+        while (i < len(nd.fields)) {
+            if (expr_has_call(nd.fields[i].val)) { return true; }
+            i <- i + 1;
+        }
+        return false;
+    }
+    if (k = "MatchExpr") { return expr_has_call(nd.scrutinee) || match_arms_call(nd); }
+    return true;
+}
+fn match_arms_call(nd): bool {
+    var i <- 0;
+    while (i < len(nd.arms)) {
+        if (expr_has_call(nd.arms[i].value)) { return true; }
+        i <- i + 1;
+    }
+    return false;
+}
+
+// v is a value that this place in the code just received with a
+// reference of its own (a concatenation, a new cell, the result of a
+// call): the statement holds it.
+fn ir_temp(b, v, kind: str) {
+    if (kind != "") { push(b.temps, {reg: v.name, kind: kind}); }
+    return v;
+}
+fn ir_str_temp(b, v) { return ir_temp(b, v, "str"); }
+fn ir_cell_temp(b, v) { return ir_temp(b, v, "cell"); }
+fn ir_drop_temp(b, at: int): int {
+    var rest <- [];
+    var k <- 0;
+    while (k < len(b.temps)) {
+        if (k != at) { push(rest, b.temps[k]); }
+        k <- k + 1;
+    }
+    b.temps <- rest;
+    return 0;
+}
+
+// Lets go of what the statement (or the condition, or the match
+// expression arm) holds since temps[first]. Each value was built on the
+// way here, so its register is still in reach. ir_release_temps leaves
+// the list as it is, for a statement that ends on more than one path.
+fn ir_release_temps(b, first: int): int {
+    if (b.cur_block.terminator = false) {
+        var i <- first;
+        while (i < len(b.temps)) {
+            ir_release(b, ir_reg(b.temps[i].reg, T.mk_int()), b.temps[i].kind);
+            i <- i + 1;
+        }
+    }
+    return 0;
+}
+fn ir_release_stmt_temps(b, first: int): int {
+    ir_release_temps(b, first);
+    while (len(b.temps) > first) { pop(b.temps); }
+    return 0;
+}
+
+// v leaves the statement with a reference of its own: the statement's,
+// when it holds one for v, and a new one otherwise.
+fn ir_give(b, v, kind: str, first: int): int {
+    if (kind = "") { return 0; }
+    if (v.kind = "reg") {
+        var i <- first;
+        while (i < len(b.temps)) {
+            if (b.temps[i].reg = v.name) { return ir_drop_temp(b, i); }
+            i <- i + 1;
+        }
+    }
+    return ir_retain(b, v, kind);
+}
+
+// Every store into a slot is of one kind (str, cell, array, struct or
+// neither): the code that lets go of a slot's old value relies on it.
+fn ir_slot_kind(b, slot: str, name: str, kind: str): int {
+    var i <- 0;
+    while (i < len(b.slot_kinds)) {
+        if (b.slot_kinds[i].slot = slot) {
+            if (b.slot_kinds[i].kind != kind) {
+                print("internal error: '" + name + "' in " + b.func.name + " is stored as '" + b.slot_kinds[i].kind + "' and as '" + kind + "'");
+                exit(1);
+            }
+            return 0;
+        }
+        i <- i + 1;
+    }
+    push(b.slot_kinds, {slot: slot, kind: kind});
+    return 0;
+}
+
+// The function lets go of what this slot holds where it returns.
+fn ir_hold_slot(b, slot: str, kind: str): int {
+    var i <- 0;
+    while (i < len(b.held)) {
+        if (b.held[i].slot = slot) { return 0; }
+        i <- i + 1;
+    }
+    push(b.held, {slot: slot, kind: kind});
+    return 0;
+}
+
+// A variable holds its value: it takes the statement's reference to a
+// value built for it, and a new one otherwise, before the old value is
+// let go, since they can be the same value. A variable declared inside a
+// block is let go where the block ends. The value of a captured variable
+// is held by its box.
+fn ir_store_global(b, name: str, v, kind: str, declares: bool): int {
+    var g <- ir_reg("@" + global_symbol(name), T.mk_int());
+    ir_slot_kind(b, g.name, name, kind);
+    if (kind != "") {
+        ir_give(b, v, kind, b.stmt_first);
+        var old <- ir_fresh_tmp(b, "old");
+        ir_push_inst(b.cur_block, ii_load(old, T.mk_int(), g));
+        ir_release(b, ir_reg(old, T.mk_int()), kind);
+        if (declares && b.block_depth > 0) { push(b.scope, {slot: g.name, kind: kind}); }
+    }
+    ir_push_inst(b.cur_block, ii_store(v, g));
+    return 0;
+}
+fn ir_store_local(b, slot: str, name: str, v, kind: str, declares: bool): int {
+    ir_slot_kind(b, slot, name, kind);
+    if (kind != "") {
+        ir_give(b, v, kind, b.stmt_first);
+        var old <- ir_fresh_tmp(b, "old");
+        if (ir_is_boxed(b, name)) {
+            var box <- ir_fresh_tmp(b, "bxp");
+            ir_push_inst(b.cur_block, ii_load(box, T.mk_int(), ir_reg(slot, T.mk_int())));
+            ir_push_inst(b.cur_block, ii_box_load(old, ir_reg(box, T.mk_int())));
+            ir_release(b, ir_reg(old, T.mk_int()), kind);
+        } else {
+            ir_push_inst(b.cur_block, ii_load(old, T.mk_int(), ir_reg(slot, T.mk_int())));
+            ir_release(b, ir_reg(old, T.mk_int()), kind);
+            ir_hold_slot(b, slot, kind);
+            if (declares && b.block_depth > 0) { push(b.scope, {slot: slot, kind: kind}); }
+        }
+    }
+    ir_emit_store_to_slot(b, slot, name, v);
+    return 0;
+}
+
+// The value of a match expression arm outlives what was built for it.
+fn ir_match_arm_done(b, v, result_t, first: int): int {
+    ir_give(b, v, held_kind(result_t), first);
+    ir_release_stmt_temps(b, first);
+    return 0;
+}
+
+// Lets go of the variables declared since scope[first] and empties their
+// slots: a return from inside goes through the function's exit, which
+// reads every slot.
+fn ir_scope_end(b, first: int): int {
+    if (b.cur_block.terminator = false) {
+        var k <- first;
+        while (k < len(b.scope)) {
+            var slot <- ir_reg(b.scope[k].slot, T.mk_int());
+            var held <- ir_fresh_tmp(b, "held");
+            ir_push_inst(b.cur_block, ii_load(held, T.mk_int(), slot));
+            ir_release(b, ir_reg(held, T.mk_int()), b.scope[k].kind);
+            ir_push_inst(b.cur_block, ii_store(ir_const_int(0), slot));
+            k <- k + 1;
+        }
+    }
+    while (len(b.scope) > first) { pop(b.scope); }
+    return 0;
+}
+fn ir_emit_block(b, stmts): int {
+    var first <- len(b.scope);
+    b.block_depth <- b.block_depth + 1;
+    var i <- 0;
+    while (i < len(stmts)) {
+        ir_emit_stmt(b, stmts[i]);
+        i <- i + 1;
+    }
+    b.block_depth <- b.block_depth - 1;
+    return ir_scope_end(b, first);
+}
+
+// A function with variables that hold their value lets go of them where
+// it returns: every `ret` becomes a jump to one block that does it.
+fn ir_fn_release_at_exit(b): int {
+    if (len(b.held) = 0) { return 0; }
+    var ret_slot <- ir_fresh_tmp(b, "retv");
+    ir_push_inst(b.func.blocks[0], ii_alloca(ret_slot, T.mk_int()));
+    var exit_lbl <- ir_fresh_block_lbl(b, "exit");
+    var i <- 0;
+    while (i < len(b.func.blocks)) {
+        var bb <- b.func.blocks[i];
+        if (bb.terminator != false) {
+            if (bb.terminator.op = "ret") {
+                ir_push_inst(bb, ii_store(bb.terminator.operands[0], ir_reg(ret_slot, T.mk_int())));
+                bb.terminator <- ii_br(exit_lbl);
+            }
+        }
+        i <- i + 1;
+    }
+    var exit_bb <- ir_block(exit_lbl);
+    ir_fn_add_block(b.func, exit_bb);
+    b.cur_block <- exit_bb;
+    i <- 0;
+    while (i < len(b.held)) {
+        var held <- ir_fresh_tmp(b, "held");
+        ir_push_inst(exit_bb, ii_load(held, T.mk_int(), ir_reg(b.held[i].slot, T.mk_int())));
+        ir_release(b, ir_reg(held, T.mk_int()), b.held[i].kind);
+        i <- i + 1;
+    }
+    var out <- ir_fresh_tmp(b, "retv");
+    ir_push_inst(exit_bb, ii_load(out, T.mk_int(), ir_reg(ret_slot, T.mk_int())));
+    ir_set_terminator(exit_bb, ii_ret(ir_reg(out, T.mk_int())));
+    return 0;
+}
+
+// The text of a float or a bool in a concatenation.
+fn ir_concat_text(b, v, t) {
+    var text <- ir_fresh_tmp(b, "dstr");
+    ir_push_inst(b.cur_block, ii_dyn_str(text, ir_const_int(any_want_of(t)), v));
+    return ir_str_temp(b, ir_reg(text, T.mk_str()));
+}
+
+// A condition or an operand of '&&', '||': an any value must hold a bool.
+
+fn ir_emit_cond(b, e) {
+    var first <- len(b.temps);
+    var read <- len(b.borrowed);
+    var cond <- ir_emit_arg_want(b, e, any_tag_of("bool"));
+    ir_release_stmt_temps(b, first);
+    ir_forget_borrowed(b, read);
+    return cond;
+}
+
+fn ir_union_none_ret(b, ut): Val {
+    var ndst <- ir_fresh_tmp(b, "unone");
+    ir_push_cell(b.cur_block, ndst, any_tag_of("none"), ir_const_int(0), 0);
+    return ir_reg(ndst, ut);
+}
+
+// A union value is an any cell: its tag is the kind of the member it
+// holds, so a reader that only knows `any` sees the right value. Members
+// of one union that share a tag (two structs, two arrays, two fns) are
+// told apart by the cell's third word: the union's number and the
+// member's place in the normalized union, counted from 1.
+//
+// Unions get the same number when their members are alike up to the
+// types inside them: the same kinds in the same order, structs with the
+// same field names. Result<int> and the Result<T> of a generic function
+// are such a pair, so a cell crosses between them unchanged. A cell that
+// untyped code carried into another union has a number that union does
+// not know, and is matched by looking at the value.
+var union_numbers <- [];
+fn union_number(ut): int {
+    var ms <- T.union_normalize(ut.members);
+    var alike <- "";
+    var i <- 0;
+    while (i < len(ms)) {
+        if (ms[i].kind = "struct_lit") {
+            alike <- alike + "{";
+            var j <- 0;
+            while (j < len(ms[i].fields)) {
+                alike <- alike + ms[i].fields[j].name + ",";
+                j <- j + 1;
+            }
+            alike <- alike + "}|";
+        } else {
+            alike <- alike + ms[i].kind + "|";
+        }
+        i <- i + 1;
+    }
+    i <- 0;
+    while (i < len(union_numbers)) {
+        if (union_numbers[i] = alike) { return i + 1; }
+        i <- i + 1;
+    }
+    push(union_numbers, alike);
+    return len(union_numbers);
+}
+// The third word of a cell stored as the member at place idx of union ut.
+fn union_word(ut, idx: int): int {
+    if (idx < 0) { return 0; }
+    return union_number(ut) * 256 + idx + 1;
+}
+fn union_tag_count(ms, tag: int): int {
+    var n <- 0;
+    var i <- 0;
+    while (i < len(ms)) {
+        if (any_want_of(ms[i]) = tag) { n <- n + 1; }
+        i <- i + 1;
+    }
+    return n;
+}
+fn union_tag_shared(ms, idx: int): bool {
+    return union_tag_count(ms, any_want_of(ms[idx])) > 1;
+}
+
+fn ir_union_wrap(b, val, member_type, union_type): Val {
+    if (member_type.kind = "any") { return ir_union_from_any(b, val, union_type); }
+    var dst <- ir_fresh_tmp(b, "umk");
+    ir_push_cell(b.cur_block, dst, any_want_of(member_type), val, union_word(union_type, union_member_index(union_type, member_type)));
+    return ir_cell_temp(b, ir_reg(dst, union_type));
+}
+
+// Do the two normalized member lists hold, place by place, a member that
+// accepts the other list's?
+fn union_places_agree(fms, tms): bool {
+    if (len(fms) != len(tms)) { return false; }
+    var i <- 0;
+    while (i < len(fms)) {
+        if (!T.union_member_accepts(tms[i], fms[i])) { return false; }
+        i <- i + 1;
+    }
+    return true;
+}
+
+// A union value stored at another union type keeps its cell when the two
+// unions have the same number and places. Otherwise a cell stored as a
+// member of the first union is rebuilt as the member it is in the second
+// one, or as no member when the second union has none for it.
+fn ir_union_into(b, cell, from_t, to_t): Val {
+    var fms <- T.union_normalize(from_t.members);
+    var tms <- T.union_normalize(to_t.members);
+    var same_places <- union_places_agree(fms, tms);
+    if (same_places && union_number(from_t) = union_number(to_t)) { return cell; }
+    var cur <- cell;
+    var i <- 0;
+    while (i < len(fms)) {
+        var tag <- any_want_of(fms[i]);
+        if (cell_has_member_word(tag)) {
+            var d <- i;
+            if (!same_places) { d <- union_member_index(to_t, fms[i]); }
+            var from_word <- union_word(from_t, i);
+            var to_word <- union_word(to_t, d);
+            if (from_word != to_word) {
+                var moved <- ir_fresh_tmp(b, "uinto");
+                ir_push_inst(b.cur_block, ii_call(moved, T.mk_int(), "arrow_union_retag", [cell, cur, ir_const_int(tag), ir_const_int(from_word), ir_const_int(to_word)]));
+                cur <- ir_cell_temp(b, ir_reg(moved, to_t));
+            }
+        }
+        i <- i + 1;
+    }
+    return cur;
+}
+
+// Adds to tags the tags a cell of static type t can have; false when any
+// tag fits (any, a type parameter).
+fn collect_tags(t, tags): bool {
+    if (t.kind = "union") {
+        var i <- 0;
+        while (i < len(t.members)) {
+            if (!collect_tags(t.members[i], tags)) { return false; }
+            i <- i + 1;
+        }
+        return true;
+    }
+    var tag <- any_want_of(t);
+    if (tag = any_tag_of("")) { return false; }
+    var j <- 0;
+    while (j < len(tags)) {
+        if (tags[j] = tag) { return true; }
+        j <- j + 1;
+    }
+    push(tags, tag);
+    return true;
+}
+
+// The same as one number: bit t set for tag t, -1 when any tag fits.
+fn tag_mask(t): int {
+    var tags <- [];
+    if (!collect_tags(t, tags)) { return -1; }
+    var mask <- 0;
+    var i <- 0;
+    while (i < len(tags)) {
+        var bit <- 1;
+        var n <- tags[i];
+        while (n > 0) { bit <- bit * 2; n <- n - 1; }
+        mask <- mask + bit;
+        i <- i + 1;
+    }
+    return mask;
+}
+
+// The function that tells whether a struct has exactly the fields of
+// struct type st, each holding a kind its type allows. It decides the
+// member for a struct that was stored as no member of a union, the way
+// the interpreter decides it for every struct.
+fn ir_ensure_struct_like(m, st): str {
+    var fields <- "";
+    var i <- 0;
+    while (i < len(st.fields)) {
+        fields <- fields + st.fields[i].name + ":" + tag_mask(st.fields[i].type) + ",";
+        i <- i + 1;
+    }
+    i <- 0;
+    while (i < len(m.like_fns)) {
+        if (m.like_fns[i] = fields) { return "arrow_like_" + i; }
+        i <- i + 1;
+    }
+    var name <- "arrow_like_" + len(m.like_fns);
+    push(m.like_fns, fields);
+    var f <- ir_function(name, name, [{name: "s", type: T.mk_int()}], T.mk_int());
+    var bb <- ir_block("entry");
+    ir_fn_add_block(f, bb);
+    var s <- ir_reg("%s.arg", T.mk_int());
+    var all <- "%count";
+    ir_push_inst(bb, ii_call(all, T.mk_int(), "arrow_struct_count_is", [s, ir_const_int(len(st.fields))]));
+    i <- 0;
+    while (i < len(st.fields)) {
+        var fits <- "%fits" + i;
+        var fname <- ir_const_str(ir_mod_add_str(m, st.fields[i].name));
+        ir_push_inst(bb, ii_call(fits, T.mk_int(), "arrow_struct_field_fits", [s, fname, ir_const_int(tag_mask(st.fields[i].type))]));
+        var both <- "%all" + i;
+        ir_push_inst(bb, ii_mul(both, ir_reg(all, T.mk_int()), ir_reg(fits, T.mk_int())));
+        all <- both;
+        i <- i + 1;
+    }
+    ir_set_terminator(bb, ii_ret(ir_reg(all, T.mk_int())));
+    ir_mod_add_function(m, f);
+    return name;
+}
+
+// Sets dst to whether the cell holds the member at place idx of union ut.
+// A member that shares its tag with another one is told by the cell's
+// third word; a cell without this union's number there is matched by
+// looking at the value.
+fn ir_union_is(b, dst: str, cell, ut, idx: int): int {
+    var ms <- T.union_normalize(ut.members);
+    if (idx < 0 || idx >= len(ms)) {
+        ir_push_inst(b.cur_block, ii_icmp(dst, "eq", ir_const_int(0), ir_const_int(1)));
+        return 0;
+    }
+    if (union_tag_shared(ms, idx)) {
+        var held <- ir_fresh_tmp(b, "uis");
+        if (ms[idx].kind = "struct_lit") {
+            var like <- ir_const_str_raw(ir_ensure_struct_like(b.mod, ms[idx]));
+            ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_union_is_struct", [cell, ir_const_int(union_word(ut, idx)), like]));
+        } else {
+            ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_union_is", [cell, ir_const_int(any_want_of(ms[idx])), ir_const_int(union_word(ut, idx))]));
+        }
+        ir_push_inst(b.cur_block, ii_icmp(dst, "ne", ir_reg(held, T.mk_int()), ir_const_int(0)));
+        return 0;
+    }
+    var tg <- ir_fresh_tmp(b, "utag");
+    ir_push_inst(b.cur_block, ii_union_tag(tg, cell));
+    ir_push_inst(b.cur_block, ii_icmp(dst, "eq", ir_reg(tg, T.mk_int()), ir_const_int(any_want_of(ms[idx]))));
+    return 0;
+}
+
+// Sets dst to whether the cell holds a value of type t, told by looking
+// at it: its tag, and for a struct type its field names and the kinds of
+// its field values.
+fn ir_look_is(b, dst: str, cell, t): int {
+    if (t.kind = "struct_lit") {
+        var like <- ir_const_str_raw(ir_ensure_struct_like(b.mod, t));
+        var held <- ir_fresh_tmp(b, "lks");
+        ir_push_inst(b.cur_block, ii_call(held, T.mk_int(), "arrow_look_struct", [cell, like]));
+        ir_push_inst(b.cur_block, ii_icmp(dst, "ne", ir_reg(held, T.mk_int()), ir_const_int(0)));
+        return 0;
+    }
+    var tg <- ir_fresh_tmp(b, "ltag");
+    ir_push_inst(b.cur_block, ii_union_tag(tg, cell));
+    ir_push_inst(b.cur_block, ii_icmp(dst, "eq", ir_reg(tg, T.mk_int()), ir_const_int(any_want_of(t))));
+    return 0;
+}
+
+// Sets dst to whether a match arm of type arm_type takes the cell: the
+// member test for a value of union type ut, a look at the value when its
+// type is unknown.
+fn ir_arm_is(b, dst: str, cell, ut, arm_type): int {
+    if (ut.kind = "union") { return ir_union_is(b, dst, cell, ut, union_member_index(ut, arm_type)); }
+    return ir_look_is(b, dst, cell, arm_type);
+}
+
+// The names of the kinds whose bits are set in mask, in tag order.
+fn kinds_text(mask: int): str {
+    var names <- ["int", "float", "bool", "str", "array", "struct", "fn", "", "", "none"];
+    var text <- "";
+    var bits <- mask;
+    var tag <- 0;
+    while (tag < len(names)) {
+        if (bits % 2 = 1) {
+            if (text != "") { text <- text + " or "; }
+            text <- text + names[tag];
+        }
+        bits <- bits / 2;
+        tag <- tag + 1;
+    }
+    return text;
+}
+
+// A value of unknown type where union ut is expected: its cell, after a
+// check that it is one of the members, told by looking at it. A union
+// with a member that takes any value needs no check.
+fn ir_union_from_any(b, cell, ut): Val {
+    var mask <- tag_mask(ut);
+    if (mask = -1) { return cell; }
+    var ms <- T.union_normalize(ut.members);
+    var fits: any <- ir_const_int(0);
+    var i <- 0;
+    while (i < len(ms)) {
+        var hit <- ir_fresh_tmp(b, "ufit");
+        ir_look_is(b, hit, cell, ms[i]);
+        var sum <- ir_fresh_tmp(b, "ufits");
+        ir_push_inst(b.cur_block, ii_add(sum, fits, ir_reg(hit, T.mk_int())));
+        fits <- ir_reg(sum, T.mk_int());
+        i <- i + 1;
+    }
+    var kinds <- ir_const_str(ir_mod_add_str(b.mod, kinds_text(mask)));
+    var dst <- ir_fresh_tmp(b, "ufa");
+    ir_push_inst(b.cur_block, ii_call(dst, T.mk_int(), "arrow_union_check", [cell, fits, kinds, ir_const_int(mask)]));
+    return ir_reg(dst, ut);
+}
+
+// Format a union value: load its tag, then an if-chain selecting the member
+// formatter on the reinterpreted payload. top_level flows through so scalar
+// members use the print* path (with newline) and nested ones use format*.
+fn ir_emit_format_union(b, cell_val, members, top_level: bool): int {
+    var ms <- T.union_normalize(members);
+    var payload <- ir_fresh_tmp(b, "upay");
+    ir_push_inst(b.cur_block, ii_union_payload(payload, cell_val));
+    var join_lbl <- ir_fresh_block_lbl(b, "ujoin");
+    var i <- 0;
+    while (i < len(ms)) {
+        var do_lbl <- ir_fresh_block_lbl(b, "udo");
+        var next_lbl <- join_lbl;
+        if (i + 1 < len(ms)) { next_lbl <- ir_fresh_block_lbl(b, "utest"); }
+        var cmp <- ir_fresh_tmp(b, "ucmp");
+        ir_union_is(b, cmp, cell_val, T.mk_union(members), i);
+        var brc <- ir_fresh_tmp(b, "br");
+        ir_set_terminator(b.cur_block, ii_cond_br(brc, ir_reg(cmp, T.mk_int()), do_lbl, next_lbl));
+        var do_bb <- ir_block(do_lbl);
+        ir_fn_add_block(b.func, do_bb);
+        b.cur_block <- do_bb;
+        ir_emit_format_value(b, ir_reg(payload, ms[i]), ms[i], top_level);
+        ir_set_terminator(b.cur_block, ii_br(join_lbl));
+        if (i + 1 < len(ms)) {
+            var next_bb <- ir_block(next_lbl);
+            ir_fn_add_block(b.func, next_bb);
+            b.cur_block <- next_bb;
+        }
+        i <- i + 1;
+    }
+    var join_bb <- ir_block(join_lbl);
+    ir_fn_add_block(b.func, join_bb);
+    b.cur_block <- join_bb;
+    return 0;
+}
+
+// Build `expr` as a value for a slot of type `slot_t`. If the slot is itself a
+// union, a member value is wrapped into a {tag, payload} cell here; container
+// slots (arrays/structs holding unions) are built by ir_emit_value_for_slot.
+fn ir_coerce_slot_value(b, expr, slot_t) {
+    // A slot declared `any` stores a tagged cell: wrap the value by its
+    // static type (already-any values pass through as cells).
+    if (slot_t.kind = "any") {
+        var avt <- typeof_expr(expr);
+        var araw <- ir_emit_expr(b, expr);
+        return ir_wrap_any(b, araw, avt);
+    }
+    // A union *leaf* (this position is itself a union member): wrap the value
+    // into a {tag, payload} cell. Otherwise descend through any container.
+    if (slot_t.kind = "union") {
+        var vt <- typeof_expr(expr);
+        if (vt.kind != "union") {
+            // Resolve which member the value inhabits, then build the value
+            // *for that member type* so a struct member's union-typed fields
+            // get wrapped (a literal {tag: 42} stored into a {tag: int | str}
+            // member needs its tag field wrapped into an int|str cell) before
+            // the whole value is tagged as that member.
+            var midx <- union_member_index(slot_t, vt);
+            var mem <- vt;
+            if (midx >= 0) {
+                var ms2 <- T.union_normalize(slot_t.members);
+                mem <- ms2[midx];
+            }
+            var raw <- ir_emit_value_for_slot(b, expr, mem);
+            return ir_union_wrap(b, raw, mem, slot_t);
+        }
+        return ir_union_into(b, ir_emit_expr(b, expr), vt, slot_t);
+    }
+    return ir_emit_value_for_slot(b, expr, slot_t);
+}
+
+// Recursively build `expr` as a value for `slot_t`, wrapping every union-typed
+// position that sits *inside* a container (a struct field or array element, at
+// any depth) into a {tag, payload} cell. A whole-value (top-level) union is not
+// wrapped here — the var-decl/return/arg sites wrap that themselves — but the
+// value IS built for the specific member type it inhabits, so a struct member's
+// own union fields get coerced before the caller tags it. Slots with no nested
+// union emit through the normal expression path unchanged.
+fn ir_emit_value_for_slot(b, expr, slot_t) {
+    if (slot_t.kind = "array" && expr.node = "ArrayLit" && (T.union_in_container(slot_t) || contains_dyn(slot_t))) {
+        var welems <- [];
+        var wi <- 0;
+        while (wi < len(expr.elements)) {
+            push(welems, ir_array_slot_cell(b, expr.elements[wi], slot_t.elem));
+            wi <- wi + 1;
+        }
+        var atmp <- ir_fresh_tmp(b, "uarr");
+        ir_push_inst(b.cur_block, ii_array_new(atmp, T.mk_int(), welems));
+        return ir_temp(b, ir_reg(atmp, slot_t), "array");
+    }
+    if (slot_t.kind = "struct_lit" && expr.node = "StructLit" && (T.union_in_container(slot_t) || contains_dyn(slot_t))) {
+        var fields <- [];
+        var fi <- 0;
+        while (fi < len(expr.fields)) {
+            var fkey <- expr.fields[fi].key;
+            var fslot <- T.struct_field_type(slot_t.fields, fkey);
+            var fval <- ir_coerce_slot_value(b, expr.fields[fi].val, fslot);
+            // Every field slot holds an any-cell.
+            if (fslot.kind != "union" && fslot.kind != "any") {
+                var fwt <- fslot;
+                if (fwt.kind = "") { fwt <- typeof_expr(expr.fields[fi].val); }
+                if (fwt.kind != "union") { fval <- ir_wrap_any(b, fval, fwt); }
+            }
+            var fkid <- ir_mod_add_str(b.mod, fkey);
+            push(fields, {key_id: fkid, val: ir_into_slot(b, fval)});
+            fi <- fi + 1;
+        }
+        var stmp <- ir_fresh_tmp(b, "sl");
+        ir_push_inst(b.cur_block, ir_inst("struct_new", stmp, T.mk_struct(), [], fields));
+        return ir_temp(b, ir_reg(stmp, T.mk_struct()), "struct");
+    }
+    if (slot_t.kind = "union") {
+        var uvt <- typeof_expr(expr);
+        if (uvt.kind != "union") {
+            var umidx <- union_member_index(slot_t, uvt);
+            if (umidx >= 0) {
+                var ums <- T.union_normalize(slot_t.members);
+                return ir_emit_value_for_slot(b, expr, ums[umidx]);
+            }
+        }
+    }
+    // A tagged value landing in any non-any slot (concrete or raw) unwraps
+    // to its payload word. This tail owns the unwrap for every slot route
+    // (assignments, returns, element/field stores), so the callers only add
+    // the wrap direction.
+    var dvt <- typeof_expr(expr);
+    if (dvt.kind = "any" && slot_t.kind != "any") {
+        // Raw (none) slots take the unchecked payload — "none is not
+        // type checked, not even at runtime". A union slot takes the
+        // cell as it is: the site that owns the slot checks it against
+        // the union (ir_union_wrap). Every concrete slot verifies the tag
+        // here — this tail owns the checked unwrap for assignments,
+        // returns, element/field stores and annotated call arguments.
+        if (slot_t.kind = "union") { return ir_emit_expr(b, expr); }
+        if (slot_t.kind = "") {
+            return ir_unwrap_kept(b, ir_emit_expr(b, expr));
+        }
+        return ir_unwrap_any_checked(b, ir_emit_expr(b, expr), dvt, any_want_of(slot_t));
+    }
+    return ir_emit_expr(b, expr);
+}
+fn ir_stmt_is_simple(stmt): bool {
+    return stmt.node = "Assignment" || stmt.node = "IndexAssign" || stmt.node = "DotAssign"
+        || stmt.node = "PrintStmt" || stmt.node = "ExprStmt" || stmt.node = "CallExpr";
+}
+
+// A statement lets go of the strings built inside it when it ends. The
+// statements that hold other statements do it where their own expression
+// has been used (ir_emit_cond, the head of a match, a return).
+fn ir_emit_stmt(b, stmt): int {
+    var first <- len(b.temps);
+    b.stmt_first <- first;
+    b.borrowed <- [];
+    var done <- ir_emit_stmt_node(b, stmt);
+    if (ir_stmt_is_simple(stmt)) { ir_release_stmt_temps(b, first); }
+    return done;
+}
+
+fn ir_emit_stmt_node(b, stmt): int {
+    if (stmt.node = "SourceFile") { src_filename[0] <- stmt.path; return 0; }
+    if (stmt.node = "ReturnStmt") {
+        var ret_first <- len(b.temps);
+        if (stmt.expr = false) {
+            // bare `return;` — a `| none`-returning fn yields the none
+            // member; otherwise keep the raw terminator.
+            var brfn <- find_fn(b.func.name);
+            var brslot <- T.mk_unann();
+            if (brfn != false) { brslot <- brfn.ret_type_ann; }
+            if (tot_ret_includes_none(brslot)) {
+                ir_set_terminator(b.cur_block, ii_ret(ir_union_none_ret(b, brslot)));
+            } else if (b.is_arrow) {
+                ir_set_terminator(b.cur_block, ii_ret(ir_new_cell(b, ir_const_int(0), {kind: "none"})));
+            } else {
+                ir_set_terminator(b.cur_block, ii_ret(ir_const_int(0)));
+            }
+        } else {
+            var rfn <- find_fn(b.func.name);
+            var rslot <- T.mk_unann();
+            if (rfn != false) { rslot <- rfn.ret_type_ann; }
+            // Callers type this call by the INFERRED ret; when that
+            // stayed any they expect a cell, so the value emits against
+            // an any slot (value_for_slot's ""-tail would strip the
+            // cell's tag otherwise). Concrete values then wrap below.
+            var eff_any <- (rslot.kind = "any");
+            if (rslot.kind = "" && rfn != false) {
+                if (rfn.ret_type.kind = "any") { eff_any <- true; }
+            }
+            // A ReturnStmt in a fn NOT in the
+            // table is an arrow fn — arrows are only ever called
+            // dynamically, and the dynamic result convention is a
+            // cell.
+            if (rfn = false) { eff_any <- true; }
+            var rslot_eff: any <- rslot;
+            if (eff_any) { rslot_eff <- T.mk_any(); }
+            var v: any <- ir_emit_value_for_slot(b, stmt.expr, rslot_eff);
+            // A member value returned from a union-typed function is
+            // wrapped into a union cell; a struct or array return whose
+            // fields hold unions is wrapped field-wise by
+            // ir_emit_value_for_slot above.
+            var rvt <- typeof_expr(stmt.expr);
+            if (rslot.kind = "union") {
+                if (rvt.kind != "union") {
+                    v <- ir_union_wrap(b, v, rvt, rslot);
+                } else {
+                    v <- ir_union_into(b, v, rvt, rslot);
+                }
+            }
+            // Tagged-any return edges: an any-returning function wraps a
+            // concrete value; a concrete/raw-returning function unwraps a
+            // tagged one.
+            // Annotation-any wrapping happens at the single edge
+            // below — an earlier extra wrap here
+            // double-celled annotated-arrow returns (rslot = any fired
+            // BOTH wraps; named eff_any fns with rslot "" fired only
+            // one, which hid it).
+            if (eff_any && rvt.kind != "union" && rvt.kind != "any") { v <- ir_wrap_any(b, v, rvt); }
+            // An arrow fn's result is a cell on every call path: a value
+            // built for a concrete return annotation is wrapped by it.
+            if (b.is_arrow && !eff_any && rslot.kind != "" && rslot.kind != "union") { v <- ir_wrap_any(b, v, rslot); }
+            // The caller receives a reference to a str, an any or a union
+            // value; what else the statement built is let go first.
+            var gives <- "";
+            if (rslot.kind = "union" || eff_any || b.is_arrow) { gives <- "cell"; }
+            if (gives = "" && rfn != false) { gives <- held_kind(rfn.ret_type); }
+            ir_give(b, v, gives, ret_first);
+            ir_release_stmt_temps(b, ret_first);
+            ir_set_terminator(b.cur_block, ii_ret(v));
+        }
+        return 0;
+    }
+    if (stmt.node = "Assignment") {
+        var slot_t <- T.mk_unann();
+        if (stmt.type_ann.kind != "") {
+            slot_t <- stmt.type_ann;
+        } else {
+            // Look up existing var type — same name may have been declared earlier.
+            slot_t <- get_var_type(stmt.name);
+            // The tier key is the declaration: a lookup that reads `any`
+            // only means a tagged slot when the name is DECLARED any.
+            // (A miss also reads as any: a name no pass has typed.)
+            if (slot_t.kind = "any" && get_decl_type(stmt.name).kind != "any") {
+                slot_t <- T.mk_unann();
+            }
+        }
+        if (stmt.is_decl) { ir_declare_captured(b, stmt.name, held_kind(slot_t)); }
+        // The tier key is the declaration — and for an
+        // unannotated decl the inferred type IS the declaration.
+        // Record it here so emit-time reads see the same key the infer
+        // pass recorded (decl_types resets per-fn; only params
+        // re-recorded before this).
+        if (stmt.is_decl) {
+            if (stmt.type_ann.kind != "") {
+                set_decl_type(stmt.name, stmt.type_ann);
+            } else {
+                set_decl_type(stmt.name, typeof_expr(stmt.expr));
+            }
+        }
+        // An array-of-union literal wraps each element into the union at
+        // construction (ir_emit_value_for_slot); all other RHS forms emit
+        // normally. The float promotion below still applies for float slots:
+        // storing raw int bits into a float slot would bitcast to a denormal.
+        var v: any <- ir_emit_value_for_slot(b, stmt.expr, slot_t);
+        var rhs_t <- typeof_expr(stmt.expr);
+        if (slot_t.kind = "float" && (rhs_t.kind = "int" || rhs_t.kind = "bool")) {
+            // Promote: sitofp i64 → double, then bitcast double → i64 storage.
+            var dr <- ir_fresh_tmp(b, "fsi");
+            ir_push_inst(b.cur_block, ii_sitofp(dr, v));
+            var i64r <- ir_fresh_tmp(b, "fi");
+            ir_push_inst(b.cur_block, ii_bc_d_to_i(i64r, ir_reg(dr, T.mk_float())));
+            v <- ir_reg(i64r, T.mk_float());
+        }
+        // A member value stored into a union-typed variable is wrapped
+        // into a union cell.
+        if (slot_t.kind = "union") {
+            if (rhs_t.kind != "union") {
+                v <- ir_union_wrap(b, v, rhs_t, slot_t);
+            } else {
+                v <- ir_union_into(b, v, rhs_t, slot_t);
+            }
+        }
+        // Tagged-any coercion: a concrete value stored into a slot declared
+        // any is wrapped into a tagged cell. (The reverse edge — a tagged
+        // value into a non-any slot — is unwrapped inside
+        // ir_emit_value_for_slot, which built `v` above.)
+        // No explicit unwrap edge here: the reassignment lock
+        // edge lives in ir_emit_value_for_slot's tail, which
+        // checked-unwraps any->concrete for every slot route. An
+        // explicit edge here DOUBLE-unwrapped (match-arm case:
+        // saved_reg <- b.locals[i].reg emitted two want-3
+        // unwraps; the second read the raw string's bytes as a tag).
+        if (slot_t.kind = "any" && rhs_t.kind != "any") {
+            v <- ir_wrap_any(b, v, rhs_t);
+        }
+        // Route the store based on declaration intent.
+        //
+        //   var x <- expr;   (is_decl=true)   always writes to a fresh
+        //                                     local alloca in this function
+        //                                     — even if a global of the
+        //                                     same name exists, this is a
+        //                                     deliberate shadow.
+        //
+        //   x <- expr;       (is_decl=false)  walks up: if there's already
+        //                                     a local in this function, use
+        //                                     it; otherwise, if `x` is a
+        //                                     global, store to @x.global; else
+        //                                     fall back to local. (The
+        //                                     scope checker rejects the
+        //                                     last case ahead of time, so
+        //                                     it shouldn't happen here.)
+        //
+        // At the top-level synthetic frame ($main), top-level vars
+        // ARE the globals, so both forms route to @x.global — unless a match
+        // arm has given the name a local slot for the arm's body.
+        var held <- held_kind(slot_t);
+        // Nothing is counted in a slot of unknown type.
+        if (slot_t.kind = "" && rhs_t.kind != "any") { ir_pin(b, v, held_kind(rhs_t)); }
+        var is_top_level <- (b.func.name = "$main");
+        if (is_top_level && is_global(stmt.name) && !ir_has_local_slot(b, stmt.name)) {
+            ir_store_global(b, stmt.name, v, held, stmt.is_decl);
+        } else {
+            if (stmt.is_decl) {
+                var slot <- ir_get_local_slot(b, stmt.name);
+                ir_store_local(b, slot, stmt.name, v, held, true);
+            } else {
+                if (ir_has_local_slot(b, stmt.name)) {
+                    var slot2 <- ir_get_local_slot(b, stmt.name);
+                    ir_store_local(b, slot2, stmt.name, v, held, false);
+                } else {
+                    if (is_global(stmt.name)) {
+                        ir_store_global(b, stmt.name, v, held, false);
+                    } else {
+                        // Defensive fall-through. The scope checker should
+                        // have rejected this; if we reach here, behave as
+                        // the old auto-declare did and emit a local.
+                        var slot3 <- ir_get_local_slot(b, stmt.name);
+                        ir_store_local(b, slot3, stmt.name, v, held, false);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    if (stmt.node = "IndexAssign") {
+        var isat <- typeof_expr(stmt.obj);
+        if (isat.kind = "any") {
+            var ispay <- ir_unwrap_any_checked(b, ir_emit_expr(b, stmt.obj), isat, any_tag_of("array"));
+            var isi <- ir_emit_arg_want(b, stmt.index, any_tag_of("int"));
+            var isv <- ir_any_cell(b, stmt.value);
+            var isd <- ir_fresh_tmp(b, "isetd");
+            ir_push_inst(b.cur_block, ii_call(isd, T.mk_int(), "arrow_iset_dyn", [ispay, isi, isv]));
+            return 0;
+        }
+        // Element writes are array-only — expected tag 4 strictly.
+        var obj <- ir_unwrap_any_checked(b, ir_emit_expr(b, stmt.obj), typeof_expr(stmt.obj), any_tag_of("array"));
+        var idx <- ir_emit_arg_want(b, stmt.index, any_tag_of("int"));
+        var at <- typeof_expr(stmt.obj);
+        var eslot <- T.mk_unann();
+        if (at.kind = "array") { eslot <- at.elem; }
+        var val <- ir_array_slot_cell(b, stmt.value, eslot);
+        var prefix <- ir_fresh_tmp(b, "aset");
+        ir_push_inst(b.cur_block, ii_array_set(prefix, obj, idx, val));
+        return 0;
+    }
+    if (stmt.node = "DotAssign") {
+        // A statically-any object must hold a struct (tag 5).
+        var obj <- ir_unwrap_any_checked(b, ir_emit_expr(b, stmt.obj), typeof_expr(stmt.obj), any_tag_of("struct"));
+        // Coerce the new value to the field's declared type: a union-typed
+        // field stores a {tag,payload} cell, so a member value is wrapped
+        // (and a nested container has its own unions wrapped, recursively).
+        var ot <- typeof_expr(stmt.obj);
+        var fslot <- T.mk_unann();
+        if (ot.kind = "struct_lit") { fslot <- T.struct_field_type(ot.fields, stmt.field); }
+        // Every field slot holds an any-cell.
+        // An UNKNOWN fslot ("") coerces against any: tagged values keep
+        // their cells (coerce's ""-tail would plain-unwrap them and the
+        // any-passthrough below would store the RAW record — whose
+        // field count then masquerades as a tag; the arrow1 terminator
+        // wall). Concretes wrap exactly once via coerce's any-arm.
+        var g2slot: any <- fslot;
+        if (fslot.kind = "") { g2slot <- T.mk_any(); }
+        var val <- ir_coerce_slot_value(b, stmt.value, g2slot);
+        if (fslot.kind != "union" && fslot.kind != "any" && fslot.kind != "") {
+            var dwt <- fslot;
+            if (dwt.kind != "union") { val <- ir_wrap_any(b, val, dwt); }
+        }
+        var fid <- ir_mod_add_str(b.mod, stmt.field);
+        var prefix <- ir_fresh_tmp(b, "sset");
+        ir_push_inst(b.cur_block, ii_struct_set(prefix, obj, fid, ir_into_slot(b, val)));
+        return 0;
+    }
+    if (stmt.node = "PrintStmt") {
+        var pv <- ir_emit_expr(b, stmt.expr);
+        // Decide formatting based on the expression's static type. typeof_expr
+        // consults var_types (set by infer_body in our prep
+        // pass) so identifiers / params / fields with inferred types are
+        // recognized, not just surface literals. For composite types
+        // (array, struct_lit) ir_emit_format_value emits an inline runtime
+        // walk; for scalars it dispatches to print_int / print_str / print_bool.
+        var et <- typeof_expr(stmt.expr);
+        ir_emit_format_value(b, pv, et, true);
+        return 0;
+    }
+    if (stmt.node = "MatchStmt") {
+        // The value the match looks at is held until an arm has taken
+        // what it binds, or until no arm is left.
+        var head_first <- len(b.temps);
+        var cell <- ir_emit_expr(b, stmt.scrutinee);
+        var ut <- typeof_expr(stmt.scrutinee);
+        if (ut.kind != "union" && ut.kind != "any") {
+            ir_release_stmt_temps(b, head_first);
+            return 0;
+        }
+        var join_lbl <- ir_fresh_block_lbl(b, "mjoin");
+        var mi <- 0;
+        while (mi < len(stmt.arms)) {
+            var arm <- stmt.arms[mi];
+            if (arm.wild) {
+                ir_release_temps(b, head_first);
+                ir_emit_block(b, arm.body);
+                if (b.cur_block.terminator = false) { ir_set_terminator(b.cur_block, ii_br(join_lbl)); }
+            } else {
+            var do_lbl <- ir_fresh_block_lbl(b, "marm");
+            var next_lbl <- join_lbl;
+            var has_next <- mi + 1 < len(stmt.arms) || len(b.temps) > head_first;
+            if (has_next) { next_lbl <- ir_fresh_block_lbl(b, "mnext"); }
+            var cmp <- ir_fresh_tmp(b, "mcmp");
+            ir_arm_is(b, cmp, cell, ut, arm.ptype);
+            if (arm.is_lit) {
+                var vchk_lbl <- ir_fresh_block_lbl(b, "mval");
+                var brt <- ir_fresh_tmp(b, "br");
+                ir_set_terminator(b.cur_block, ii_cond_br(brt, ir_reg(cmp, T.mk_int()), vchk_lbl, next_lbl));
+                var vchk_bb <- ir_block(vchk_lbl);
+                ir_fn_add_block(b.func, vchk_bb);
+                b.cur_block <- vchk_bb;
+                var lpay <- ir_fresh_tmp(b, "mlpay");
+                ir_push_inst(b.cur_block, ii_union_payload(lpay, cell));
+                var veq <- ir_fresh_tmp(b, "mveq");
+                if (arm.lit_kind = "str") {
+                    var sid <- ir_mod_add_str(b.mod, arm.lit);
+                    var lptr <- ir_fresh_tmp(b, "mls");
+                    ir_push_inst(b.cur_block, ii_ptrtoint(lptr, ir_const_str(sid)));
+                    ir_push_inst(b.cur_block, ii_strcmp(veq, "eq", ir_reg(lpay, T.mk_str()), ir_reg(lptr, T.mk_str())));
+                } else {
+                    var kconst <- ir_const_int(0);
+                    if (arm.lit_kind = "bool") {
+                        if (arm.lit = "true") { kconst <- ir_const_int(1); }
+                    } else {
+                        kconst <- ir_const_int(arm.lit);
+                    }
+                    ir_push_inst(b.cur_block, ii_icmp(veq, "eq", ir_reg(lpay, T.mk_int()), kconst));
+                }
+                var brv <- ir_fresh_tmp(b, "br");
+                ir_set_terminator(b.cur_block, ii_cond_br(brv, ir_reg(veq, T.mk_int()), do_lbl, next_lbl));
+            } else {
+                var brc <- ir_fresh_tmp(b, "br");
+                ir_set_terminator(b.cur_block, ii_cond_br(brc, ir_reg(cmp, T.mk_int()), do_lbl, next_lbl));
+            }
+            var do_bb <- ir_block(do_lbl);
+            ir_fn_add_block(b.func, do_bb);
+            b.cur_block <- do_bb;
+            var bn <- match_bind_name(arm, stmt.scrutinee);
+            var swapped <- false;
+            var swap_i <- -1;
+            var add_idx <- -1;
+            var saved_reg <- "";
+            var saved_boxed <- false;
+            var saved_vt <- T.mk_unann();
+            var arm_scope <- len(b.scope);
+            if (bn != "") {
+                var payload <- ir_fresh_tmp(b, "mpay");
+                ir_push_inst(b.cur_block, ii_union_payload(payload, cell));
+                var slot <- ir_fresh_tmp(b, "mbind");
+                ir_push_inst(b.func.blocks[0], ii_alloca(slot, T.mk_int()));
+                ir_push_inst(b.func.blocks[0], ii_store(ir_const_int(0), ir_reg(slot, T.mk_int())));
+                var li <- 0;
+                var found <- false;
+                while (li < len(b.locals)) {
+                    if (b.locals[li].name = bn) { found <- true; swap_i <- li; }
+                    li <- li + 1;
+                }
+                if (found) {
+                    saved_reg <- b.locals[swap_i].reg;
+                    saved_boxed <- b.locals[swap_i].boxed;
+                    b.locals[swap_i].reg <- slot;
+                    b.locals[swap_i].boxed <- false;
+                    swapped <- true;
+                } else {
+                    add_idx <- len(b.locals);
+                    push(b.locals, {name: bn, reg: slot, boxed: false});
+                }
+                ir_arm_store(b, bn, slot, ir_reg(payload, arm.ptype), arm_held_kind(arm.ptype), true, arm.body);
+                saved_vt <- get_var_type(bn);
+                set_var_type(bn, arm.ptype);
+            }
+            ir_release_temps(b, head_first);
+            ir_emit_block(b, arm.body);
+            ir_scope_end(b, arm_scope);
+            if (bn != "") {
+                set_var_type(bn, saved_vt);
+                if (swapped) {
+                    b.locals[swap_i].reg <- saved_reg;
+                    b.locals[swap_i].boxed <- saved_boxed;
+                } else {
+                    var nl <- [];
+                    var ri <- 0;
+                    while (ri < len(b.locals)) { if (ri != add_idx) { push(nl, b.locals[ri]); } ri <- ri + 1; }
+                    b.locals <- nl;
+                }
+            }
+            if (b.cur_block.terminator = false) { ir_set_terminator(b.cur_block, ii_br(join_lbl)); }
+            if (has_next) {
+                var next_bb <- ir_block(next_lbl);
+                ir_fn_add_block(b.func, next_bb);
+                b.cur_block <- next_bb;
+            }
+            }
+            mi <- mi + 1;
+        }
+        var unmatched <- b.cur_block.terminator = false;
+        ir_release_stmt_temps(b, head_first);
+        if (unmatched) { ir_set_terminator(b.cur_block, ii_br(join_lbl)); }
+        var join_bb <- ir_block(join_lbl);
+        ir_fn_add_block(b.func, join_bb);
+        b.cur_block <- join_bb;
+        return 0;
+    }
+    if (stmt.node = "IfStmt") {
+        var cond <- ir_emit_cond(b, stmt.cond);
+        var then_lbl <- ir_fresh_block_lbl(b, "then");
+        var end_lbl  <- ir_fresh_block_lbl(b, "ifend");
+        var has_else <- len(stmt.else_body) > 0;
+        var else_lbl <- end_lbl;
+        if (has_else) { else_lbl <- ir_fresh_block_lbl(b, "else"); }
+        var br_tmp <- ir_fresh_tmp(b, "br");
+        ir_set_terminator(b.cur_block, ii_cond_br(br_tmp, cond, then_lbl, else_lbl));
+
+        // then branch
+        var then_bb <- ir_block(then_lbl);
+        ir_fn_add_block(b.func, then_bb);
+        b.cur_block <- then_bb;
+        ir_emit_block(b, stmt.then_body);
+        // If the then-body didn't terminate (e.g. ended with a return), branch
+        // to end. Otherwise the existing terminator stays. ir_set_terminator
+        // overwrites — protect with a check.
+        if (b.cur_block.terminator = false) {
+            ir_set_terminator(b.cur_block, ii_br(end_lbl));
+        }
+
+        // else branch (if any)
+        if (has_else) {
+            var else_bb <- ir_block(else_lbl);
+            ir_fn_add_block(b.func, else_bb);
+            b.cur_block <- else_bb;
+            ir_emit_block(b, stmt.else_body);
+            if (b.cur_block.terminator = false) {
+                ir_set_terminator(b.cur_block, ii_br(end_lbl));
+            }
+        }
+
+        // join
+        var end_bb <- ir_block(end_lbl);
+        ir_fn_add_block(b.func, end_bb);
+        b.cur_block <- end_bb;
+        return 0;
+    }
+    if (stmt.node = "WhileStmt") {
+        var cond_lbl <- ir_fresh_block_lbl(b, "wc");
+        var body_lbl <- ir_fresh_block_lbl(b, "wb");
+        var end_lbl  <- ir_fresh_block_lbl(b, "we");
+
+        // jump from current block into the cond block
+        ir_set_terminator(b.cur_block, ii_br(cond_lbl));
+
+        // cond
+        var cond_bb <- ir_block(cond_lbl);
+        ir_fn_add_block(b.func, cond_bb);
+        b.cur_block <- cond_bb;
+        var cond <- ir_emit_cond(b, stmt.cond);
+        var br_tmp <- ir_fresh_tmp(b, "br");
+        ir_set_terminator(b.cur_block, ii_cond_br(br_tmp, cond, body_lbl, end_lbl));
+
+        // body
+        var body_bb <- ir_block(body_lbl);
+        ir_fn_add_block(b.func, body_bb);
+        b.cur_block <- body_bb;
+        ir_emit_block(b, stmt.body);
+        if (b.cur_block.terminator = false) {
+            ir_set_terminator(b.cur_block, ii_br(cond_lbl));
+        }
+
+        // end
+        var end_bb <- ir_block(end_lbl);
+        ir_fn_add_block(b.func, end_bb);
+        b.cur_block <- end_bb;
+        return 0;
+    }
+    if (stmt.node = "Block") {
+        ir_emit_block(b, stmt.stmts);
+        return 0;
+    }
+    if (stmt.node = "ForInStmt") {
+        // Desugar `for (x in coll) { body }` into:
+        //
+        //     $idxN <- 0;
+        //     while ($idxN < len(coll)) {
+        //         x <- coll[$idxN];
+        //         body...
+        //         $idxN <- $idxN + 1;
+        //     }
+        //
+        // We construct synthetic AST nodes and recurse through ir_emit_stmt /
+        // ir_emit_expr. Length, indexing, and inc/cmp all reuse the existing
+        // emitter paths, so str-vs-array dispatch comes for free.
+        //
+        // The counter is named uniquely per loop so nested for-ins don't
+        // clobber each other's index. Without this, an inner loop's final
+        // counter value leaks into the outer loop's increment, breaking the
+        // outer loop's continuation check after a single iteration.
+        b.for_idx_counter[0] <- b.for_idx_counter[0] + 1;
+        var idx_name <- "$idx" + b.for_idx_counter[0];
+        set_var_type(idx_name, T.mk_int());
+
+        var idx_init <- {node: "Assignment", name: idx_name, expr: {node: "NumberLit", value: 0}, type_ann: T.mk_unann(), is_decl: true};
+        ir_emit_stmt(b, idx_init);
+
+        // condition: idx_name < len(coll)
+        var cond_ast <- {
+            node: "BinOp",
+            op: "<",
+            left: {node: "Identifier", name: idx_name},
+            right: {node: "CallExpr", callee: {node: "Identifier", name: "len"}, args: [stmt.iterable]}
+        };
+
+        // body: x <- coll[idx_name]; <user body>; idx_name <- idx_name + 1;
+        var bind_x <- {
+            node: "Assignment",
+            name: stmt.var_name,
+            expr: {node: "IndexExpr", obj: stmt.iterable, index: {node: "Identifier", name: idx_name}},
+            type_ann: T.mk_unann(),
+            is_decl: true
+        };
+        var inc_idx <- {
+            node: "Assignment",
+            name: idx_name,
+            expr: {node: "BinOp", op: "+", left: {node: "Identifier", name: idx_name}, right: {node: "NumberLit", value: 1}},
+            type_ann: T.mk_unann(),
+            is_decl: false
+        };
+        var new_body <- [];
+        push(new_body, bind_x);
+        var i <- 0;
+        while (i < len(stmt.body)) {
+            push(new_body, stmt.body[i]);
+            i <- i + 1;
+        }
+        push(new_body, inc_idx);
+
+        var while_stmt <- {node: "WhileStmt", cond: cond_ast, body: new_body};
+        ir_emit_stmt(b, while_stmt);
+        return 0;
+    }
+    if (stmt.node = "ExprStmt") {
+        // Evaluate for side effects; discard result.
+        ir_emit_expr(b, stmt.expr);
+        return 0;
+    }
+    // Bare expressions used as statements (the parser doesn't wrap them in
+    // ExprStmt — calls and similar appear directly). Reuse ir_emit_expr for
+    // anything that looks like an expression node.
+    if (stmt.node = "CallExpr"
+            || stmt.node = "BinOp"
+            || stmt.node = "UnaryOp"
+            || stmt.node = "NumberLit"
+            || stmt.node = "FloatLit"
+            || stmt.node = "StringLit"
+            || stmt.node = "BoolLit"
+            || stmt.node = "NoneLit"
+            || stmt.node = "Identifier") {
+        ir_emit_expr(b, stmt);
+        return 0;
+    }
+    print("ir_emit_stmt: unsupported node " + stmt.node);
+    return 0;
+}
+
+// Translate an AST FnDecl into an IR Function. The owning Module is passed
+// so emitters that need to register string constants can do so.
+// The caller is responsible for adding the returned Function to the Module.
+//
+// It saves the caller's type-tracking state, types the parameters by their
+// annotations, runs infer_body to populate var_types for this function's
+// locals, then emits. State is restored on the way out.
+fn emit_function_via_ir(nd, mod) {
+    var params <- [];
+    var i <- 0;
+    while (i < len(nd.params)) {
+        push(params, {name: nd.params[i], type: T.mk_int()});
+        i <- i + 1;
+    }
+    var f <- ir_function(nd.name, fn_symbol(nd.name), params, T.mk_int());
+
+    var ent_bb <- ir_block("entry");
+    ir_fn_add_block(f, ent_bb);
+    var b <- ir_builder_new(f, ent_bb, mod);
+
+    // Save type-tracking state and start fresh for this function's body.
+    var old_types <- var_types[0];
+    var old_decl_types <- decl_types[0];
+    var_types[0] <- [];
+    decl_types[0] <- [];
+    var old_fn <- current_fn[0];
+    current_fn[0] <- nd.name;
+
+    // Preserve type info for top-level globals into this function's scope:
+    // typeof_expr inside the body needs to see a global at its type, not
+    // as `any`. With a global `counter: [int]`, `prefix + counter[0]` is a
+    // concatenation of a str and an int, not an addition.
+    var gi <- 0;
+    while (gi < len(old_types)) {
+        if (is_global(old_types[gi].name)) {
+            push(var_types[0], old_types[gi]);
+        }
+        gi <- gi + 1;
+    }
+    gi <- 0;
+    while (gi < len(old_decl_types)) {
+        if (is_global(old_decl_types[gi].name)) {
+            push(decl_types[0], old_decl_types[gi]);
+        }
+        gi <- gi + 1;
+    }
+    gi <- 0;
+    while (gi < len(old_decl_types)) {
+        if (is_global(old_decl_types[gi].name)) {
+            push(decl_types[0], old_decl_types[gi]);
+        }
+        gi <- gi + 1;
+    }
+
+    // A parameter has the type of its annotation, which is `any` when
+    // none is written; an `any` parameter is declared `any`, so that
+    // typeof_expr reads it as a cell.
+    var fi_info <- find_fn(nd.name);
+    i <- 0;
+    while (i < len(nd.params)) {
+        var pann2 <- T.mk_unann();
+        if (fi_info != false && i < len(fi_info.param_types_ann)) {
+            pann2 <- fi_info.param_types_ann[i];
+        }
+        if (pann2.kind = "any") { set_decl_type(nd.params[i], pann2); }
+        set_var_type(nd.params[i], pann2);
+        i <- i + 1;
+    }
+
+    // Run type inference on body to populate var_types before emission.
+    infer_body(nd.body);
+
+    // Type-check the body against any user annotations.
+    if (nd.name != "$main") { tot_check_fn(nd); }
+    check_body(nd.body);
+
+    // Type errors detected (here or in an earlier function): skip codegen of
+    // this body. Emitting IR for ill-typed code can feed malformed values into
+    // the IR builders (e.g. a push whose value matches no union member) and
+    // crash the native compiler. The driver suppresses the IR write and link
+    // when type_errors is non-empty, so this stub body is never used; it just
+    // keeps the in-memory module well-formed while the errors are reported.
+    if (len(type_errors) > 0) {
+        ir_set_terminator(b.cur_block, ii_ret(ir_const_int(0)));
+        var_types[0] <- old_types;
+        decl_types[0] <- old_decl_types;
+        current_fn[0] <- old_fn;
+        return f;
+    }
+
+    // Prologue: allocate each param's local slot and store the arg into it.
+    i <- 0;
+    while (i < len(nd.params)) {
+        var pname <- nd.params[i];
+        var slot <- ir_get_local_slot(b, pname);
+        ir_push_inst(b.cur_block, ii_store(ir_reg("%" + pname + ".arg", T.mk_int()), ir_reg(slot, T.mk_int())));
+        i <- i + 1;
+    }
+
+    // For non-main functions, pre-populate b.locals with every name assigned
+    // to in the body (including for-in loop vars). This ensures that any
+    // shadowed-by-name globals resolve to the local slot when read, not the
+    // global — without this, a body that reads `i` before assigning it would
+    // load from @i.global even if a later Assignment creates the local. (In
+    // $main, top-level global names should resolve to globals, so we
+    // skip this step there.)
+    if (nd.name != "$main") {
+        var body_vars: [str] <- [];
+        collect_vars(nd.body, body_vars);
+        i <- 0;
+        while (i < len(body_vars)) {
+            ir_get_local_slot(b, body_vars[i]);
+            i <- i + 1;
+        }
+
+        // A local or a parameter that an arrow fn captures lives in a
+        // box: its slot holds the box, and reads and stores go through it
+        // (ir_emit_store_to_slot, the Identifier read). A parameter gets
+        // its box here, which holds the argument; a variable gets one
+        // where it is declared (ir_declare_captured).
+        var to_box <- ir_find_my_captured_locals(b, nd.body);
+        var bi <- 0;
+        while (bi < len(to_box)) {
+            ir_mark_boxed(b, to_box[bi]);
+            bi <- bi + 1;
+        }
+        var pi <- 0;
+        while (pi < len(nd.params)) {
+            var pname <- nd.params[pi];
+            if (ir_is_boxed(b, pname)) {
+                var bkind <- "";
+                if (fi_info != false && pi < len(fi_info.param_types_ann)) { bkind <- held_kind(fi_info.param_types_ann[pi]); }
+                var bslot <- ir_get_local_slot(b, pname);
+                var barg <- ir_reg("%" + pname + ".arg", T.mk_int());
+                ir_new_box(b, bslot, bkind);
+                ir_retain(b, barg, bkind);
+                ir_slot_kind(b, bslot, pname, bkind);
+                ir_emit_store_to_slot(b, bslot, pname, barg);
+            }
+            pi <- pi + 1;
+        }
+    }
+
+    if (nd.name = "$main") { b.arrow_refs <- ir_arrow_refs(nd.body); }
+
+    // A parameter the body assigns holds its value like a variable.
+    var held_fn <- find_fn(nd.name);
+    if (held_fn != false) {
+        var assigned <- collect_assigned(nd.body);
+        var hp <- 0;
+        while (hp < len(nd.params) && hp < len(held_fn.param_types_ann)) {
+            var pkind <- held_kind(held_fn.param_types_ann[hp]);
+            var harg <- ir_reg("%" + nd.params[hp] + ".arg", T.mk_int());
+            if (!ir_is_boxed(b, nd.params[hp]) && pkind != "" && var_exists(assigned, nd.params[hp])) {
+                ir_retain(b, harg, pkind);
+                ir_slot_kind(b, ir_get_local_slot(b, nd.params[hp]), nd.params[hp], pkind);
+                ir_hold_slot(b, ir_get_local_slot(b, nd.params[hp]), pkind);
+            }
+            hp <- hp + 1;
+        }
+    }
+
+    // Body
+    i <- 0;
+    while (i < len(nd.body)) {
+        ir_emit_stmt(b, nd.body[i]);
+        i <- i + 1;
+    }
+
+    // If the source function fell off the end without an explicit return,
+    // close the final block. A `| none`-returning fn yields the none
+    // member; anything else keeps `ret i64 0`.
+    if (b.cur_block.terminator = false) {
+        if (nd.name != "$main" && tot_ret_includes_none(nd.ret_type_ann)) {
+            ir_set_terminator(b.cur_block, ii_ret(ir_union_none_ret(b, nd.ret_type_ann)));
+        } else {
+            ir_set_terminator(b.cur_block, ii_ret(ir_const_int(0)));
+        }
+    }
+    ir_fn_release_at_exit(b);
+
+    // Restore caller's type-tracking state.
+    var_types[0] <- old_types;
+    decl_types[0] <- old_decl_types;
+    current_fn[0] <- old_fn;
+
+    return f;
+}

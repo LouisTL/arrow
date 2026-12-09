@@ -1,0 +1,228 @@
+// Arrow Lang compiler — ast module
+//
+// What several passes share: small searches in lists of names, and walks
+// over the statements of a function.
+
+fn scope_and(scope: [str], names: [str]): [str] {
+    var sub: [str] <- [];
+    var i <- 0;
+    while (i < len(scope)) { push(sub, scope[i]); i <- i + 1; }
+    i <- 0;
+    while (i < len(names)) { push(sub, names[i]); i <- i + 1; }
+    return sub;
+}
+
+fn name_in(names: [str], n: str): bool {
+    var i <- 0;
+    while (i < len(names)) {
+        if (names[i] = n) { return true; }
+        i <- i + 1;
+    }
+    return false;
+}
+
+fn find_rec(paths: [str], p: str): int {
+    var i <- 0;
+    while (i < len(paths)) { if (paths[i] = p) { return i; } i <- i + 1; }
+    return 0 - 1;
+}
+fn tlist_find(tl, name: str): int {
+    var i <- 0;
+    while (i < len(tl)) { if (tl[i].name = name) { return i; } i <- i + 1; }
+    return 0 - 1;
+}
+
+fn list_copy(xs) {
+    var out <- [];
+    var i <- 0;
+    while (i < len(xs)) { push(out, xs[i]); i <- i + 1; }
+    return out;
+}
+
+// Walk a function body and collect every ReturnStmt. Uses a flat work list
+// so it descends into if/while/for-in/block bodies uniformly.
+fn collect_returns(body, acc) {
+    var work <- [];
+    var i <- 0;
+    while (i < len(body)) { push(work, body[i]); i <- i + 1; }
+    var wi <- 0;
+    while (wi < len(work)) {
+        var nd <- work[wi];
+        wi <- wi + 1;
+        if (nd.node = "ReturnStmt") { push(acc, nd); }
+        if (nd.node = "IfStmt") {
+            var j <- 0;
+            while (j < len(nd.then_body)) { push(work, nd.then_body[j]); j <- j + 1; }
+            j <- 0;
+            while (j < len(nd.else_body)) { push(work, nd.else_body[j]); j <- j + 1; }
+        }
+        if (nd.node = "MatchStmt") {
+            var mi <- 0;
+            while (mi < len(nd.arms)) { var mj <- 0; while (mj < len(nd.arms[mi].body)) { push(work, nd.arms[mi].body[mj]); mj <- mj + 1; } mi <- mi + 1; }
+        }
+        if (nd.node = "WhileStmt") {
+            var j <- 0;
+            while (j < len(nd.body)) { push(work, nd.body[j]); j <- j + 1; }
+        }
+        if (nd.node = "ForInStmt") {
+            var j <- 0;
+            while (j < len(nd.body)) { push(work, nd.body[j]); j <- j + 1; }
+        }
+        if (nd.node = "Block") {
+            var j <- 0;
+            while (j < len(nd.stmts)) { push(work, nd.stmts[j]); j <- j + 1; }
+        }
+    }
+    return acc;
+}
+
+fn var_exists(vars: [str], name: str): bool {
+    var i <- 0;
+    while (i < len(vars)) {
+        if (vars[i] = name) { return true; }
+        i <- i + 1;
+    }
+    return false;
+}
+
+// ── Collect all variables used in a function body ──
+// Split into small handler functions to avoid large-function crashes
+fn collect_vars(stmts, vars: [str]) {
+    var work <- [];
+    var i <- 0;
+    while (i < len(stmts)) {
+        push(work, stmts[i]);
+        i <- i + 1;
+    }
+    var wi <- 0;
+    while (wi < len(work)) {
+        var nd <- work[wi];
+        wi <- wi + 1;
+        cv_handle(nd, work, vars);
+    }
+}
+
+// Every name a body gives a value: the ones it declares, the ones it
+// assigns, and its for-in variables.
+fn collect_assigned(stmts): [str] {
+    var names: [str] <- [];
+    var work <- [];
+    var i <- 0;
+    while (i < len(stmts)) {
+        push(work, stmts[i]);
+        i <- i + 1;
+    }
+    var wi <- 0;
+    while (wi < len(work)) {
+        var nd <- work[wi];
+        wi <- wi + 1;
+        if (nd.node = "Assignment") {
+            if (!var_exists(names, nd.name)) { push(names, nd.name); }
+        }
+        cv_handle(nd, work, names);
+    }
+    return names;
+}
+
+fn cv_handle(nd, work, vars: [str]) {
+    cv_stmt(nd, work, vars);
+    cv_expr(nd, work, vars);
+}
+
+fn cv_stmt(nd, work, vars: [str]) {
+    if (nd.node = "Assignment") {
+        // Only declarations (`var x <- ...`) introduce a local slot. Bare
+        // reassignments to a global should NOT be pre-allocated as locals
+        // here — that would shadow the global and break the function-writes-to-global path (a function
+        // writing through a bare `<-` is supposed to mutate the global,
+        // not silently create a local with the same name).
+        if (nd.is_decl) {
+            if (!var_exists(vars, nd.name)) { push(vars, nd.name); }
+        }
+        push(work, nd.expr);
+    }
+    if (nd.node = "PrintStmt") { push(work, nd.expr); }
+    if (nd.node = "ReturnStmt") {
+        if (nd.expr != false) { push(work, nd.expr); }
+    }
+    if (nd.node = "IfStmt") {
+        push(work, nd.cond);
+        var i <- 0;
+        while (i < len(nd.then_body)) { push(work, nd.then_body[i]); i <- i + 1; }
+        i <- 0;
+        while (i < len(nd.else_body)) { push(work, nd.else_body[i]); i <- i + 1; }
+    }
+    if (nd.node = "MatchStmt") {
+        push(work, nd.scrutinee);
+        var mi <- 0;
+        while (mi < len(nd.arms)) { var mj <- 0; while (mj < len(nd.arms[mi].body)) { push(work, nd.arms[mi].body[mj]); mj <- mj + 1; } mi <- mi + 1; }
+    }
+    if (nd.node = "WhileStmt") {
+        push(work, nd.cond);
+        var i <- 0;
+        while (i < len(nd.body)) { push(work, nd.body[i]); i <- i + 1; }
+    }
+    if (nd.node = "ForInStmt") {
+        if (!var_exists(vars, nd.var_name)) { push(vars, nd.var_name); }
+        push(work, nd.iterable);
+        var i <- 0;
+        while (i < len(nd.body)) { push(work, nd.body[i]); i <- i + 1; }
+    }
+    if (nd.node = "Block") {
+        var i <- 0;
+        while (i < len(nd.stmts)) { push(work, nd.stmts[i]); i <- i + 1; }
+    }
+    if (nd.node = "IndexAssign") {
+        push(work, nd.obj);
+        push(work, nd.index);
+        push(work, nd.value);
+    }
+    if (nd.node = "DotAssign") {
+        push(work, nd.obj);
+        push(work, nd.value);
+    }
+}
+
+fn cv_expr(nd, work, vars: [str]) {
+    if (nd.node = "MatchExpr") {
+        push(work, nd.scrutinee);
+        var mxi <- 0;
+        while (mxi < len(nd.arms)) { push(work, nd.arms[mxi].value); mxi <- mxi + 1; }
+    }
+    if (nd.node = "BinOp") { push(work, nd.left); push(work, nd.right); }
+    if (nd.node = "UnaryOp") { push(work, nd.operand); }
+    if (nd.node = "CallExpr") {
+        push(work, nd.callee);
+        var i <- 0;
+        while (i < len(nd.args)) { push(work, nd.args[i]); i <- i + 1; }
+    }
+    if (nd.node = "ArrayLit") {
+        var i <- 0;
+        while (i < len(nd.elements)) { push(work, nd.elements[i]); i <- i + 1; }
+    }
+    if (nd.node = "IndexExpr") { push(work, nd.obj); push(work, nd.index); }
+    if (nd.node = "DotExpr") { push(work, nd.obj); }
+    if (nd.node = "StructLit") {
+        var i <- 0;
+        while (i < len(nd.fields)) { push(work, nd.fields[i].val); i <- i + 1; }
+    }
+}
+
+fn match_bind_name(arm, scrutinee): str {
+    if (arm.name != "") { return arm.name; }
+    if (scrutinee.node = "Identifier") { return scrutinee.name; }
+    return "";
+}
+// The names an arm introduces: its binder and, with_fields, the fields of
+// a struct pattern. A match expression binds the fields for the arm's
+// value; a match statement declares them at the start of the arm's body.
+fn match_arm_names(arm, scrutinee, with_fields: bool): [str] {
+    var names: [str] <- [];
+    if (arm.wild) { return names; }
+    if (arm.name != "") { push(names, arm.name); }
+    if (with_fields && (arm.name != "" || scrutinee.node = "Identifier") && arm.ptype.kind = "struct_lit") {
+        var fi <- 0;
+        while (fi < len(arm.ptype.fields)) { push(names, arm.ptype.fields[fi].name); fi <- fi + 1; }
+    }
+    return names;
+}

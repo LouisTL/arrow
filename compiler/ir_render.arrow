@@ -1,16 +1,16 @@
 // Arrow Lang compiler — LLVM IR rendering module
 //
 // Pure renderers that turn the in-memory IR (Module / Function / BasicBlock /
-// Inst, built by the ir_*/ii_* constructors in compiler.arrow) into LLVM IR
+// Inst, built by the ir_*/ii_* constructors in compiler/ir.arrow) into LLVM IR
 // text. State-free: every function takes IR nodes and returns strings. The
 // streaming *_to_lines variants — which push into the global ir_lines buffer
-// to avoid O(N²) concatenation — stay in compiler.arrow and call in here.
+// to avoid O(N²) concatenation — are in compiler/ir.arrow and call in here.
 //
 // ir_escape / ir_str_len are the low-level string utilities the renderer needs
 // (LLVM constant escaping, escaped-byte length); they live here because
 // nothing else uses them.
 //
-// Convention: imported as `irr` in compiler.arrow. Internal calls between
+// Convention: imported as `irr`. Internal calls between
 // these functions stay unqualified (rename_module mangles them uniformly).
 
 // Escape string for LLVM IR constant
@@ -68,7 +68,7 @@ fn ir_str_bytes(id: str): str {
 // ── LLVM rendering ──────────────────────────────────
 //
 // ir_render_inst(inst) gives the LLVM IR text of one instruction, and
-// compiler.arrow writes a module with it, line by line. Every Arrow value
+// compiler/ir.arrow writes a module with it, line by line. Every Arrow value
 // is an i64 (an int, or an address held as an integer), with inttoptr and
 // ptrtoint where LLVM wants a ptr; ir_llvm_type(t) is where that is said.
 
@@ -100,7 +100,7 @@ fn ir_render_typed_operand(v): str {
 }
 
 // Render one instruction as a single LLVM IR line (no leading indent; caller
-// handles that). ir_render_block_to_lines (compiler.arrow) renders a
+// handles that). ir_render_block_to_lines (compiler/ir.arrow) renders a
 // block's terminator after its instructions.
 fn ir_render_inst(inst): str {
     var op <- inst.op;

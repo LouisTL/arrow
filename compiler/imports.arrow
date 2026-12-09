@@ -1,0 +1,466 @@
+// Arrow Lang compiler — imports module
+//
+// The modules of a program: what a module may hold, the names its
+// top-level declarations get, and the order in which modules are put together.
+
+import "ast" {scope_and, name_in, find_rec, match_arm_names};
+import "diag" {module_names};
+
+// ═══════════════════════════════════════════
+//  MODULE RESOLVER
+//
+//  `import "path";` brings a `.arrow` file's top-level declarations into
+//  scope under a namespace. The resolver runs after parsing and produces
+//  a fully-flattened statement list with no ImportStmts left:
+//
+//   1. For each ImportStmt, read+tokenize+parse the target file.
+//   2. Validate: only FnDecl, Assignment, and (nested) ImportStmt are
+//      allowed at the top level of an imported file. Side-effecting
+//      statements (prints, calls, control flow) are rejected — they would
+//      otherwise run at import time, which we don't support.
+//   3. Recursively resolve the imported file's own imports.
+//   4. Rename every top-level symbol to `__mod_<modname>__<orig>` and
+//      rewrite internal references (e.g. recursive calls inside the
+//      module) to match. Bodies that introduce a parameter or local
+//      variable shadowing a top-level name are left alone for that name
+//      via scope tracking.
+//   5. Splice the renamed declarations in place of the ImportStmt.
+//   6. Record the namespace name so the main module's `mod.sym` access
+//      pattern can be rewritten to the mangled identifier.
+//
+//  Modules import each other lazily via the same recursion. Already-resolved
+//  files are cached (so importing utils twice doesn't duplicate symbols)
+//  and an active-import stack provides cycle detection.
+
+// Return everything up to and including the last "/" or "\\" — handle both
+// so Windows paths like ".\examples\foo.arrow" produce ".\examples\\".
+fn dirname(path: str): str {
+    var bl <- len(path);
+    var i <- bl - 1;
+    while (i >= 0 && char_at(path, i) != "/" && char_at(path, i) != "\\") { i <- i - 1; }
+    if (i < 0) { return ""; }
+    return substring(path, 0, i + 1);
+}
+
+// Global state for the resolver.
+var import_errors <- [];         // [str] — accumulated import-time errors
+
+// Reject anything that would have a side effect at import time.
+fn validate_module(stmts, path: str) {
+    var i <- 0;
+    while (i < len(stmts)) {
+        var s <- stmts[i];
+        var ok <- (s.node = "FnDecl" || s.node = "Assignment" || s.node = "ImportStmt" || s.node = "TypeDecl");
+        if (!ok) {
+            var ln <- 0;
+            if (s.line != false) { ln <- s.line; }
+            push(import_errors, path + ":" + ln + ": module may only contain fn declarations, assignments, type declarations, or imports (got " + s.node + ")");
+        }
+        i <- i + 1;
+    }
+}
+
+// Maps a namespace name (the "as" alias, or the default basename) to the
+// canonical name under which the module's symbols were actually renamed.
+// When you `import "x" as foo; import "x" as bar;`, the first import wins
+// the canonical name and the second is recorded here as bar→foo so that
+// `bar.fn()` resolves to the same `__mod_foo__fn` definition. For the common
+// case (one import per file), every alias maps to itself, and this table
+// becomes a no-op identity.
+var canonical_for <- [];
+
+fn canonical_of(name: str): str {
+    var i <- 0;
+    while (i < len(canonical_for)) {
+        if (canonical_for[i].name = name) { return canonical_for[i].canonical; }
+        i <- i + 1;
+    }
+    return name;
+}
+
+fn mangle_top_name(mod_name: str, name: str): str {
+    var mangled <- "__mod_" + mod_name + "__" + name;
+    push(module_names, {mangled: mangled, written: name});
+    return mangled;
+}
+
+// Walk a block rewriting the reads and the assignment targets that name a
+// top-level name of this module to its mangled form. `scope` holds the
+// parameters and locals that hide such a name; a `var` joins them for the
+// statements after it, until the block ends.
+fn mod_rewrite_stmts(stmts, top_names: [str], scope: [str], mod_name: str): int {
+    var inner: [str] <- [];
+    var k <- 0;
+    while (k < len(scope)) { push(inner, scope[k]); k <- k + 1; }
+    var i <- 0;
+    while (i < len(stmts)) {
+        mod_rewrite_stmt(stmts[i], top_names, inner, mod_name);
+        if (stmts[i].node = "Assignment" && stmts[i].is_decl) { push(inner, stmts[i].name); }
+        i <- i + 1;
+    }
+    return 0;
+}
+
+fn mod_rewrite_stmt(s, top_names: [str], scope: [str], mod_name: str): int {
+    if (s.node = "Assignment") {
+        mod_rewrite_expr(s.expr, top_names, scope, mod_name);
+        if (!s.is_decl && name_in(top_names, s.name) && !name_in(scope, s.name)) {
+            s.name <- "__mod_" + mod_name + "__" + s.name;
+        }
+        return 0;
+    }
+    if (s.node = "ReturnStmt") {
+        if (s.expr != false) { mod_rewrite_expr(s.expr, top_names, scope, mod_name); }
+        return 0;
+    }
+    if (s.node = "PrintStmt") {
+        mod_rewrite_expr(s.expr, top_names, scope, mod_name);
+        return 0;
+    }
+    if (s.node = "IfStmt") {
+        mod_rewrite_expr(s.cond, top_names, scope, mod_name);
+        mod_rewrite_stmts(s.then_body, top_names, scope, mod_name);
+        mod_rewrite_stmts(s.else_body, top_names, scope, mod_name);
+        return 0;
+    }
+    if (s.node = "MatchStmt") {
+        mod_rewrite_expr(s.scrutinee, top_names, scope, mod_name);
+        var mi <- 0;
+        while (mi < len(s.arms)) {
+            mod_rewrite_stmts(s.arms[mi].body, top_names, scope_and(scope, match_arm_names(s.arms[mi], s.scrutinee, false)), mod_name);
+            mi <- mi + 1;
+        }
+        return 0;
+    }
+    if (s.node = "WhileStmt") {
+        mod_rewrite_expr(s.cond, top_names, scope, mod_name);
+        mod_rewrite_stmts(s.body, top_names, scope, mod_name);
+        return 0;
+    }
+    if (s.node = "ForInStmt") {
+        mod_rewrite_expr(s.iterable, top_names, scope, mod_name);
+        // Loop variable shadows top-level name within the body
+        var sub: [str] <- [];
+        var i <- 0;
+        while (i < len(scope)) { push(sub, scope[i]); i <- i + 1; }
+        push(sub, s.var_name);
+        mod_rewrite_stmts(s.body, top_names, sub, mod_name);
+        return 0;
+    }
+    if (s.node = "Block") {
+        mod_rewrite_stmts(s.stmts, top_names, scope, mod_name);
+        return 0;
+    }
+    if (s.node = "IndexAssign") {
+        mod_rewrite_expr(s.obj, top_names, scope, mod_name);
+        mod_rewrite_expr(s.index, top_names, scope, mod_name);
+        mod_rewrite_expr(s.value, top_names, scope, mod_name);
+        return 0;
+    }
+    if (s.node = "DotAssign") {
+        mod_rewrite_expr(s.obj, top_names, scope, mod_name);
+        mod_rewrite_expr(s.value, top_names, scope, mod_name);
+        return 0;
+    }
+    // Bare expression as statement (CallExpr, BinOp, etc.)
+    mod_rewrite_expr(s, top_names, scope, mod_name);
+    return 0;
+}
+
+fn mod_rewrite_expr(e, top_names: [str], scope: [str], mod_name: str): int {
+    if (e.node = "MatchExpr") {
+        mod_rewrite_expr(e.scrutinee, top_names, scope, mod_name);
+        var mxi <- 0;
+        while (mxi < len(e.arms)) {
+            mod_rewrite_expr(e.arms[mxi].value, top_names, scope_and(scope, match_arm_names(e.arms[mxi], e.scrutinee, true)), mod_name);
+            mxi <- mxi + 1;
+        }
+        return 0;
+    }
+    if (e.node = "Identifier") {
+        if (name_in(top_names, e.name) && !name_in(scope, e.name)) {
+            e.name <- "__mod_" + mod_name + "__" + e.name;
+        }
+        return 0;
+    }
+    if (e.node = "BinOp") {
+        mod_rewrite_expr(e.left, top_names, scope, mod_name);
+        mod_rewrite_expr(e.right, top_names, scope, mod_name);
+        return 0;
+    }
+    if (e.node = "UnaryOp") {
+        mod_rewrite_expr(e.operand, top_names, scope, mod_name);
+        return 0;
+    }
+    if (e.node = "CallExpr") {
+        mod_rewrite_expr(e.callee, top_names, scope, mod_name);
+        var j <- 0;
+        while (j < len(e.args)) {
+            mod_rewrite_expr(e.args[j], top_names, scope, mod_name);
+            j <- j + 1;
+        }
+        return 0;
+    }
+    if (e.node = "IndexExpr") {
+        mod_rewrite_expr(e.obj, top_names, scope, mod_name);
+        mod_rewrite_expr(e.index, top_names, scope, mod_name);
+        return 0;
+    }
+    if (e.node = "DotExpr") {
+        mod_rewrite_expr(e.obj, top_names, scope, mod_name);
+        return 0;
+    }
+    if (e.node = "ArrayLit") {
+        var j <- 0;
+        while (j < len(e.elements)) {
+            mod_rewrite_expr(e.elements[j], top_names, scope, mod_name);
+            j <- j + 1;
+        }
+        return 0;
+    }
+    if (e.node = "StructLit") {
+        var j <- 0;
+        while (j < len(e.fields)) {
+            mod_rewrite_expr(e.fields[j].val, top_names, scope, mod_name);
+            j <- j + 1;
+        }
+        return 0;
+    }
+    if (e.node = "ArrowFn") {
+        // Params shadow top-level names within the arrow body
+        var sub: [str] <- [];
+        var i <- 0;
+        while (i < len(scope)) { push(sub, scope[i]); i <- i + 1; }
+        i <- 0;
+        while (i < len(e.params)) { push(sub, e.params[i]); i <- i + 1; }
+        if (e.is_expr) {
+            mod_rewrite_expr(e.body, top_names, sub, mod_name);
+        } else {
+            mod_rewrite_stmts(e.body, top_names, sub, mod_name);
+        }
+        return 0;
+    }
+    // Literals (NumberLit, FloatLit, StringLit, BoolLit) — nothing to do.
+    return 0;
+}
+
+// Emit one record's statements after all of its dependencies (post-order
+// over the import graph; a back-edge to a file already on the visit stack
+// is skipped, matching the load loop's cycle tolerance).
+fn emit_post_order(fid: int, rec_paths: [str], rec_edges, rec_stmts, visited: [int], visiting: [int], out, out_srcs: [str], out_files: [str]): int {
+    if (visited[fid] = 1) { return 0; }
+    if (visiting[fid] = 1) { return 0; }
+    visiting[fid] <- 1;
+    var edges <- rec_edges[fid];
+    var i <- 0;
+    while (i < len(edges)) {
+        var didx <- find_rec(rec_paths, edges[i].path);
+        if (didx >= 0) { emit_post_order(didx, rec_paths, rec_edges, rec_stmts, visited, visiting, out, out_srcs, out_files); }
+        i <- i + 1;
+    }
+    visiting[fid] <- 0;
+    visited[fid] <- 1;
+    push(out_files, rec_paths[fid]);
+    var ss <- rec_stmts[fid];
+    var k <- 0;
+    while (k < len(ss)) { push(out, ss[k]); push(out_srcs, rec_paths[fid]); k <- k + 1; }
+    return 0;
+}
+
+// Rename top-level FnDecls and Assignments. Returns the same list with
+// names mangled and bodies rewritten.
+fn rename_module(stmts, mod_name: str) {
+    // First pass: collect every top-level name (these are the names that
+    // get mangled AND that internal references should be rewritten to).
+    var top_names: [str] <- [];
+    var i <- 0;
+    while (i < len(stmts)) {
+        var s <- stmts[i];
+        if (s.node = "FnDecl") { push(top_names, s.name); }
+        if (s.node = "Assignment") { push(top_names, s.name); }
+        i <- i + 1;
+    }
+    // Second pass: mangle names + rewrite bodies/expressions.
+    i <- 0;
+    while (i < len(stmts)) {
+        var s <- stmts[i];
+        if (s.node = "FnDecl") {
+            s.name <- mangle_top_name(mod_name, s.name);
+            var scope: [str] <- [];
+            var j <- 0;
+            while (j < len(s.params)) { push(scope, s.params[j]); j <- j + 1; }
+            mod_rewrite_stmts(s.body, top_names, scope, mod_name);
+        }
+        if (s.node = "Assignment") {
+            s.name <- mangle_top_name(mod_name, s.name);
+            mod_rewrite_expr(s.expr, top_names, [], mod_name);
+        }
+        i <- i + 1;
+    }
+    return stmts;
+}
+
+// Walk a stmt list and append each ImportStmt's resolved target onto the
+// shared work lists. Pure: doesn't read or tokenize files itself — that
+// has to happen at $main level so the global parser state can be
+// re-written. Returns the input list with ImportStmt entries filtered out.
+//
+// The work item carries both the relative-to-importer path AND the raw
+// import string. If the relative resolution doesn't find the file, the
+// work-loop body retries against a search-path fallback (the directory
+// containing the arrow executable — useful for std lib lookups).
+fn extract_imports(stmts, dir: str, work_paths, work_dirs: [str], mod_names: [str], owner: int, owner_edges) {
+    var out <- [];
+    var i <- 0;
+    while (i < len(stmts)) {
+        var s <- stmts[i];
+        if (s.node = "ImportStmt") {
+            var target_path <- dir + s.path + ".arrow";
+            push(owner_edges, {path: "", ns: s.name, items: s.items, line: s.line, col: s.col});
+            push(work_paths, {path: target_path, raw_path: s.path, name: s.name, items: s.items, owner: owner, eidx: len(owner_edges) - 1, line: s.line, col: s.col});
+            push(work_dirs, dir);
+            if (!name_in(mod_names, s.name)) { push(mod_names, s.name); }
+        } else {
+            push(out, s);
+        }
+        i <- i + 1;
+    }
+    return out;
+}
+
+// After resolution, the main module's source still has `mod.sym` DotExpr
+// nodes referring to imported namespaces. Rewrite them to direct Identifier
+// references with the mangled name, so the rest of the compiler (typeof,
+// scan_fns, IR emit) finds them via the usual lookup paths.
+fn main_rewrite_stmts(stmts, mod_names: [str]): int {
+    var i <- 0;
+    while (i < len(stmts)) {
+        stmts[i] <- main_rewrite_stmt(stmts[i], mod_names);
+        i <- i + 1;
+    }
+    return 0;
+}
+
+// Rewrites a single statement in place where possible, but returns the
+// (possibly new) statement node — callers must replace the slot they
+// pulled it from. The fallback path covers bare expression statements
+// (e.g. `T.helper();`): the parser stores those as the raw expression
+// node, so without this walk the rewriter would miss DotExprs inside.
+fn main_rewrite_stmt(s, mod_names: [str]) {
+    if (s.node = "Assignment") { s.expr <- main_rewrite_value(s.expr, mod_names); return s; }
+    if (s.node = "ReturnStmt") {
+        if (s.expr != false) { s.expr <- main_rewrite_value(s.expr, mod_names); }
+        return s;
+    }
+    if (s.node = "PrintStmt") { s.expr <- main_rewrite_value(s.expr, mod_names); return s; }
+    if (s.node = "IfStmt") {
+        s.cond <- main_rewrite_value(s.cond, mod_names);
+        main_rewrite_stmts(s.then_body, mod_names);
+        main_rewrite_stmts(s.else_body, mod_names);
+        return s;
+    }
+    if (s.node = "MatchStmt") {
+        s.scrutinee <- main_rewrite_value(s.scrutinee, mod_names);
+        var mi <- 0;
+        while (mi < len(s.arms)) { main_rewrite_stmts(s.arms[mi].body, mod_names); mi <- mi + 1; }
+        return s;
+    }
+    if (s.node = "WhileStmt") {
+        s.cond <- main_rewrite_value(s.cond, mod_names);
+        main_rewrite_stmts(s.body, mod_names);
+        return s;
+    }
+    if (s.node = "ForInStmt") {
+        s.iterable <- main_rewrite_value(s.iterable, mod_names);
+        main_rewrite_stmts(s.body, mod_names);
+        return s;
+    }
+    if (s.node = "Block") { main_rewrite_stmts(s.stmts, mod_names); return s; }
+    if (s.node = "FnDecl") { main_rewrite_stmts(s.body, mod_names); return s; }
+    if (s.node = "IndexAssign") {
+        s.obj <- main_rewrite_value(s.obj, mod_names);
+        s.index <- main_rewrite_value(s.index, mod_names);
+        s.value <- main_rewrite_value(s.value, mod_names);
+        return s;
+    }
+    if (s.node = "DotAssign") {
+        s.obj <- main_rewrite_value(s.obj, mod_names);
+        s.value <- main_rewrite_value(s.value, mod_names);
+        return s;
+    }
+    // Bare-expression statement: walk through the value rewriter so any
+    // DotExprs inside (`T.foo()`, `mod.bar`, etc.) get mangled too.
+    return main_rewrite_value(s, mod_names);
+}
+
+// Recursively rewrite an expression. Returns the (possibly new) node — for
+// DotExpr-on-imported-namespace we substitute a fresh Identifier node.
+fn main_rewrite_value(e, mod_names: [str]) {
+    if (e.node = "MatchExpr") {
+        e.scrutinee <- main_rewrite_value(e.scrutinee, mod_names);
+        var mxi <- 0;
+        while (mxi < len(e.arms)) { e.arms[mxi].value <- main_rewrite_value(e.arms[mxi].value, mod_names); mxi <- mxi + 1; }
+        return e;
+    }
+    if (e.node = "DotExpr") {
+        // If the base is an imported namespace, replace `mod.sym` with the
+        // mangled identifier. Otherwise recurse into the base for nested
+        // rewrites (e.g. `x.field` where x is a normal struct). The
+        // namespace name may be an alias from `import "x" as y` — look up
+        // the canonical name so all aliases pointing at the same file
+        // resolve to the same definitions.
+        if (e.obj.node = "Identifier" && name_in(mod_names, e.obj.name)) {
+            return {node: "Identifier", name: "__mod_" + canonical_of(e.obj.name) + "__" + e.field, line: e.obj.line, col: e.obj.col};
+        }
+        e.obj <- main_rewrite_value(e.obj, mod_names);
+        return e;
+    }
+    if (e.node = "BinOp") {
+        e.left <- main_rewrite_value(e.left, mod_names);
+        e.right <- main_rewrite_value(e.right, mod_names);
+        return e;
+    }
+    if (e.node = "UnaryOp") {
+        e.operand <- main_rewrite_value(e.operand, mod_names);
+        return e;
+    }
+    if (e.node = "CallExpr") {
+        e.callee <- main_rewrite_value(e.callee, mod_names);
+        var j <- 0;
+        while (j < len(e.args)) {
+            e.args[j] <- main_rewrite_value(e.args[j], mod_names);
+            j <- j + 1;
+        }
+        return e;
+    }
+    if (e.node = "IndexExpr") {
+        e.obj <- main_rewrite_value(e.obj, mod_names);
+        e.index <- main_rewrite_value(e.index, mod_names);
+        return e;
+    }
+    if (e.node = "ArrayLit") {
+        var j <- 0;
+        while (j < len(e.elements)) {
+            e.elements[j] <- main_rewrite_value(e.elements[j], mod_names);
+            j <- j + 1;
+        }
+        return e;
+    }
+    if (e.node = "StructLit") {
+        var j <- 0;
+        while (j < len(e.fields)) {
+            e.fields[j].val <- main_rewrite_value(e.fields[j].val, mod_names);
+            j <- j + 1;
+        }
+        return e;
+    }
+    if (e.node = "ArrowFn") {
+        if (e.is_expr) {
+            e.body <- main_rewrite_value(e.body, mod_names);
+        } else {
+            main_rewrite_stmts(e.body, mod_names);
+        }
+        return e;
+    }
+    return e;
+}

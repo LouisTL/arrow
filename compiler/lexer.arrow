@@ -3,9 +3,9 @@
 // Tokenizer plus the character-class predicates it relies on. State-free:
 // tokenize() takes the source string and returns a token list. It does not
 // read or write the parser's global token/position state — that lives in
-// compiler.arrow and is assigned from tokenize()'s result at the call sites.
+// compiler/parser.arrow, whose parse_file() is handed tokenize()'s result.
 //
-// Convention: imported as `lex` in compiler.arrow. Internal calls between
+// Convention: imported as `lex`. Internal calls between
 // these functions stay unqualified (rename_module mangles them uniformly).
 
 fn is_digit(c: int): bool{return c>=48&&c<=57;}

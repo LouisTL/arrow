@@ -1,0 +1,1985 @@
+// Arrow Lang compiler — check module
+//
+// The checker: the types of expressions, scopes, calls, returns.
+
+import "types" as T;
+import "ast" {name_in, list_copy, collect_returns, match_bind_name};
+import "diag" {src_filename, report_error, report_scope_error, user_name};
+import "tables" {
+    current_fn, var_types, global_decl_reg, decl_types, set_var_type, get_var_type,
+    set_decl_type, get_decl_type, get_fn_returns_param, find_fn, set_fn_ret_type
+};
+
+// ── fn types. An arrow fn literal has the type `(P1, ..., Pn) => R`: each
+// P is its parameter's annotation (any when unannotated), R its return
+// annotation, else none for a block body that never returns a value and
+// any otherwise — the same default as a fn declaration. A named fn used
+// as a value has the type of its declaration.
+fn arrow_fn_type(nd) {
+    var ps <- [];
+    var i <- 0;
+    while (i < len(nd.params)) {
+        var pa <- T.mk_any();
+        if (i < len(nd.param_types_ann)) {
+            if (nd.param_types_ann[i].kind != "") { pa <- nd.param_types_ann[i]; }
+        }
+        push(ps, pa);
+        i <- i + 1;
+    }
+    var rt <- nd.ret_type_ann;
+    if (rt.kind = "") {
+        rt <- T.mk_any();
+        if (!nd.is_expr) {
+            var rets <- [];
+            collect_returns(nd.body, rets);
+            var has_value <- false;
+            var ri <- 0;
+            while (ri < len(rets)) {
+                if (rets[ri].expr != false) { has_value <- true; }
+                ri <- ri + 1;
+            }
+            if (!has_value) { rt <- {kind: "none"}; }
+        }
+    }
+    return T.mk_fn_sig(ps, rt);
+}
+
+fn fn_decl_type(fi) {
+    var rt <- fi.ret_type_ann;
+    if (rt.kind = "") { rt <- fi.ret_type; }
+    return T.mk_fn_sig(fi.param_types_ann, rt);
+}
+
+// An arrow fn literal written where a fn type is expected takes that
+// type's parameter and return types for the ones it leaves unannotated
+// (an unannotated parameter reads as any), the way the empty array
+// literal adopts an array type; the expected type reaches an arrow fn
+// through struct and array literals and through another arrow fn's
+// body. Positions that still mention a type parameter are left alone:
+// inside a generic body they are any.
+fn adopt_arrow(e, ft) {
+    if (e.node = "StructLit" && ft.kind = "struct_lit") {
+        var fi <- 0;
+        while (fi < len(e.fields)) {
+            if (T.struct_has_field(ft.fields, e.fields[fi].key)) { adopt_arrow(e.fields[fi].val, T.struct_field_type(ft.fields, e.fields[fi].key)); }
+            fi <- fi + 1;
+        }
+        return 0;
+    }
+    if (e.node = "ArrayLit" && ft.kind = "array") {
+        var ei <- 0;
+        while (ei < len(e.elements)) { adopt_arrow(e.elements[ei], ft.elem); ei <- ei + 1; }
+        return 0;
+    }
+    if (e.node != "ArrowFn") { return 0; }
+    if (ft.kind = "union") {
+        var only: any <- false;
+        var ui <- 0;
+        while (ui < len(ft.members)) {
+            if (T.fn_has_sig(ft.members[ui])) {
+                if (only != false) { return 0; }
+                only <- ft.members[ui];
+            }
+            ui <- ui + 1;
+        }
+        if (only = false) { return 0; }
+        ft <- only;
+    }
+    if (!T.fn_has_sig(ft)) { return 0; }
+    if (len(ft.params) != len(e.params)) { return 0; }
+    var i <- 0;
+    while (i < len(e.params)) {
+        if (i < len(e.param_types_ann)) {
+            if (e.param_types_ann[i].kind = "any" && !T.contains_tparam(ft.params[i])) { e.param_types_ann[i] <- ft.params[i]; }
+        }
+        i <- i + 1;
+    }
+    if (e.ret_type_ann.kind = "" && !T.contains_tparam(ft.ret)) { e.ret_type_ann <- ft.ret; }
+    if (e.is_expr) {
+        adopt_arrow(e.body, e.ret_type_ann);
+    } else {
+        var rets <- [];
+        collect_returns(e.body, rets);
+        var ri <- 0;
+        while (ri < len(rets)) {
+            if (rets[ri].expr != false) { adopt_arrow(rets[ri].expr, e.ret_type_ann); }
+            ri <- ri + 1;
+        }
+    }
+    return 0;
+}
+
+// The declared_fns view of a call through a value of fn type, so the
+// call checks (arity, arguments) read one record shape.
+fn fn_type_entry(name: str, ft) {
+    return {name: name, param_count: len(ft.params), ret_type: ft.ret, param_types_ann: ft.params, ret_type_ann: ft.ret, is_arrow_var: true, gsig: false};
+}
+
+// ── Type inference pass ────────────────
+// Pure type computation — no IR emission. Used to populate var_types
+// before emit_function runs its body, so emit_expr returns concrete
+// types instead of "any" for local variables.
+
+fn match_expr_result_type(nd) {
+    var members <- [];
+    var ai <- 0;
+    while (ai < len(nd.arms)) {
+        var arm <- nd.arms[ai];
+        var vt <- T.mk_unann();
+        if (arm.wild) {
+            vt <- typeof_expr(arm.value);
+        } else {
+            var bn <- match_bind_name(arm, nd.scrutinee);
+            if (bn != "") {
+                var saved <- get_var_type(bn);
+                set_var_type(bn, arm.ptype);
+                var fsv <- arm_destructure_set_types(arm.ptype);
+                vt <- typeof_expr(arm.value);
+                arm_destructure_restore_types(fsv);
+                set_var_type(bn, saved);
+            } else {
+                vt <- typeof_expr(arm.value);
+            }
+        }
+        if (vt.kind = "union") {
+            var k <- 0;
+            while (k < len(vt.members)) { push(members, vt.members[k]); k <- k + 1; }
+        } else {
+            push(members, vt);
+        }
+        ai <- ai + 1;
+    }
+    var ak <- 0;
+    while (ak < len(members)) {
+        if (members[ak].kind = "any") { return T.mk_any(); }
+        ak <- ak + 1;
+    }
+    var norm <- T.union_normalize(members);
+    if (len(norm) = 0) { return T.mk_unann(); }
+    if (len(norm) = 1) { return norm[0]; }
+    return T.mk_union(norm);
+}
+
+// The arms of a match on a value of unknown type. There is no member
+// list to cover: each arm names one type and the value goes to the first
+// arm it fits.
+fn check_match_arms_any(ln: int, col: int, scrutinee, arms) {
+    var has_wild <- false;
+    var seen_types <- [];
+    var seen_lits: [str] <- [];
+    var mi <- 0;
+    while (mi < len(arms)) {
+        if (arms[mi].wild) {
+            if (has_wild) { report_error(ln, col, "duplicate wildcard arm '_'"); }
+            has_wild <- true;
+            if (mi != len(arms) - 1) { report_error(ln, col, "wildcard arm '_' must be the last arm"); }
+        } else {
+            var pt <- arms[mi].ptype;
+            if (pt.kind = "union" || pt.kind = "any") {
+                report_error(ln, col, "an arm of a match on an any value names one type, got " + T.type_str(pt));
+            }
+            var covered <- false;
+            var si <- 0;
+            while (si < len(seen_types)) {
+                if (T.type_eq(seen_types[si], pt)) { covered <- true; }
+                si <- si + 1;
+            }
+            if (arms[mi].is_lit) {
+                var lkey <- arms[mi].lit_kind + ":" + arms[mi].lit;
+                if (covered) {
+                    report_error(ln, col, "unreachable literal pattern: " + T.type_str(pt) + " is already fully covered by an earlier arm");
+                } else if (name_in(seen_lits, lkey)) {
+                    report_error(ln, col, "unreachable duplicate literal pattern");
+                } else {
+                    push(seen_lits, lkey);
+                }
+            } else {
+                if (covered) { report_error(ln, col, "duplicate match arm for " + T.type_str(pt)); }
+                push(seen_types, pt);
+                if (arms[mi].name = "" && scrutinee.node != "Identifier") {
+                    report_error(ln, col, "matching an expression requires a binding name (use 'name: " + T.type_str(pt) + "')");
+                }
+            }
+        }
+        mi <- mi + 1;
+    }
+}
+
+fn check_match_coverage(ln, col: int, scrutinee, ut, arms) {
+    var ms <- T.union_normalize(ut.members);
+    var covered: [bool] <- [];
+    var ci2 <- 0;
+    while (ci2 < len(ms)) { push(covered, false); ci2 <- ci2 + 1; }
+    var has_wild <- false;
+    var seen_lits: [str] <- [];
+    var mi <- 0;
+    while (mi < len(arms)) {
+        if (arms[mi].wild) {
+            if (has_wild) { report_error(ln, col, "duplicate wildcard arm '_'"); }
+            has_wild <- true;
+            if (mi != len(arms) - 1) { report_error(ln, col, "wildcard arm '_' must be the last arm"); }
+            var all_cov <- true;
+            var wc <- 0;
+            while (wc < len(covered)) { if (!match_eff_covered(covered, ms, wc, seen_lits)) { all_cov <- false; } wc <- wc + 1; }
+            if (all_cov) { report_error(ln, col, "unreachable wildcard arm '_': all members of " + T.type_str(ut) + " are already covered"); }
+        } else {
+            var pt <- arms[mi].ptype;
+            var idx <- union_member_index(ut, pt);
+            if (arms[mi].is_lit) {
+                if (idx = -1) {
+                    report_error(ln, col, "literal pattern of type " + T.type_str(pt) + " is not a member of " + T.type_str(ut));
+                } else {
+                    if (covered[idx]) {
+                        report_error(ln, col, "unreachable literal pattern: " + T.type_str(pt) + " is already fully covered by an earlier arm");
+                    } else {
+                        var lkey <- arms[mi].lit_kind + ":" + arms[mi].lit;
+                        if (name_in(seen_lits, lkey)) {
+                            report_error(ln, col, "unreachable duplicate literal pattern");
+                        } else {
+                            push(seen_lits, lkey);
+                        }
+                    }
+                }
+            } else {
+                if (idx = -1) {
+                    report_error(ln, col, T.type_str(pt) + " is not a member of " + T.type_str(ut));
+                } else {
+                    if (covered[idx]) { report_error(ln, col, "duplicate match arm for " + T.type_str(pt)); }
+                    covered[idx] <- true;
+                }
+                if (arms[mi].name = "" && scrutinee.node != "Identifier") {
+                    report_error(ln, col, "matching an expression requires a binding name (use 'name: " + T.type_str(pt) + "')");
+                }
+            }
+        }
+        mi <- mi + 1;
+    }
+    if (!has_wild) {
+        var ei <- 0;
+        while (ei < len(covered)) {
+            if (!match_eff_covered(covered, ms, ei, seen_lits)) { report_error(ln, col, "non-exhaustive match: missing arm for " + T.type_str(ms[ei])); }
+            ei <- ei + 1;
+        }
+    }
+}
+
+fn typeof_expr(nd): any {
+    if (nd.node = "MatchExpr") { return match_expr_result_type(nd); }
+    if (nd.node = "NumberLit") { return T.mk_int(); }
+    if (nd.node = "FloatLit") { return T.mk_float(); }
+    if (nd.node = "StringLit") { return T.mk_str(); }
+    if (nd.node = "BoolLit") { return T.mk_bool(); }
+    if (nd.node = "NoneLit") { return {kind: "none"}; }
+    if (nd.node = "Identifier") {
+        var vt2 <- get_var_type(nd.name);
+        if (vt2.kind = "any") {
+            // A tracked `any` is only a tagged cell when the name is
+            // DECLARED any (the tier key). A lookup miss also reads as
+            // any: a bare function name is a closure value; anything
+            // else is raw tier.
+            if (get_decl_type(nd.name).kind != "any") {
+                var fdecl <- find_fn(nd.name);
+                if (fdecl != false) { return fn_decl_type(fdecl); }
+                return T.mk_unann();
+            }
+        }
+        return vt2;
+    }
+    if (nd.node = "BinOp") {
+        var op <- nd.op;
+        if (op = "&&" || op = "||") { return T.mk_bool(); }
+        if (op = "=" || op = "!=" || op = "<" || op = ">" || op = "<=" || op = ">=") { return T.mk_bool(); }
+        var lt <- typeof_expr(nd.left);
+        var rt <- typeof_expr(nd.right);
+        if (op = "+") {
+            if (lt.kind = "str" || rt.kind = "str") { return T.mk_str(); }
+            // Array concatenation. types_join handles mismatched element types
+            // (different element kinds collapse to `any`); for matching types
+            // it preserves the element type so a print of the result still
+            // formats elements correctly.
+            if (lt.kind = "array" && rt.kind = "array") {
+                return T.mk_array(T.types_join(lt.elem, rt.elem));
+            }
+            if (lt.kind = "float" || rt.kind = "float") { return T.mk_float(); }
+            return T.mk_int();
+        }
+        // Arithmetic — float-propagating: any float operand makes the result float.
+        if (lt.kind = "float" || rt.kind = "float") { return T.mk_float(); }
+        return T.mk_int();
+    }
+    if (nd.node = "UnaryOp") {
+        if (nd.op = "!") { return T.mk_bool(); }
+        // Unary `-` preserves the operand's numeric type (int or float).
+        if (nd.op = "-") {
+            var ot <- typeof_expr(nd.operand);
+            if (ot.kind = "float") { return T.mk_float(); }
+            return T.mk_int();
+        }
+        return T.mk_int();
+    }
+    if (nd.node = "CallExpr") {
+        if (nd.callee.node = "Identifier") {
+            var nm <- nd.callee.name;
+            var cvt0 <- get_var_type(nm);
+            if (T.fn_has_sig(cvt0)) { return cvt0.ret; }
+            if (nm = "len") { return T.mk_int(); }
+            if (nm = "str_len") { return T.mk_int(); }
+            if (nm = "char_code") { return T.mk_int(); }
+            if (nm = "char_at") { return T.mk_str(); }
+            if (nm = "from_char_code") { return T.mk_str(); }
+            if (nm = "substring") { return T.mk_str(); }
+            if (nm = "input") { return T.mk_str(); }
+            if (nm = "read_file") { return T.read_file_type(); }
+            if (nm = "file_exists") { return T.mk_bool(); }
+            if (nm = "write_file") { return T.mk_bool(); }
+            if (nm = "append_file") { return T.mk_bool(); }
+            if (nm = "exec_cmd") { return T.mk_int(); }
+            if (nm = "exit") { return {kind: "none"}; }
+            if (nm = "int") { return T.mk_int(); }
+            if (nm = "float") { return T.mk_float(); }
+            if (nm = "push") { return T.mk_int(); }
+            if (nm = "pop") {
+                if (len(nd.args) > 0) {
+                    var at <- typeof_expr(nd.args[0]);
+                    if (at.kind = "array") { return at.elem; }
+                    if (at.kind = "any") { return T.mk_any(); }
+                }
+                return T.mk_unann();
+            }
+            if (nm = "keys") { return T.mk_array(T.mk_str()); }
+            if (nm = "print") { return T.mk_int(); }
+            if (nm = "args") {
+                if (len(nd.args) = 0) { return T.mk_int(); }
+                return T.mk_str();
+            }
+            var fi <- find_fn(nm);
+            if (fi != false && fi.gsig != false) {
+                if (fi.gsig.ret.kind != "") { return T.tp_subst(fi.gsig.ret, generic_call_binds_quiet(nd, fi)); }
+            }
+            if (fi != false) {
+                // The annotation is the caller-visible truth: the return
+                // site emits by it (wrapping for `any`, raw otherwise), so
+                // callers type by it too. Without one, an inferred `any`
+                // is raw-tier: nothing wrapped it, so callers must not
+                // expect a tagged cell.
+                if (fi.ret_type_ann.kind != "") { return fi.ret_type_ann; }
+                // Param-passthrough specialization: if this fn always returns
+                // a specific parameter unchanged (set by scan_fn_param_returns),
+                // the return type at this call site is the corresponding arg's
+                // type. This recovers element types for patterns like
+                //   fn sort(arr) { ... return arr; }
+                //   sorted <- sort([1,2,3]);   // sorted typed as [int], not any
+                var ridx <- get_fn_returns_param(nm);
+                // Never specialize an eff_any call — its
+                // value is a cell, not the arg's concrete shape.
+                if (fi.ret_type.kind = "any") { ridx <- -1; }
+                if (ridx != -1 && ridx < len(nd.args)) {
+                    var arg_t <- typeof_expr(nd.args[ridx]);
+                    // Only specialize when the arg has a more specific type
+                    // than the declared return — never widen.
+                    if (arg_t.kind != "any" && arg_t.kind != "") {
+                        return arg_t;
+                    }
+                }
+                // Dynamic-return ABI: the shim wraps these
+                // returns into cells — the call types any.
+                if (fi.ret_type.kind = "any") { return T.mk_any(); }
+                return fi.ret_type;
+            }
+        }
+        // A call through a value of fn type yields its return type; any
+        // other callee (a closure of unknown signature) yields a cell.
+        var cft <- typeof_expr(nd.callee);
+        if (T.fn_has_sig(cft)) { return cft.ret; }
+        return T.mk_any();
+    }
+    if (nd.node = "ArrayLit") {
+        // The empty literal is [any]; at an annotated use it adopts the
+        // expected array type instead (empty_arr_lit).
+        if (len(nd.elements) = 0) { return T.mk_array(T.mk_any()); }
+        // Unify element types across the literal: matching kinds collapse to
+        // that kind, mismatched primitives collapse to `any`, mismatched
+        // composite shapes recurse field/elem-wise. So
+        //   [{value: 1}, {value: "a"}, {value: 2}]
+        // types as `[{value: any}]` instead of `[{value: int}]`.
+        var et: any <- typeof_expr(nd.elements[0]);
+        var i <- 1;
+        while (i < len(nd.elements)) {
+            et <- T.types_join(et, typeof_expr(nd.elements[i]));
+            i <- i + 1;
+        }
+        return T.mk_array(et);
+    }
+    if (nd.node = "IndexExpr") {
+        // Indexing a string yields a single-char string (char_at semantics).
+        // Indexing an array yields the element type. Anything else is unknown.
+        if (nd.obj.node = "Identifier") {
+            var ot <- get_var_type(nd.obj.name);
+            if (ot.kind = "str") { return T.mk_str(); }
+            if (ot.kind = "any") {
+                // Tier key: a working-type any is only a tagged cell
+                // when the name is DECLARED any (mirrors the
+                // Identifier arm). Otherwise: raw regime, fall through.
+                if (get_decl_type(nd.obj.name).kind = "any") { return T.mk_any(); }
+            }
+            if (ot.kind = "array") { return ot.elem; }
+            return T.mk_unann();
+        }
+        // Index into a non-Identifier (e.g. nested [[int]] subscript)
+        var ot <- typeof_expr(nd.obj);
+        if (ot.kind = "str") { return T.mk_str(); }
+        if (ot.kind = "any") {
+            // An any-typed EXPRESSION base (dot read, dyn
+            // result) has no decl to tier-key on — the index result is
+            // genuinely a cell.
+            return T.mk_any();
+        }
+        if (ot.kind = "array") { return ot.elem; }
+        // Unknown base: raw tier — nothing wrapped this value.
+        return T.mk_unann();
+    }
+    if (nd.node = "DotExpr") {
+        var ot <- typeof_expr(nd.obj);
+        if (ot.kind = "struct_lit") {
+            var ft <- T.struct_field_type(ot.fields, nd.field);
+            if (ft.kind != "") { return ft; }
+        }
+        // Every field slot is a cell: a field the object's type does not
+        // list is read as any.
+        return T.mk_any();
+    }
+    if (nd.node = "StructLit") {
+        // Build a struct_lit type from the literal's fields
+        var fs <- [];
+        var i <- 0;
+        while (i < len(nd.fields)) {
+            var f <- nd.fields[i];
+            push(fs, {name: f.key, type: typeof_expr(f.val)});
+            i <- i + 1;
+        }
+        return T.mk_struct_lit(fs);
+    }
+    if (nd.node = "ArrowFn") { return arrow_fn_type(nd); }
+    // Unrecognized expression forms are raw tier: only positions the
+    // emitter actually wraps may type as `any`.
+    return T.mk_unann();
+}
+
+// Walk a body of statements, updating var_types for each assignment
+// Effective binding name for a match arm: the explicit `name:` if present,
+// else the scrutinee variable name (a bare pattern shadows it), else "" — no
+// binding (a bare pattern on a non-variable scrutinee, which the checker flags).
+fn arm_destructure_set_types(ptype) {
+    var sv <- [];
+    if (ptype.kind = "struct_lit") {
+        var i <- 0;
+        while (i < len(ptype.fields)) {
+            var fnm <- ptype.fields[i].name;
+            push(sv, {name: fnm, ty: get_var_type(fnm)});
+            set_var_type(fnm, ptype.fields[i].type);
+            i <- i + 1;
+        }
+    }
+    return sv;
+}
+fn arm_destructure_restore_types(sv) {
+    var i <- 0;
+    while (i < len(sv)) { set_var_type(sv[i].name, sv[i].ty); i <- i + 1; }
+}
+fn arm_destructure_scope_declare(scopes, ptype) {
+    if (ptype.kind = "struct_lit") {
+        var i <- 0;
+        while (i < len(ptype.fields)) { scope_declare(scopes, ptype.fields[i].name); i <- i + 1; }
+    }
+}
+
+// Index of member type `mt` within the union's normalized members (-1 if none).
+// This is the runtime tag value for that member.
+fn union_member_index(u, mt): int {
+    if (u.kind != "union") { return -1; }
+    var ms <- T.union_normalize(u.members);
+    var i <- 0;
+    while (i < len(ms)) {
+        if (T.type_eq(ms[i], mt)) { return i; }
+        i <- i + 1;
+    }
+    // Second pass: a struct value whose field *types* are narrower than a
+    // struct member's — e.g. {tag: int} fitting member {tag: int | str}.
+    // Require the exact top-level field-name set (same field count, every
+    // member field present in the value) so a width-subtyped value with
+    // extra fields does NOT collapse onto a narrower member; only the field
+    // types may differ, and they must be assignable.
+    i <- 0;
+    while (i < len(ms)) {
+        if (ms[i].kind = "struct_lit" && mt.kind = "struct_lit") {
+            if (len(ms[i].fields) = len(mt.fields) && T.types_compat(ms[i], mt)) { return i; }
+        }
+        if (ms[i].kind = "fn" && mt.kind = "fn" && T.fn_compat(ms[i], mt)) { return i; }
+        i <- i + 1;
+    }
+    return -1;
+}
+fn infer_body(stmts) {
+    var i <- 0;
+    while (i < len(stmts)) {
+        var s <- stmts[i];
+        if (s.node = "SourceFile") { src_filename[0] <- s.path; }
+        if (s.node = "Assignment") {
+            if (s.expr.node = "ArrowFn") {
+                var want_ft <- s.type_ann;
+                if (want_ft.kind = "" && !s.is_decl) { want_ft <- get_decl_type(s.name); }
+                adopt_arrow(s.expr, want_ft);
+            }
+            // Use explicit type annotation if present (already a Type), otherwise infer
+            if (s.type_ann.kind != "") {
+                set_var_type(s.name, s.type_ann);
+                if (s.is_decl) {
+                    set_decl_type(s.name, s.type_ann);
+                }
+            } else {
+                // A reassignment (no annotation) must not downgrade a variable
+                // whose declared type carries a union — a top-level union or a
+                // container holding one (array-of-union, struct-with-union-field,
+                // nested). The stored value is coerced to the declared type, which
+                // the variable keeps for the whole function.
+                var existing <- get_var_type(s.name);
+                var ty <- typeof_expr(s.expr);
+                var rejected <- false;
+                if (s.is_decl) {
+                    // Unknown
+                    // classifies as checked any - never a wrong
+                    // concrete lock; the any-slot store wraps ("" ->
+                    // opaque). Both registries: decl_type is the
+                    // tier key, var_type is what typeof reads.
+                    if (ty.kind = "") { ty <- T.mk_any(); }
+                    set_decl_type(s.name, ty);
+                    set_var_type(s.name, ty);
+                } else {
+                    // Fixed-type rule (3b): a bare reassignment must fit the
+                    // variable's declared type. any/union/union-container and
+                    // not-yet-known (none) declared types are permissive.
+                    var dt <- get_decl_type(s.name);
+                    if (dt.kind != "" && dt.kind != "any" && dt.kind != "union"
+                        && !T.union_in_container(dt) && !T.types_compat(dt, ty)) {
+                        report_error(s.line, s.col, "cannot assign " + T.type_str(ty) + " to '" + user_name(s.name) + "' of type " + T.type_str(dt));
+                        rejected <- true;
+                    }
+                }
+                // Variables explicitly declared `any` keep tracked type any
+                // for their whole lifetime: their slot holds a tagged cell,
+                // and reads must stay statically any so consumers dispatch
+                // on the tag instead of trusting a refined concrete type.
+                // Symmetrically, a concrete-locked variable keeps its
+                // type across an any-typed reassignment: the tagged value
+                // stores THROUGH the slot (checked-unwrapped at runtime),
+                // it does not retype the variable. Overwriting here used to
+                // degrade the tracked type to any, which the emit-time tier
+                // demote turned into none — routing the store through the
+                // raw unchecked unwrap and skipping the trap.
+                var rdt <- get_decl_type(s.name);
+                if (!rejected && !T.union_in_container(existing) && existing.kind != "union"
+                    && rdt.kind != "any") {
+                    if (ty.kind != "any" || rdt.kind = "" || rdt.kind = "union"
+                        || T.union_in_container(rdt)) {
+                        set_var_type(s.name, ty);
+                    }
+                }
+            }
+        }
+        if (s.node = "IfStmt") {
+            infer_body(s.then_body);
+            infer_body(s.else_body);
+        }
+        if (s.node = "MatchStmt") {
+            var mi <- 0;
+            while (mi < len(s.arms)) {
+                // The name an arm binds is a variable of the arm's type for
+                // the arm body: reads see that type and the fixed-type rule
+                // holds assignments to it.
+                if (s.arms[mi].wild) {
+                    infer_body(s.arms[mi].body);
+                } else {
+                    var bn <- match_bind_name(s.arms[mi], s.scrutinee);
+                    if (bn != "") {
+                        var saved <- get_var_type(bn);
+                        var saved_decl <- get_decl_type(bn);
+                        set_var_type(bn, s.arms[mi].ptype);
+                        set_decl_type(bn, s.arms[mi].ptype);
+                        infer_body(s.arms[mi].body);
+                        set_var_type(bn, saved);
+                        set_decl_type(bn, saved_decl);
+                    } else {
+                        infer_body(s.arms[mi].body);
+                    }
+                }
+                mi <- mi + 1;
+            }
+        }
+        if (s.node = "WhileStmt") { infer_body(s.body); }
+        if (s.node = "ForInStmt") {
+            // The loop variable is a declaration at the type of `iterable[0]`
+            // (the read the emitter desugars the loop into), so the
+            // fixed-type rule sees it like a `var`.
+            var et <- typeof_expr({node: "IndexExpr", obj: s.iterable, index: {node: "NumberLit", value: 0}});
+            set_decl_type(s.var_name, et);
+            set_var_type(s.var_name, et);
+            infer_body(s.body);
+        }
+        if (s.node = "ReturnStmt") {
+            if (s.expr != false) {
+                var rt <- typeof_expr(s.expr);
+                if (current_fn[0] != "") {
+                    // The ret-type pre-pass fixes the raw-vs-cell
+                    // CLASS of every ret before emission; the per-emit
+                    // infer may still refine WITHIN the raw class
+                    // (e.g. "" -> a precise struct_lit) but never
+                    // cross the boundary callers already emitted for.
+                    var pr_cur <- find_fn(current_fn[0]);
+                    var pr_ok <- true;
+                    if (pr_cur != false) {
+                        if (pr_cur.ret_type.kind = "any" || rt.kind = "any") { pr_ok <- false; }
+                    }
+                    if (pr_ok) { set_fn_ret_type(current_fn[0], rt); }
+                }
+            }
+        }
+        // Push refinement: when a bare `push(arr, val)` appears, widen the
+        // array's element type to include `typeof(val)`. The most common
+        // shape we want to handle:
+        //   items <- [];           // typed [any]
+        //   push(items, "hello");  // refines to [str]
+        //   push(items, "world");  // stays [str]
+        // If a later push contributes a different type, types_join collapses
+        // to `any`, which is the correct fallback.
+        if (s.node = "CallExpr" && s.callee.node = "Identifier"
+                && s.callee.name = "push" && len(s.args) >= 2) {
+            var arr_arg <- s.args[0];
+            var val_arg <- s.args[1];
+            if (arr_arg.node = "Identifier") {
+                var cur_t <- get_var_type(arr_arg.name);
+                if (cur_t.kind = "array") {
+                    var val_t <- typeof_expr(val_arg);
+                    // A pushed value typed `any` keeps the array raw-tier:
+                    // narrowing onto `any` would create a tagged array
+                    // whose cells poison raw-tier readers in other scopes.
+                    // The value itself unwraps at the push edge like any
+                    // other any -> raw store.
+                    var val_was_any <- false;
+                    if (val_t.kind = "any") { val_was_any <- true; val_t <- T.mk_unann(); }
+                    // Treat current `any` as "unknown" (bottom) rather than
+                    // "could be anything" (top): narrow toward the pushed
+                    // type. Once we have a concrete element type, future
+                    // pushes use types_join which correctly collapses to any
+                    // if they conflict.
+                    var new_elem <- T.mk_any();
+                    if (cur_t.elem.kind = "") {
+                        new_elem <- val_t;
+                    } else {
+                        if (cur_t.elem.kind = "union") {
+                            // Pushing a member into a [union] array keeps the
+                            // union element type (the value is wrapped at codegen);
+                            // don't let types_join collapse it to `any`.
+                            new_elem <- cur_t.elem;
+                        } else {
+                            new_elem <- T.types_join(cur_t.elem, val_t);
+                            // Mixed pushes joining to `any` stay raw-tier
+                            // for the same reason — EXCEPT when the array
+                            // is DECLARED [any]: that is the tagged tier by
+                            // request, its elements wrap at the push edge,
+                            // and it never narrows.
+                            if (new_elem.kind = "any") {
+                                var d_el <- get_decl_type(arr_arg.name);
+                                var keep_any <- false;
+                                if (d_el.kind = "array") {
+                                    if (d_el.elem.kind = "any") { keep_any <- true; }
+                                }
+                                // A checked-any-locked decl (tier
+                                // key "any") is tagged tier too --
+                                // its [] birth is cells, its pushes
+                                // wrap. A "" demotion here would
+                                // launder the tier (rename_module's
+                                // top_names: the import door).
+                                if (d_el.kind = "any") { keep_any <- true; }
+                                // An any push teaches
+                                // nothing -- never demote on
+                                // its account. Concrete pushes
+                                // keep the refine ladder.
+                                if (val_was_any) { keep_any <- true; }
+                                if (!keep_any) { new_elem <- T.mk_unann(); }
+                            }
+                        }
+                    }
+                    set_var_type(arr_arg.name, T.mk_array(new_elem));
+                }
+            }
+        }
+        if (s.node = "Block") { infer_body(s.stmts); }
+        i <- i + 1;
+    }
+}
+
+// ═══════════════════════════════════════════
+//  TYPE CHECKER
+//  Compares user-written annotations against
+//  inferred types. Errors are accumulated and
+//  printed at the end; compilation aborts if any.
+// ═══════════════════════════════════════════
+
+// ═══════════════════════════════════════════
+//  SCOPE CHECKER
+//  Enforces block-scope semantics by rejecting identifier reads that
+//  refer to names not currently in scope. Mirrors the interpreter's
+//  Environment chain: `<-` walks up scopes to find an existing binding
+//  or declares in the current one; identifier reads must resolve to a
+//  binding in some enclosing scope (within the current function), an
+//  outer captured scope (across closure boundaries), a global, a
+//  top-level function name, or a builtin. Otherwise: scope error.
+// ═══════════════════════════════════════════
+
+// Names that always resolve regardless of scope: builtins, arena/arrow
+// runtime helpers, etc. Hard-coded list — the alternative would be
+// threading a registry, but builtins don't change often enough to warrant
+// the extra machinery.
+fn is_builtin_name(n: str): bool {
+    return n = "print" || n = "len" || n = "push" || n = "pop" || n = "keys"
+        || n = "read_file" || n = "file_exists" || n = "write_file" || n = "append_file" || n = "input"
+        || n = "char_at" || n = "char_code" || n = "from_char_code"
+        || n = "substring" || n = "str_len"
+        || n = "exec_cmd" || n = "args" || n = "exit" || n = "int" || n = "float"
+        || n = "true" || n = "false";
+}
+
+// Check if `name` is declared in any scope in the given stack. Each scope
+// is a flat list of declared name strings. We walk inner-to-outer.
+fn scope_stack_has(scopes, name: str): bool {
+    var i <- len(scopes) - 1;
+    while (i >= 0) {
+        var names <- scopes[i];
+        var j <- 0;
+        while (j < len(names)) {
+            if (names[j] = name) { return true; }
+            j <- j + 1;
+        }
+        i <- i - 1;
+    }
+    return false;
+}
+
+// Resolution lookup for an identifier read: search the local fn's scope
+// stack, then the captured outer scopes (one entry per enclosing fn), then
+// globals, then top-level function names, then builtins.
+fn scope_resolves(name: str, fn_scopes, captured, globals_set: [str], fn_names: [str]): bool {
+    if (scope_stack_has(fn_scopes, name)) { return true; }
+    // captured is a list-of-scope-stacks for enclosing closures
+    var ci <- 0;
+    while (ci < len(captured)) {
+        if (scope_stack_has(captured[ci], name)) { return true; }
+        ci <- ci + 1;
+    }
+    if (name_in(globals_set, name)) { return true; }
+    if (name_in(fn_names, name)) { return true; }
+    if (is_builtin_name(name)) { return true; }
+    return false;
+}
+
+// Resolution check for the LHS of a bare `<-` reassignment. Differs from
+// scope_resolves only by excluding builtins: shadowing a builtin requires
+// `var`, since builtins are intrinsics, not bindings. Everything else —
+// current-function scopes, captured outer-fn scopes, globals, top-level fn-names —
+// is a valid mutation target.
+fn scope_resolves_for_assign(name: str, fn_scopes, captured, globals_set: [str], fn_names: [str]): bool {
+    if (scope_stack_has(fn_scopes, name)) { return true; }
+    var ci <- 0;
+    while (ci < len(captured)) {
+        if (scope_stack_has(captured[ci], name)) { return true; }
+        ci <- ci + 1;
+    }
+    if (name_in(globals_set, name)) { return true; }
+    if (name_in(fn_names, name)) { return true; }
+    return false;
+}
+
+// Check whether `name` is already bound in the *innermost* scope of
+// fn_scopes — used to flag same-scope redeclarations (`var x; ... var x;`).
+// Shadowing across nested scopes is allowed and not flagged here.
+fn scope_innermost_has(fn_scopes, name: str): bool {
+    var inner <- fn_scopes[len(fn_scopes) - 1];
+    var j <- 0;
+    while (j < len(inner)) {
+        if (inner[j] = name) { return true; }
+        j <- j + 1;
+    }
+    return false;
+}
+
+// Declare `name` in the innermost scope of `fn_scopes` if not already
+// resolvable within the current function. (Doesn't cross closure boundary
+// — that's the function-root rule from the interpreter.)
+fn scope_declare(fn_scopes, name: str) {
+    if (scope_stack_has(fn_scopes, name)) { return false; }
+    push(fn_scopes[len(fn_scopes) - 1], name);
+    return false;
+}
+
+// Walk an expression checking that every Identifier resolves. Recurses
+// into nested expressions; for ArrowFn, walks into the closure body with
+// a fresh fn_scopes and the current fn_scopes appended to captured.
+fn scope_check_expr(e, fn_scopes, captured, globals_set: [str], fn_names: [str]) {
+    if (e.node = "MatchExpr") {
+        scope_check_expr(e.scrutinee, fn_scopes, captured, globals_set, fn_names);
+        var mxi <- 0;
+        while (mxi < len(e.arms)) {
+            push(fn_scopes, []);
+            if (!e.arms[mxi].wild) {
+                var bn <- match_bind_name(e.arms[mxi], e.scrutinee);
+                if (bn != "") { scope_declare(fn_scopes, bn); arm_destructure_scope_declare(fn_scopes, e.arms[mxi].ptype); }
+            }
+            scope_check_expr(e.arms[mxi].value, fn_scopes, captured, globals_set, fn_names);
+            pop(fn_scopes);
+            mxi <- mxi + 1;
+        }
+        return false;
+    }
+    if (e.node = "Identifier") {
+        if (!scope_resolves(e.name, fn_scopes, captured, globals_set, fn_names)) {
+            var ln <- 0;
+            var cl <- 0;
+            if (e.line != false) { ln <- e.line; }
+            if (e.col != false) { cl <- e.col; }
+            report_scope_error(ln, cl, "undefined variable '" + user_name(e.name) + "'");
+        }
+        return false;
+    }
+    if (e.node = "BinOp") {
+        scope_check_expr(e.left, fn_scopes, captured, globals_set, fn_names);
+        scope_check_expr(e.right, fn_scopes, captured, globals_set, fn_names);
+        return false;
+    }
+    if (e.node = "UnaryOp") {
+        scope_check_expr(e.operand, fn_scopes, captured, globals_set, fn_names);
+        return false;
+    }
+    if (e.node = "CallExpr") {
+        scope_check_expr(e.callee, fn_scopes, captured, globals_set, fn_names);
+        var j <- 0;
+        while (j < len(e.args)) {
+            scope_check_expr(e.args[j], fn_scopes, captured, globals_set, fn_names);
+            j <- j + 1;
+        }
+        return false;
+    }
+    if (e.node = "IndexExpr") {
+        scope_check_expr(e.obj, fn_scopes, captured, globals_set, fn_names);
+        scope_check_expr(e.index, fn_scopes, captured, globals_set, fn_names);
+        return false;
+    }
+    if (e.node = "DotExpr") {
+        // The base must resolve; .field is just a field name, no scope check.
+        scope_check_expr(e.obj, fn_scopes, captured, globals_set, fn_names);
+        return false;
+    }
+    if (e.node = "ArrayLit") {
+        var j <- 0;
+        while (j < len(e.elements)) {
+            scope_check_expr(e.elements[j], fn_scopes, captured, globals_set, fn_names);
+            j <- j + 1;
+        }
+        return false;
+    }
+    if (e.node = "StructLit") {
+        var j <- 0;
+        while (j < len(e.fields)) {
+            scope_check_expr(e.fields[j].val, fn_scopes, captured, globals_set, fn_names);
+            j <- j + 1;
+        }
+        return false;
+    }
+    if (e.node = "ArrowFn") {
+        // Step into the closure body. Reads in there can still see the
+        // outer fn's scopes (push current fn_scopes onto captured), but
+        // writes don't reach across — give the closure its own fn_scopes
+        // initialized with just its parameters.
+        var new_captured <- [];
+        var ci <- 0;
+        while (ci < len(captured)) { push(new_captured, captured[ci]); ci <- ci + 1; }
+        push(new_captured, fn_scopes);
+        var new_fn_scopes <- [[]];
+        var j <- 0;
+        while (j < len(e.params)) {
+            scope_declare(new_fn_scopes, e.params[j]);
+            j <- j + 1;
+        }
+        if (e.is_expr) {
+            // Expression body — single expression.
+            scope_check_expr(e.body, new_fn_scopes, new_captured, globals_set, fn_names);
+        } else {
+            // Block body — list of statements.
+            scope_check_stmts(e.body, new_fn_scopes, new_captured, globals_set, fn_names);
+        }
+        return false;
+    }
+    // Literals (NumberLit, StringLit, BoolLit) have no identifier reads.
+    return false;
+}
+
+fn scope_check_stmts(stmts, fn_scopes, captured, globals_set: [str], fn_names: [str]) {
+    var i <- 0;
+    while (i < len(stmts)) {
+        scope_check_stmt(stmts[i], fn_scopes, captured, globals_set, fn_names);
+        i <- i + 1;
+    }
+    return false;
+}
+
+fn scope_check_stmt(s, fn_scopes, captured, globals_set: [str], fn_names: [str]) {
+    if (s.node = "Assignment") {
+        // RHS evaluated before LHS is bound, so check expression first.
+        scope_check_expr(s.expr, fn_scopes, captured, globals_set, fn_names);
+        if (s.is_decl) {
+            // `var x <- expr;` — declaration. Same-scope redeclaration is
+            // a hard error; shadowing across nested scopes is fine and
+            // not flagged here. Top-level declarations land in the
+            // outermost scope of fn_scopes (which doubles as globals for
+            // the synthetic top-level frame).
+            if (scope_innermost_has(fn_scopes, s.name)) {
+                report_scope_error(s.line, s.col, "redeclaration of '" + user_name(s.name) + "' in the same scope");
+            } else {
+                push(fn_scopes[len(fn_scopes) - 1], s.name);
+            }
+        } else {
+            // Bare `x <- expr;` — reassignment. The name must resolve to
+            // a binding inside the current function or to a global. If it
+            // doesn't, this is the common typo-creates-new-binding bug;
+            // we want a hard error so the user reaches for `var`.
+            if (!scope_resolves_for_assign(s.name, fn_scopes, captured, globals_set, fn_names)) {
+                report_scope_error(s.line, s.col, "cannot reassign undeclared variable '" + user_name(s.name) + "' (did you mean: var " + user_name(s.name) + " <- ...?)");
+            }
+        }
+        return false;
+    }
+    if (s.node = "IndexAssign") {
+        scope_check_expr(s.obj, fn_scopes, captured, globals_set, fn_names);
+        scope_check_expr(s.index, fn_scopes, captured, globals_set, fn_names);
+        scope_check_expr(s.value, fn_scopes, captured, globals_set, fn_names);
+        return false;
+    }
+    if (s.node = "DotAssign") {
+        scope_check_expr(s.obj, fn_scopes, captured, globals_set, fn_names);
+        scope_check_expr(s.value, fn_scopes, captured, globals_set, fn_names);
+        return false;
+    }
+    if (s.node = "PrintStmt") {
+        scope_check_expr(s.expr, fn_scopes, captured, globals_set, fn_names);
+        return false;
+    }
+    if (s.node = "ReturnStmt") {
+        if (s.expr != false) {
+            scope_check_expr(s.expr, fn_scopes, captured, globals_set, fn_names);
+        }
+        return false;
+    }
+    if (s.node = "IfStmt") {
+        scope_check_expr(s.cond, fn_scopes, captured, globals_set, fn_names);
+        push(fn_scopes, []);
+        scope_check_stmts(s.then_body, fn_scopes, captured, globals_set, fn_names);
+        pop(fn_scopes);
+        push(fn_scopes, []);
+        scope_check_stmts(s.else_body, fn_scopes, captured, globals_set, fn_names);
+        pop(fn_scopes);
+        return false;
+    }
+    if (s.node = "MatchStmt") {
+        scope_check_expr(s.scrutinee, fn_scopes, captured, globals_set, fn_names);
+        var mi <- 0;
+        while (mi < len(s.arms)) {
+            push(fn_scopes, []);
+            if (!s.arms[mi].wild) {
+                var bn <- match_bind_name(s.arms[mi], s.scrutinee);
+                if (bn != "") { scope_declare(fn_scopes, bn); }
+            }
+            scope_check_stmts(s.arms[mi].body, fn_scopes, captured, globals_set, fn_names);
+            pop(fn_scopes);
+            mi <- mi + 1;
+        }
+        return false;
+    }
+    if (s.node = "WhileStmt") {
+        scope_check_expr(s.cond, fn_scopes, captured, globals_set, fn_names);
+        push(fn_scopes, []);
+        scope_check_stmts(s.body, fn_scopes, captured, globals_set, fn_names);
+        pop(fn_scopes);
+        return false;
+    }
+    if (s.node = "ForInStmt") {
+        scope_check_expr(s.iterable, fn_scopes, captured, globals_set, fn_names);
+        // Push body scope with loop variable already declared in it.
+        // Build the level like every sibling (empty, then push). The
+        // one-element literal [s.var_name] births a shape the native
+        // membership walk misreads (any-elem literal tier).
+        push(fn_scopes, []);
+        push(fn_scopes[len(fn_scopes) - 1], s.var_name);
+        scope_check_stmts(s.body, fn_scopes, captured, globals_set, fn_names);
+        pop(fn_scopes);
+        return false;
+    }
+    if (s.node = "FnDecl") {
+        // Nested fn declaration. Treat its body as a fresh fn boundary.
+        scope_check_fn(s, captured, globals_set, fn_names, fn_scopes);
+        scope_declare(fn_scopes, s.name);
+        return false;
+    }
+    if (s.node = "Block") {
+        push(fn_scopes, []);
+        scope_check_stmts(s.stmts, fn_scopes, captured, globals_set, fn_names);
+        pop(fn_scopes);
+        return false;
+    }
+    // Bare expression statement.
+    scope_check_expr(s, fn_scopes, captured, globals_set, fn_names);
+    return false;
+}
+
+// Check a single function declaration with its own fresh fn_scopes.
+fn scope_check_fn(fn_decl, outer_captured, globals_set: [str], fn_names: [str], outer_fn_scopes) {
+    var new_captured <- [];
+    if (outer_captured != false) {
+        var ci <- 0;
+        while (ci < len(outer_captured)) { push(new_captured, outer_captured[ci]); ci <- ci + 1; }
+    }
+    // Nested function declarations see their enclosing function's locals
+    // as captured (read-only across the fn boundary, just like closures).
+    if (outer_fn_scopes != false) { push(new_captured, outer_fn_scopes); }
+    var fn_scopes <- [[]];
+    var i <- 0;
+    while (i < len(fn_decl.params)) {
+        scope_declare(fn_scopes, fn_decl.params[i]);
+        i <- i + 1;
+    }
+    scope_check_stmts(fn_decl.body, fn_scopes, new_captured, globals_set, fn_names);
+    return false;
+}
+
+// Entry point: collect globals + top-level fn names, then check every
+// FnDecl. Top-level assignments and references are checked too so a
+// program that does `print(undeclared)` at top level fails cleanly.
+fn scope_check_program(stmts, srcs: [str]) {
+    // First pass: collect every top-level FnDecl name and every top-level
+    // *declared* (is_decl=true) Assignment target. Both are visible from
+    // any function body — order-of-appearance doesn't matter for reads, so
+    // we collect them all up front. A bare top-level `x <- ...` (is_decl
+    // false) is NOT added here; in strict mode that's a reassignment and
+    // must resolve to an existing global, otherwise it's a typo and we
+    // want to flag it.
+    var globals_set: [str] <- [];
+    var fn_names: [str] <- [];
+    var i <- 0;
+    while (i < len(stmts)) {
+        var s <- stmts[i];
+        if (s.node = "FnDecl") {
+            if (!name_in(fn_names, s.name)) { push(fn_names, s.name); }
+        }
+        if (s.node = "Assignment" && s.is_decl) {
+            if (!name_in(globals_set, s.name)) { push(globals_set, s.name); }
+        }
+        i <- i + 1;
+    }
+    // Second pass: check every FnDecl body, and check top-level non-FnDecl
+    // statements as a synthetic top frame. The top_scopes here is its own
+    // fresh list — kept distinct from globals_set so the same-scope
+    // redeclaration check on `var` only catches actual within-pass
+    // duplicates, not the globals already pre-collected above.
+    var top_scopes <- [[]];
+    i <- 0;
+    while (i < len(stmts)) {
+        src_filename[0] <- srcs[i];
+        var s <- stmts[i];
+        if (s.node = "FnDecl") {
+            scope_check_fn(s, false, globals_set, fn_names, false);
+        } else {
+            scope_check_stmt(s, top_scopes, [], globals_set, fn_names);
+        }
+        i <- i + 1;
+    }
+    return false;
+}
+
+// ── Return totality. A fn with value returns must
+// return on every path unless its return annotation includes none.
+// Statement-level walk; arrow-fn bodies (expression position) are out
+// of scope here and covered by the interp pre-pass. ──
+fn tot_ret_includes_none(rt): bool {
+    if (rt.kind = "union") {
+        var i <- 0;
+        while (i < len(rt.members)) {
+            if (rt.members[i].kind = "none") { return true; }
+            i <- i + 1;
+        }
+    }
+    return false;
+}
+fn tot_paths_return(body): bool {
+    var i <- 0;
+    while (i < len(body)) {
+        var s <- body[i];
+        if (s.node = "ReturnStmt") {
+            if (s.expr = false) { return false; }
+            return true;
+        }
+        if (s.node = "IfStmt") {
+            if (len(s.else_body) > 0 && tot_paths_return(s.then_body) && tot_paths_return(s.else_body)) { return true; }
+        }
+        if (s.node = "MatchStmt") {
+            var all_ret <- true;
+            var has_wild <- false;
+            var j <- 0;
+            while (j < len(s.arms)) {
+                if (s.arms[j].wild) { has_wild <- true; }
+                if (!tot_paths_return(s.arms[j].body)) { all_ret <- false; }
+                j <- j + 1;
+            }
+            if (all_ret && has_wild && len(s.arms) > 0) { return true; }
+        }
+        i <- i + 1;
+    }
+    return false;
+}
+fn tot_flags(body, has_val, has_bare): int {
+    var i <- 0;
+    while (i < len(body)) {
+        var s <- body[i];
+        if (s.node = "ReturnStmt") {
+            if (s.expr = false) { has_bare[0] <- true; }
+            else { has_val[0] <- true; }
+        }
+        if (s.node = "IfStmt") {
+            tot_flags(s.then_body, has_val, has_bare);
+            tot_flags(s.else_body, has_val, has_bare);
+        }
+        if (s.node = "WhileStmt") { tot_flags(s.body, has_val, has_bare); }
+        if (s.node = "ForInStmt") { tot_flags(s.body, has_val, has_bare); }
+        if (s.node = "MatchStmt") {
+            var j <- 0;
+            while (j < len(s.arms)) {
+                tot_flags(s.arms[j].body, has_val, has_bare);
+                j <- j + 1;
+            }
+        }
+        i <- i + 1;
+    }
+    return 0;
+}
+fn tot_check_fn(f): int {
+    var has_val <- [false];
+    var has_bare <- [false];
+    tot_flags(f.body, has_val, has_bare);
+    if (has_val[0] && !tot_ret_includes_none(f.ret_type_ann)) {
+        if (has_bare[0] || !tot_paths_return(f.body)) {
+            report_error(f.line, f.col, "'" + user_name(f.name) + "' returns a value on some paths but none on others; annotate ': T | none' or return on every path");
+        }
+    }
+    return 0;
+}
+
+fn check_body(stmts) {
+    var i <- 0;
+    while (i < len(stmts)) {
+        check_stmt(stmts[i]);
+        i <- i + 1;
+    }
+}
+
+// A bool member is fully covered once BOTH literals `true` and `false` have
+// appeared — bool has exactly two inhabitants, so the pair is total. Every
+// other member is covered only by a type arm or `_` (literals merely refine).
+fn match_eff_covered(covered: [bool], ms, i: int, seen_lits: [str]): bool {
+    if (covered[i]) { return true; }
+    if (ms[i].kind = "bool" && name_in(seen_lits, "bool:true") && name_in(seen_lits, "bool:false")) { return true; }
+    return false;
+}
+// Every element of an array-of-union literal must be a member of the
+// union, or a union value whose members all are; it is stored as that
+// union's value at construction (see ir_emit_stmt).
+fn check_array_union_elements(ln, col, ut, lit) {
+    var i <- 0;
+    while (i < len(lit.elements)) {
+        var et <- typeof_expr(lit.elements[i]);
+        if (et.kind = "union") {
+            if (!T.types_compat(ut, et)) {
+                report_error(ln, col, "array element " + T.type_str(et) + " does not fit " + T.type_str(ut));
+            }
+        } else {
+            if (et.kind != "any" && union_member_index(ut, et) = -1) {
+                report_error(ln, col, T.type_str(et) + " is not a member of " + T.type_str(ut));
+            }
+        }
+        i <- i + 1;
+    }
+}
+// Is `actual`/`src` an acceptable source for an array-of-union target whose
+// element union is `ut`? Either an exactly-matching [union] array (same handle,
+// already-wrapped cells, so reference semantics are preserved) or an empty array
+// literal (nothing to wrap). No implicit element-wise widening.
+fn array_union_src_ok(ut, actual, src): bool {
+    if (actual.kind = "array" && T.type_eq(actual.elem, ut)) { return true; }
+    if (src.node = "ArrayLit") { if (len(src.elements) = 0) { return true; } }
+    return false;
+}
+// Declaration-anchored static type of a store-target base expression. For
+// identifiers, the declaration type wins over the narrowed/joined tracked
+// type: an explicitly declared `[any]` array must stay an unchecked escape
+// hatch even after push-refinement narrows what var_types reports.
+// Everything else falls back to typeof_expr, which derives from
+// declarations and annotations anyway.
+// Field-name membership on a struct type's field list. Distinct from
+// struct_field_type's none sentinel: a field can legitimately carry type
+// `none` (raw-tier params and empty-literal arrays flow into struct
+// fields), so "typed none" no longer implies "absent".
+fn struct_has_field(fields, fname: str): bool {
+    var i <- 0;
+    while (i < len(fields)) {
+        if (fields[i].name = fname) { return true; }
+        i <- i + 1;
+    }
+    return false;
+}
+
+fn declared_base_type(e) {
+    if (e.node = "Identifier") {
+        var dt <- get_decl_type(e.name);
+        if (dt.kind != "") { return dt; }
+    }
+    return typeof_expr(e);
+}
+
+// An EMPTY array literal adopts the expected
+// array type at annotated edges - it is trivially every element tier.
+fn empty_arr_lit(e): bool {
+    if (e.node = "ArrayLit") {
+        if (len(e.elements) = 0) { return true; }
+    }
+    return false;
+}
+fn check_arrow_return(rexpr, rann, ln: int, cl: int) {
+    if (rann.kind = "none" || rann.kind = "any") { return 0; }
+    var actual <- typeof_expr(rexpr);
+    if (rann.kind = "array" && rann.elem.kind = "union") {
+        if (!array_union_src_ok(rann.elem, actual, rexpr)) {
+            report_error(ln, cl, "return type mismatch in arrow fn: declared " + T.type_str(rann) + " but returning " + T.type_str(actual) + " (an array-of-union requires an exactly matching [union] value or an empty array literal)");
+        }
+        return 0;
+    }
+    var radopt <- (rann.kind = "array" && empty_arr_lit(rexpr));
+    if (!radopt && !T.types_compat(rann, actual)) {
+        report_error(ln, cl, "return type mismatch in arrow fn: declared " + T.type_str(rann) + " but returning " + T.type_str(actual));
+    }
+    return 0;
+}
+fn check_stmt(s) {
+    if (s.node = "SourceFile") { src_filename[0] <- s.path; }
+    if (s.node = "Assignment") {
+        if (s.type_ann.kind != "") {
+            if (s.type_ann.kind = "array" && s.type_ann.elem.kind = "union") {
+                // Array-of-union slot. A literal RHS wraps its elements into the
+                // union at construction; a non-literal RHS must already be an
+                // exactly-matching [union] array — no implicit element
+                // widening, which would silently copy and break reference
+                // semantics. An empty literal trivially satisfies either path.
+                if (s.expr.node = "ArrayLit") {
+                    check_array_union_elements(s.line, s.col, s.type_ann.elem, s.expr);
+                } else {
+                    var aactual <- typeof_expr(s.expr);
+                    if (!array_union_src_ok(s.type_ann.elem, aactual, s.expr)) {
+                        report_error(s.line, s.col, "type mismatch: '" + user_name(s.name) + "' annotated as " + T.type_str(s.type_ann) + " but assigned " + T.type_str(aactual) + " (an array-of-union slot requires an exactly matching [union] source)");
+                    }
+                }
+            } else {
+                var actual <- typeof_expr(s.expr);
+                var adopt <- (s.type_ann.kind = "array" && empty_arr_lit(s.expr));
+                if (!adopt && !T.types_compat(s.type_ann, actual)) {
+                    report_error(s.line, s.col, "type mismatch: '" + user_name(s.name) + "' annotated as " + T.type_str(s.type_ann) + " but assigned " + T.type_str(actual));
+                }
+            }
+        }
+        if (s.type_ann.kind = "") {
+            // Bare reassignment to an array-of-union variable: the variable keeps
+            // its declared [union] type (see infer_body), so guard the new value
+            // exactly like a declaration. A literal wraps and member-checks its
+            // elements; any other source must be an exactly-matching [union] array
+            // — no implicit element widening, which would store raw cells.
+            var lvt <- get_var_type(s.name);
+            if (lvt.kind = "array" && lvt.elem.kind = "union") {
+                if (s.expr.node = "ArrayLit") {
+                    check_array_union_elements(s.line, s.col, lvt.elem, s.expr);
+                } else {
+                    var rsa <- typeof_expr(s.expr);
+                    if (!array_union_src_ok(lvt.elem, rsa, s.expr)) {
+                        report_error(s.line, s.col, "cannot reassign '" + user_name(s.name) + "' (declared " + T.type_str(lvt) + ") from " + T.type_str(rsa) + " (an array-of-union requires an exactly matching [union] source)");
+                    }
+                }
+            } else if (T.union_in_container(lvt)) {
+                // A struct-with-union-field (or nested container) keeps its declared
+                // type on reassignment; validate the new value against it just like a
+                // declaration. A struct/array literal has its union members wrapped at
+                // construction; types_compat enforces that each value is a real member.
+                var rsv <- typeof_expr(s.expr);
+                if (!T.types_compat(lvt, rsv)) {
+                    report_error(s.line, s.col, "type mismatch: '" + user_name(s.name) + "' (declared " + T.type_str(lvt) + ") reassigned " + T.type_str(rsv));
+                }
+            }
+        }
+        check_expr(s.expr);
+    }
+    if (s.node = "CallExpr") {
+        // Bare call statement: route it through check_expr so its args
+        // are checked against param annotations like expression calls.
+        if (s.callee.node = "Identifier") { check_expr(s); }
+    }
+    if (s.node = "PrintStmt") { check_expr(s.expr); }
+    if (s.node = "ReturnStmt") {
+        if (s.expr != false) {
+            if (current_fn[0] != "") {
+                var afi <- find_fn(current_fn[0]);
+                if (afi != false) { adopt_arrow(s.expr, afi.ret_type_ann); }
+            }
+            check_expr(s.expr);
+            if (current_fn[0] != "") {
+                var fi <- find_fn(current_fn[0]);
+                if (fi != false) {
+                    if (fi.ret_type_ann.kind != "") {
+                        var actual <- typeof_expr(s.expr);
+                        if (fi.ret_type_ann.kind = "array" && fi.ret_type_ann.elem.kind = "union") {
+                            if (!array_union_src_ok(fi.ret_type_ann.elem, actual, s.expr)) {
+                                report_error(s.line, s.col, "return type mismatch in '" + user_name(current_fn[0]) + "': declared " + T.type_str(fi.ret_type_ann) + " but returning " + T.type_str(actual) + " (an array-of-union requires an exactly matching [union] value or an empty array literal)");
+                            }
+                        } else {
+                            var radopt <- (fi.ret_type_ann.kind = "array" && empty_arr_lit(s.expr));
+                            if (!radopt && !T.types_compat(fi.ret_type_ann, actual)) {
+                                report_error(s.line, s.col, "return type mismatch in '" + user_name(current_fn[0]) + "': declared " + T.type_str(fi.ret_type_ann) + " but returning " + T.type_str(actual));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (s.node = "IfStmt") {
+        check_expr(s.cond);
+        check_bool(s.cond, "'if' condition", s.line, s.col);
+        check_body(s.then_body);
+        check_body(s.else_body);
+    }
+    if (s.node = "MatchStmt") {
+        check_expr(s.scrutinee);
+        var ut <- typeof_expr(s.scrutinee);
+        if (ut.kind != "union" && ut.kind != "any") {
+            report_error(s.line, s.col, "match requires a union value, got " + T.type_str(ut));
+        } else {
+            if (ut.kind = "any") { check_match_arms_any(s.line, s.col, s.scrutinee, s.arms); }
+            else { check_match_coverage(s.line, s.col, s.scrutinee, ut, s.arms); }
+            var mi <- 0;
+            while (mi < len(s.arms)) {
+                if (s.arms[mi].wild) {
+                    check_body(s.arms[mi].body);
+                } else {
+                    var pt <- s.arms[mi].ptype;
+                    var bn <- match_bind_name(s.arms[mi], s.scrutinee);
+                    if (bn != "") {
+                        var saved <- get_var_type(bn);
+                        set_var_type(bn, pt);
+                        check_body(s.arms[mi].body);
+                        set_var_type(bn, saved);
+                    } else {
+                        check_body(s.arms[mi].body);
+                    }
+                }
+                mi <- mi + 1;
+            }
+        }
+    }
+    if (s.node = "WhileStmt") {
+        check_expr(s.cond);
+        check_bool(s.cond, "'while' condition", s.line, s.col);
+        check_body(s.body);
+    }
+    if (s.node = "ForInStmt") {
+        check_expr(s.iterable);
+        check_no_union(s.iterable, "as the iterable of a 'for'");
+        check_target(s.iterable, s.line, s.col, "'for' iterable", "str or array", "str", "array");
+        check_body(s.body);
+    }
+    if (s.node = "Block") { check_body(s.stmts); }
+    if (s.node = "IndexAssign") {
+        check_expr(s.obj);
+        check_expr(s.index);
+        check_expr(s.value);
+        check_index(s.obj, s.index);
+        check_no_union(s.obj, "as the target of an element store");
+        check_target(s.obj, expr_pos_line(s.obj), expr_pos_col(s.obj), "target of an element store", "array", "array", "array");
+        // An element store must fit the array's declared element type
+        // (declaration-anchored). `any`/`none` element types are the
+        // unchecked escape hatch; a union element type accepts exactly its
+        // members, mirroring the push rule.
+        var ibt <- declared_base_type(s.obj);
+        if (ibt.kind = "array") {
+            var ivt <- typeof_expr(s.value);
+            if (ibt.elem.kind = "union") {
+                if (ivt.kind != "union") {
+                    if (ivt.kind != "any" && union_member_index(ibt.elem, ivt) = -1) {
+                        report_error(expr_pos_line(s.obj), expr_pos_col(s.obj), T.type_str(ivt) + " is not a member of the array element type " + T.type_str(ibt.elem));
+                    }
+                } else if (!T.types_compat(ibt.elem, ivt)) {
+                    report_error(expr_pos_line(s.obj), expr_pos_col(s.obj), "type mismatch: array element is " + T.type_str(ibt.elem) + " but assigned " + T.type_str(ivt));
+                }
+            } else if (ibt.elem.kind != "any" && ibt.elem.kind != "") {
+                if (!T.types_compat(ibt.elem, ivt)) {
+                    report_error(expr_pos_line(s.obj), expr_pos_col(s.obj), "type mismatch: array element is " + T.type_str(ibt.elem) + " but assigned " + T.type_str(ivt));
+                }
+            }
+        }
+    }
+    if (s.node = "DotAssign") {
+        check_expr(s.obj);
+        check_expr(s.value);
+        check_no_union(s.obj, "as the target of a field store");
+        check_target(s.obj, expr_pos_line(s.obj), expr_pos_col(s.obj), "target of a field store", "struct", "struct_lit", "struct");
+        // The field must exist on the base's declared struct type (a miss
+        // segfaults natively via the runtime name-search), and the stored
+        // value must fit its declared type. Declaration-anchored on the
+        // base; `any`-typed fields are the unchecked escape hatch, and
+        // union-typed fields pass through types_compat's member acceptance
+        // and are wrapped at codegen.
+        var dot <- declared_base_type(s.obj);
+        if (dot.kind = "struct_lit") {
+            var fft <- T.struct_field_type(dot.fields, s.field);
+            if (!struct_has_field(dot.fields, s.field)) {
+                report_error(expr_pos_line(s.obj), expr_pos_col(s.obj), "unknown field '" + s.field + "' on " + T.type_str(dot));
+            } else if (fft.kind != "any" && fft.kind != "") {
+                var dval <- typeof_expr(s.value);
+                if (!T.types_compat(fft, dval)) {
+                    report_error(expr_pos_line(s.obj), expr_pos_col(s.obj), "type mismatch: field '" + s.field + "' is " + T.type_str(fft) + " but assigned " + T.type_str(dval));
+                }
+            }
+        }
+    }
+}
+
+fn expr_pos_line(e): int {
+    if (e.node = "Identifier") { return e.line; }
+    if (e.node = "NoneLit") { return e.line; }
+    if (e.node = "CallExpr") { return e.line; }
+    if (e.node = "IndexExpr") { return expr_pos_line(e.obj); }
+    if (e.node = "DotExpr") { return expr_pos_line(e.obj); }
+    return 0;
+}
+fn expr_pos_col(e): int {
+    if (e.node = "Identifier") { return e.col; }
+    if (e.node = "NoneLit") { return e.col; }
+    if (e.node = "CallExpr") { return e.col; }
+    if (e.node = "IndexExpr") { return expr_pos_col(e.obj); }
+    if (e.node = "DotExpr") { return expr_pos_col(e.obj); }
+    return 0;
+}
+// Reject using a union value where a single concrete type is required. A union
+// may only be stored, passed to a union parameter, returned from a union-typed
+// function, or printed; anything else must narrow it first with a match.
+fn check_no_union(e, what: str) {
+    var t <- typeof_expr(e);
+    if (t.kind = "union") {
+        report_error(expr_pos_line(e), expr_pos_col(e), "cannot use union value of type " + T.type_str(t) + " " + what + "; narrow it to a single type first");
+    }
+}
+// The checks below report on known concrete types only: an any value is
+// checked when the program runs, a value of unknown type is not checked.
+fn type_known(t): bool { return t.kind != "" && t.kind != "any"; }
+
+fn check_bool(e, what: str, ln: int, cl: int) {
+    var t <- typeof_expr(e);
+    if (type_known(t) && t.kind != "bool") {
+        report_error(ln, cl, what + " expected bool but got " + T.type_str(t));
+    }
+}
+// A union operand is reported by check_no_union.
+fn check_bool_operand(e, what: str, ln: int, cl: int) {
+    if (typeof_expr(e).kind != "union") { check_bool(e, what, ln, cl); }
+}
+
+fn check_index(obj, index) {
+    var it <- typeof_expr(index);
+    if (type_known(it) && it.kind != "int" && it.kind != "union") {
+        report_error(expr_pos_line(obj), expr_pos_col(obj), "index expected int but got " + T.type_str(it));
+    }
+}
+
+// A value of a known type takes only the operations its type has: a field
+// on a struct, an element on a str or an array, a call on a fn. A union
+// is reported by check_no_union.
+fn check_target(e, ln: int, cl: int, what: str, wants: str, kind1: str, kind2: str) {
+    var t <- typeof_expr(e);
+    if (type_known(t) && t.kind != "union" && t.kind != kind1 && t.kind != kind2) {
+        report_error(ln, cl, what + " expected " + wants + " but got " + T.type_str(t));
+    }
+}
+
+fn is_arith_op(op: str): bool { return op = "+" || op = "-" || op = "*" || op = "/" || op = "%"; }
+fn arith_operand_ok(t, op: str): bool {
+    if (!type_known(t) || t.kind = "int") { return true; }
+    return t.kind = "float" && op != "%";
+}
+fn is_number_or_bool(t): bool { return t.kind = "int" || t.kind = "float" || t.kind = "bool"; }
+
+// int, float and bool never stand in for each other: arithmetic takes two
+// ints or two floats ('%' two ints), '&&' and '||' take bools, and no
+// operator has two different ones of the three on its sides. Unions and
+// none are reported by the caller; '+' on a str or an array concatenates.
+fn check_operand_types(e, lt, rt) {
+    var op: str <- e.op;
+    if (op = "&&" || op = "||") {
+        check_bool_operand(e.left, "left operand of '" + op + "'", e.line, e.col);
+        check_bool_operand(e.right, "right operand of '" + op + "'", e.line, e.col);
+        return 0;
+    }
+    if (lt.kind = "union" || rt.kind = "union" || lt.kind = "none" || rt.kind = "none") { return 0; }
+    if (is_arith_op(op)) {
+        if (op = "+" && (lt.kind = "str" || rt.kind = "str" || lt.kind = "array" || rt.kind = "array")) { return 0; }
+        var wants <- "int or float operands";
+        if (op = "%") { wants <- "int operands"; }
+        var bad <- lt;
+        if (arith_operand_ok(lt, op)) { bad <- rt; }
+        if (!arith_operand_ok(bad, op)) {
+            report_error(e.line, e.col, "'" + op + "' expected " + wants + " but got " + T.type_str(bad));
+            return 0;
+        }
+    }
+    if (is_number_or_bool(lt) && is_number_or_bool(rt) && lt.kind != rt.kind) {
+        var hint <- "";
+        if (lt.kind != "bool" && rt.kind != "bool") { hint <- "; convert one side with int() or float()"; }
+        report_error(e.line, e.col, "'" + op + "' expected operands of the same type but got " + lt.kind + " and " + rt.kind + hint);
+    }
+    return 0;
+}
+
+// Builtin parameter kinds, one letter each: s str, i int, f float, x str or
+// array, a array, t struct, ? unchecked; lo..hi is the accepted argument count.
+fn builtin_sig(nm: str) {
+    if (nm = "str_len") { return {sig: "s", lo: 1, hi: 1}; }
+    if (nm = "char_code") { return {sig: "s", lo: 1, hi: 1}; }
+    if (nm = "char_at") { return {sig: "si", lo: 2, hi: 2}; }
+    if (nm = "from_char_code") { return {sig: "i", lo: 1, hi: 1}; }
+    if (nm = "substring") { return {sig: "sii", lo: 3, hi: 3}; }
+    if (nm = "read_file") { return {sig: "s", lo: 1, hi: 1}; }
+    if (nm = "file_exists") { return {sig: "s", lo: 1, hi: 1}; }
+    if (nm = "write_file") { return {sig: "ss", lo: 2, hi: 2}; }
+    if (nm = "append_file") { return {sig: "ss", lo: 2, hi: 2}; }
+    if (nm = "exec_cmd") { return {sig: "s", lo: 1, hi: 1}; }
+    if (nm = "input") { return {sig: "s", lo: 0, hi: 1}; }
+    if (nm = "args") { return {sig: "i", lo: 0, hi: 1}; }
+    if (nm = "exit") { return {sig: "i", lo: 1, hi: 1}; }
+    if (nm = "int") { return {sig: "f", lo: 1, hi: 1}; }
+    if (nm = "float") { return {sig: "i", lo: 1, hi: 1}; }
+    if (nm = "len") { return {sig: "x", lo: 1, hi: 1}; }
+    if (nm = "push") { return {sig: "a?", lo: 2, hi: 2}; }
+    if (nm = "pop") { return {sig: "a", lo: 1, hi: 1}; }
+    if (nm = "keys") { return {sig: "t", lo: 1, hi: 1}; }
+    return false;
+}
+
+fn builtin_arg_ok(p: str, actual): bool {
+    if (actual.kind = "" || actual.kind = "any" || actual.kind = "union" || p = "?") { return true; }
+    if (p = "s") { return T.types_compat(T.mk_str(), actual); }
+    if (p = "i") { return T.types_compat(T.mk_int(), actual); }
+    if (p = "f") { return T.types_compat(T.mk_float(), actual); }
+    if (p = "x") { return actual.kind = "str" || actual.kind = "array"; }
+    if (p = "a") { return actual.kind = "array"; }
+    if (p = "t") { return actual.kind = "struct" || actual.kind = "struct_lit"; }
+    return true;
+}
+
+fn builtin_param_str(p: str): str {
+    if (p = "s") { return "str"; }
+    if (p = "i") { return "int"; }
+    if (p = "f") { return "float"; }
+    if (p = "x") { return "str or array"; }
+    if (p = "a") { return "array"; }
+    if (p = "t") { return "struct"; }
+    return "any";
+}
+
+fn arity_str(lo: int, hi: int): str {
+    if (lo = hi) {
+        if (lo = 1) { return "1 argument"; }
+        return "" + lo + " arguments";
+    }
+    return "" + lo + " or " + hi + " arguments";
+}
+
+// Type-parameter bindings for a call to a generic fn, from the argument
+// types; a parameter bound two ways is reported once.
+fn generic_call_binds(e, fi) {
+    var binds <- [];
+    var i <- 0;
+    while (i < len(e.args) && i < len(fi.gsig.params)) {
+        var conflict <- T.tp_bind(fi.gsig.params[i], typeof_expr(e.args[i]), binds);
+        if (conflict != "") {
+            var prev <- T.tp_subst({kind: "tparam", name: conflict}, binds);
+            report_error(e.line, e.col, "call to '" + user_name(e.callee.name) + "': type parameter '" + conflict + "' bound to " + T.type_str(prev) + " and " + T.type_str(typeof_expr(e.args[i])));
+        }
+        i <- i + 1;
+    }
+    return binds;
+}
+
+fn generic_call_binds_quiet(e, fi) {
+    var binds <- [];
+    var i <- 0;
+    while (i < len(e.args) && i < len(fi.gsig.params)) {
+        T.tp_bind(fi.gsig.params[i], typeof_expr(e.args[i]), binds);
+        i <- i + 1;
+    }
+    return binds;
+}
+
+fn check_expr(e) {
+    if (e.node = "MatchExpr") {
+        check_expr(e.scrutinee);
+        var mut <- typeof_expr(e.scrutinee);
+        if (mut.kind != "union" && mut.kind != "any") {
+            report_error(e.line, e.col, "match requires a union value, got " + T.type_str(mut));
+        } else {
+            if (mut.kind = "any") { check_match_arms_any(e.line, e.col, e.scrutinee, e.arms); }
+            else { check_match_coverage(e.line, e.col, e.scrutinee, mut, e.arms); }
+            var mxi <- 0;
+            while (mxi < len(e.arms)) {
+                var marm <- e.arms[mxi];
+                var mbn <- "";
+                if (!marm.wild) { mbn <- match_bind_name(marm, e.scrutinee); }
+                var msaved <- T.mk_unann();
+                var mfsv <- [];
+                if (mbn != "") { msaved <- get_var_type(mbn); set_var_type(mbn, marm.ptype); mfsv <- arm_destructure_set_types(marm.ptype); }
+                check_expr(marm.value);
+                var mavt <- typeof_expr(marm.value);
+                if (mavt.kind = "union") {
+                    report_error(e.line, e.col, "match-expression arm cannot itself yield a union (" + T.type_str(mavt) + "); narrow it to a single type");
+                }
+                if (mbn != "") { arm_destructure_restore_types(mfsv); set_var_type(mbn, msaved); }
+                mxi <- mxi + 1;
+            }
+        }
+    }
+    if (e.node = "BinOp") {
+        var bl_t <- typeof_expr(e.left);
+        var br_t <- typeof_expr(e.right);
+        // `= none` / `!= none` is the one legal union
+        // BinOp - the nullability probe. The union side of exactly that
+        // shape skips the union rejection; everything else narrows first.
+        var bl_skip <- false;
+        var br_skip <- false;
+        if (e.op = "=" || e.op = "!=") {
+            if (br_t.kind = "none") { bl_skip <- true; }
+            if (bl_t.kind = "none") { br_skip <- true; }
+        }
+        if (!bl_skip) { check_no_union(e.left, "in arithmetic or comparison"); }
+        if (!br_skip) { check_no_union(e.right, "in arithmetic or comparison"); }
+        // none supports = and != (and renders "none" in str
+        // concatenation); arithmetic and ordered comparison reject it.
+        if (bl_t.kind = "none" || br_t.kind = "none") {
+            var bn_bad <- false;
+            if (e.op = "<" || e.op = ">" || e.op = "<=" || e.op = ">=") { bn_bad <- true; }
+            if (e.op = "-" || e.op = "*" || e.op = "/" || e.op = "%") { bn_bad <- true; }
+            if (e.op = "+" && bl_t.kind != "str" && br_t.kind != "str") { bn_bad <- true; }
+            if (bn_bad) {
+                var bn_e <- e.left;
+                if (br_t.kind = "none") { bn_e <- e.right; }
+                report_error(expr_pos_line(bn_e), expr_pos_col(bn_e), "none cannot be used with '" + e.op + "'; only = and != test none");
+            }
+        }
+        check_operand_types(e, bl_t, br_t);
+        check_expr(e.left);
+        check_expr(e.right);
+    }
+    if (e.node = "UnaryOp") {
+        check_no_union(e.operand, "in a unary operation");
+        if (e.op = "!") { check_bool_operand(e.operand, "operand of '!'", e.line, e.col); }
+        var uo_t <- typeof_expr(e.operand);
+        if (e.op = "-" && type_known(uo_t) && uo_t.kind != "int" && uo_t.kind != "float" && uo_t.kind != "union") {
+            report_error(e.line, e.col, "operand of '-' expected int or float but got " + T.type_str(uo_t));
+        }
+        check_expr(e.operand);
+    }
+    if (e.node = "CallExpr") {
+        if (e.callee.node = "Identifier" && e.callee.name = "push" && len(e.args) >= 2) {
+            var pat0 <- typeof_expr(e.args[0]);
+            if (pat0.kind = "array" && pat0.elem.kind = "union") {
+                var pvt <- typeof_expr(e.args[1]);
+                if (pvt.kind != "union") {
+                    if (pvt.kind != "any" && union_member_index(pat0.elem, pvt) = -1) {
+                        report_error(e.line, e.col, T.type_str(pvt) + " is not a member of the array element type " + T.type_str(pat0.elem));
+                    }
+                } else if (!T.types_compat(pat0.elem, pvt)) {
+                    report_error(e.line, e.col, "type mismatch: pushed " + T.type_str(pvt) + " to array of " + T.type_str(pat0.elem));
+                }
+            }
+            // Conformance for concrete element types: the pushed value must
+            // fit the array's declared element type. Declaration-anchored so
+            // an explicit `[any]` (and the empty-literal `[any]`) stays an
+            // unchecked escape hatch even after push-refinement narrows the
+            // tracked type; union elements are handled by the member check
+            // above.
+            var pdb <- declared_base_type(e.args[0]);
+            if (pdb.kind = "array" && pdb.elem.kind != "union" && pdb.elem.kind != "any" && pdb.elem.kind != "") {
+                var pvd <- typeof_expr(e.args[1]);
+                if (!T.types_compat(pdb.elem, pvd)) {
+                    report_error(e.line, e.col, "type mismatch: pushed " + T.type_str(pvd) + " to array of " + T.type_str(pdb.elem));
+                }
+            }
+        }
+        if (e.callee.node = "Identifier") {
+            var fi: any <- false;
+            var cvt <- get_var_type(e.callee.name);
+            if (T.fn_has_sig(cvt)) { fi <- fn_type_entry(e.callee.name, cvt); }
+            if (fi = false) { fi <- find_fn(e.callee.name); }
+            if (fi != false) {
+                var fpc: int <- fi.param_count;
+                if (len(e.args) != fpc) {
+                    report_error(e.line, e.col, "call to '" + user_name(e.callee.name) + "': expected " + arity_str(fpc, fpc) + " but got " + len(e.args));
+                }
+                var gann <- fi.param_types_ann;
+                if (fi.gsig != false) {
+                    var gb <- generic_call_binds(e, fi);
+                    var gsp <- [];
+                    var gi <- 0;
+                    while (gi < len(fi.gsig.params)) {
+                        push(gsp, T.tp_subst(fi.gsig.params[gi], gb));
+                        gi <- gi + 1;
+                    }
+                    gann <- gsp;
+                }
+                var j <- 0;
+                while (j < len(e.args)) {
+                    if (j < fi.param_count) {
+                        var ann <- gann[j];
+                        // Only check args against EXPLICIT annotations
+                        if (ann.kind != "") {
+                            adopt_arrow(e.args[j], ann);
+                            var actual <- typeof_expr(e.args[j]);
+                            if (ann.kind = "array" && ann.elem.kind = "union") {
+                                if (!array_union_src_ok(ann.elem, actual, e.args[j])) {
+                                    report_error(e.line, e.col, "call to '" + user_name(e.callee.name) + "': argument " + (j + 1) + " expected " + T.type_str(ann) + " but got " + T.type_str(actual) + " (an array-of-union requires an exactly matching [union] argument or an empty array literal)");
+                                }
+                            } else {
+                                var aadopt <- (ann.kind = "array" && empty_arr_lit(e.args[j]));
+                                if (!aadopt && !T.types_compat(ann, actual)) {
+                                    report_error(e.line, e.col, "call to '" + user_name(e.callee.name) + "': argument " + (j + 1) + " expected " + T.type_str(ann) + " but got " + T.type_str(actual));
+                                }
+                            }
+                        }
+                    }
+                    j <- j + 1;
+                }
+            } else {
+                // No resolved user/arrow fn: this is a builtin call. A builtin
+                // takes a union value only where it takes any value (the
+                // value of a push).
+                var bs <- builtin_sig(e.callee.name);
+                if (bs != false) {
+                    var blo: int <- bs.lo;
+                    var bhi: int <- bs.hi;
+                    var bsig: str <- bs.sig;
+                    var bn <- len(e.args);
+                    if (bn < blo || bn > bhi) {
+                        report_error(e.line, e.col, "call to '" + user_name(e.callee.name) + "': expected " + arity_str(blo, bhi) + " but got " + bn);
+                    }
+                    var bj <- 0;
+                    while (bj < bn && bj < str_len(bsig)) {
+                        var bp <- char_at(bsig, bj);
+                        var bact <- typeof_expr(e.args[bj]);
+                        if (!builtin_arg_ok(bp, bact)) {
+                            report_error(e.line, e.col, "call to '" + user_name(e.callee.name) + "': argument " + (bj + 1) + " expected " + builtin_param_str(bp) + " but got " + T.type_str(bact));
+                        }
+                        bj <- bj + 1;
+                    }
+                }
+                if (bs = false && cvt.kind = "union") { check_no_union(e.callee, "as the target of a call"); }
+                if (bs = false && type_known(cvt) && cvt.kind != "union" && cvt.kind != "fn") {
+                    report_error(e.line, e.col, "call to '" + user_name(e.callee.name) + "': expected fn but got " + T.type_str(cvt));
+                }
+                var jb <- 0;
+                while (jb < len(e.args)) {
+                    var takes_any <- false;
+                    if (bs != false) {
+                        var psig: str <- bs.sig;
+                        if (jb < str_len(psig)) { takes_any <- char_at(psig, jb) = "?"; }
+                    }
+                    if (!takes_any) {
+                        check_no_union(e.args[jb], "as an argument to '" + user_name(e.callee.name) + "'");
+                    }
+                    jb <- jb + 1;
+                }
+            }
+        } else {
+            check_no_union(e.callee, "as the target of a call");
+            check_target(e.callee, e.line, e.col, "callee", "fn", "fn", "fn");
+            check_expr(e.callee);
+        }
+        var j <- 0;
+        while (j < len(e.args)) { check_expr(e.args[j]); j <- j + 1; }
+    }
+    if (e.node = "ArrayLit") {
+        var j <- 0;
+        while (j < len(e.elements)) { check_expr(e.elements[j]); j <- j + 1; }
+    }
+    if (e.node = "IndexExpr") {
+        check_no_union(e.obj, "as the target of an index");
+        check_no_union(e.index, "as an index");
+        check_index(e.obj, e.index);
+        check_target(e.obj, expr_pos_line(e.obj), expr_pos_col(e.obj), "target of an index", "str or array", "str", "array");
+        check_expr(e.obj);
+        check_expr(e.index);
+    }
+    if (e.node = "DotExpr") {
+        check_no_union(e.obj, "as the target of a field access");
+        check_target(e.obj, expr_pos_line(e.obj), expr_pos_col(e.obj), "target of a field access", "struct", "struct_lit", "struct");
+        check_expr(e.obj);
+        // Reading a field the base's declared struct type doesn't have is
+        // an error: natively the runtime name-search misses and the load
+        // reads garbage. The declared type is the interface, so a field
+        // hidden by width subtyping is inaccessible even when dynamically
+        // present; `any`-typed bases stay unchecked.
+        var dbt <- declared_base_type(e.obj);
+        if (dbt.kind = "struct_lit") {
+            if (!struct_has_field(dbt.fields, e.field)) {
+                report_error(expr_pos_line(e.obj), expr_pos_col(e.obj), "unknown field '" + e.field + "' on " + T.type_str(dbt));
+            }
+        }
+    }
+    if (e.node = "StructLit") {
+        var j <- 0;
+        while (j < len(e.fields)) { check_expr(e.fields[j].val); j <- j + 1; }
+    }
+    if (e.node = "ArrowFn") {
+        // The body is checked on copies of the enclosing function's maps
+        // (its captures are typed there) with the parameters typed as the
+        // lifting types them; the copies keep what the body declares or
+        // refines out of the enclosing function, like the lifting's own
+        // context. No current fn: a `return` inside the arrow fn is not
+        // checked against the enclosing function's return type.
+        var saved_vt <- var_types[0];
+        var saved_dt <- decl_types[0];
+        var_types[0] <- list_copy(saved_vt);
+        decl_types[0] <- list_copy(saved_dt);
+        var pi <- 0;
+        while (pi < len(e.params)) {
+            var pann <- T.mk_unann();
+            if (pi < len(e.param_types_ann)) { pann <- e.param_types_ann[pi]; }
+            if (pann.kind = "any") { set_decl_type(e.params[pi], pann); }
+            if (pann.kind != "") { set_var_type(e.params[pi], pann); } else { set_var_type(e.params[pi], T.mk_unann()); }
+            pi <- pi + 1;
+        }
+        var saved_fn <- current_fn[0];
+        current_fn[0] <- "";
+        if (e.is_expr) {
+            check_expr(e.body);
+            if (e.ret_type_ann.kind != "") { check_arrow_return(e.body, e.ret_type_ann, e.line, e.col); }
+        } else {
+            infer_body(e.body);
+            check_body(e.body);
+            if (e.ret_type_ann.kind != "") {
+                var arets <- [];
+                collect_returns(e.body, arets);
+                var ari <- 0;
+                while (ari < len(arets)) {
+                    if (arets[ari].expr != false) { check_arrow_return(arets[ari].expr, e.ret_type_ann, arets[ari].line, arets[ari].col); }
+                    ari <- ari + 1;
+                }
+            }
+        }
+        current_fn[0] <- saved_fn;
+        var_types[0] <- saved_vt;
+        decl_types[0] <- saved_dt;
+    }
+}
+
+// ── Whole-program ret-type pre-pass ──
+// Classify a fn's return-expr mix.
+// flags = [saw_boollit, saw_other, saw_structlit]; any flag set means
+// the fn returns a value on some path.
+fn pr_scan_mix(body, flags): int {
+    var i <- 0;
+    while (i < len(body)) {
+        var s <- body[i];
+        if (s.node = "ReturnStmt") {
+            if (s.expr != false) {
+                if (s.expr.node = "BoolLit") { flags[0] <- 1; }
+                else if (s.expr.node = "StructLit") { flags[2] <- 1; }
+                else { flags[1] <- 1; }
+            }
+        }
+        if (s.node = "IfStmt") {
+            pr_scan_mix(s.then_body, flags);
+            pr_scan_mix(s.else_body, flags);
+        }
+        if (s.node = "WhileStmt") { pr_scan_mix(s.body, flags); }
+        if (s.node = "ForInStmt") { pr_scan_mix(s.body, flags); }
+        if (s.node = "MatchStmt") {
+            var j <- 0;
+            while (j < len(s.arms)) {
+                pr_scan_mix(s.arms[j].body, flags);
+                j <- j + 1;
+            }
+        }
+        i <- i + 1;
+    }
+    return 0;
+}
+fn pr_fns(stmts): int {
+    var i <- 0;
+    while (i < len(stmts)) {
+        var s <- stmts[i];
+        if (s.node = "FnDecl") {
+            if (s.ret_type_ann.kind = "") {
+                // Unannotated ret defaults to checked `any` when any
+                // path returns a value, and to `none` when no path
+                // does (the result then unifies only with none and
+                // T | none). Inference is retired; never a wrong
+                // concrete lock.
+                var mixf <- [0, 0, 0];
+                pr_scan_mix(s.body, mixf);
+                if (mixf[0] = 1 || mixf[1] = 1 || mixf[2] = 1) {
+                    set_fn_ret_type(s.name, T.mk_any());
+                } else {
+                    set_fn_ret_type(s.name, {kind: "none"});
+                }
+            }
+            pr_fns(s.body);
+        }
+        i <- i + 1;
+    }
+    return 0;
+}
+fn prepass_ret_infer(stmts): int {
+    // Single pass: the defaulting is per-fn and order-independent
+    pr_fns(stmts);
+    return 0;
+}
+
+// Register top-level decl types into the read-only
+// fallback BEFORE plain fns emit (they emit ahead of $main,
+// whose infer used to be the only registrar; a miss typed globals ""
+// - raw-tier dot/index on what are now cell elements).
+fn prepass_global_types(stmts) {
+    global_decl_reg[0] <- [];
+    var i <- 0;
+    while (i < len(stmts)) {
+        var s <- stmts[i];
+        if (s.node = "Assignment") {
+            if (s.is_decl) {
+                adopt_arrow(s.expr, s.type_ann);
+                var gt <- s.type_ann;
+                if (gt.kind = "") { gt <- typeof_expr(s.expr); }
+                if (gt.kind = "") { gt <- T.mk_any(); }
+                push(global_decl_reg[0], {name: s.name, vtype: gt});
+            }
+        }
+        i <- i + 1;
+    }
+    return 0;
+}

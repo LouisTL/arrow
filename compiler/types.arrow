@@ -7,7 +7,7 @@
 // for IR-only types like ptr/i32/fn — kept here for grouping rather than
 // for any deep distinction.
 //
-// Convention: imported as `T` in compiler.arrow. Internal calls between
+// Convention: imported as `T`. Internal calls between
 // these functions stay unqualified (rename_module mangles them uniformly).
 
 fn mk_int(): any { return {kind: "int"}; }
@@ -491,4 +491,9 @@ fn types_compat(annot, actual): bool {
         return true;
     }
     return annot.kind = actual.kind;
+}
+
+// What read_file gives: the text, or none when the file cannot be read.
+fn read_file_type() {
+    return mk_union(union_normalize([mk_str(), {kind: "none"}]));
 }

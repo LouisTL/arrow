@@ -1,0 +1,300 @@
+// Arrow Lang compiler — tables module
+//
+// What the checker and the emitter both keep while a program is compiled:
+// the list of functions, the types of variables, the top-level variables.
+
+import "types" as T;
+import "ast" {collect_returns, var_exists};
+
+var current_fn <- [""]; // name of function being compiled
+
+var var_types <- [[]]; // var_types[0] is list of [{name, vtype}]
+// Read-only fallback of TOP-LEVEL decl types, consulted
+// on primary-registry misses so fn bodies see global types without the
+// save/restore/preserve dance touching them. Locals and params mask it
+// by being present in the primary registry.
+var global_decl_reg <- [[]];
+
+// Track each variable's DECLARED type (fixed-type rule, 3b). Unlike
+// var_types this is NOT refined by later reassignments: it is the fixed
+// type a bare reassignment must fit. any/union declared types accept all.
+var decl_types <- [[]]; // decl_types[0] is list of [{name, dtype}]
+
+// Track global variables (top-level)
+var global_vars: [str] <- []; // list of variable name strings
+
+fn is_global(name: str): bool {
+    var i <- 0;
+    while (i < len(global_vars)) {
+        if (global_vars[i] = name) { return true; }
+        i <- i + 1;
+    }
+    return false;
+}
+
+fn set_var_type(name: str, vtype) {
+    var types <- var_types[0];
+    var i <- 0;
+    while (i < len(types)) {
+        if (types[i].name = name) {
+            types[i] <- {name: name, vtype: vtype};
+            return false;
+        }
+        i <- i + 1;
+    }
+    push(var_types[0], {name: name, vtype: vtype});
+    return false;
+}
+
+fn get_var_type(name: str): any {
+    var types <- var_types[0];
+    var i <- len(types) - 1;
+    while (i >= 0) {
+        if (types[i].name = name) { return types[i].vtype; }
+        i <- i - 1;
+    }
+    var g <- global_decl_reg[0];
+    i <- len(g) - 1;
+    while (i >= 0) {
+        if (g[i].name = name) { return g[i].vtype; }
+        i <- i - 1;
+    }
+    return T.mk_any();
+}
+
+fn set_decl_type(name: str, t) {
+    var types <- decl_types[0];
+    var i <- 0;
+    while (i < len(types)) {
+        if (types[i].name = name) {
+            types[i] <- {name: name, dtype: t};
+            return false;
+        }
+        i <- i + 1;
+    }
+    push(decl_types[0], {name: name, dtype: t});
+    return false;
+}
+
+fn get_decl_type(name: str): any {
+    var types <- decl_types[0];
+    var i <- len(types) - 1;
+    while (i >= 0) {
+        if (types[i].name = name) { return types[i].dtype; }
+        i <- i - 1;
+    }
+    var g2 <- global_decl_reg[0];
+    var gi2 <- len(g2) - 1;
+    while (gi2 >= 0) {
+        if (g2[gi2].name = name) { return g2[gi2].vtype; }
+        gi2 <- gi2 - 1;
+    }
+    return T.mk_unann();
+}
+
+// The functions, in the order they are declared.
+var declared_fns <- []; // [{name, param_count, ret_type, param_types_ann, ret_type_ann, is_arrow_var, gsig}]
+// Their names in sorted order, and for each name its place in declared_fns:
+// find_fn is a binary search. Functions declared under one name keep their
+// order, so the first one declared is the one found.
+var fn_names: [str] <- [];
+var fn_places: [int] <- [];
+
+// Side-table: functions whose body always returns one specific parameter
+// unchanged (like `fn sort(arr) { ...mutations... return arr; }`). For these,
+// the static return type can be specialized at each call site to the type of
+// the corresponding argument — `sort([int])` returns `[int]`, `sort([str])`
+// returns `[str]`, even though the function's param/return annotation is
+// missing. Set by scan_fn_param_returns during compile_via_ir's pre-pass.
+var fn_returns_param <- [];
+
+fn set_fn_returns_param(name: str, idx: int) {
+    var i <- 0;
+    while (i < len(fn_returns_param)) {
+        if (fn_returns_param[i].name = name) {
+            fn_returns_param[i] <- {name: name, idx: idx};
+            return false;
+        }
+        i <- i + 1;
+    }
+    push(fn_returns_param, {name: name, idx: idx});
+    return false;
+}
+
+fn get_fn_returns_param(name: str): int {
+    var i <- 0;
+    while (i < len(fn_returns_param)) {
+        if (fn_returns_param[i].name = name) { return fn_returns_param[i].idx; }
+        i <- i + 1;
+    }
+    return -1;
+}
+
+// The place in fn_names of the first function declared as `name`, or the
+// place where that name would go.
+fn fn_name_place(name: str): int {
+    var lo <- 0;
+    var hi <- len(fn_names);
+    while (lo < hi) {
+        var mid <- (lo + hi) / 2;
+        if (fn_names[mid] < name) { lo <- mid + 1; } else { hi <- mid; }
+    }
+    return lo;
+}
+
+// The place in declared_fns of the first function declared as `name`, or -1.
+fn fn_place(name: str): int {
+    var at <- fn_name_place(name);
+    if (at < len(fn_names)) {
+        if (fn_names[at] = name) { return fn_places[at]; }
+    }
+    return -1;
+}
+
+fn add_fn(info) {
+    var name: str <- info.name;
+    var at <- fn_name_place(name);
+    while (at < len(fn_names) && fn_names[at] = name) { at <- at + 1; }
+    push(fn_names, name);
+    push(fn_places, len(declared_fns));
+    var i <- len(fn_names) - 1;
+    while (i > at) {
+        fn_names[i] <- fn_names[i - 1];
+        fn_places[i] <- fn_places[i - 1];
+        i <- i - 1;
+    }
+    fn_names[at] <- name;
+    fn_places[at] <- len(declared_fns);
+    push(declared_fns, info);
+}
+
+fn find_fn(name: str) {
+    var i <- fn_place(name);
+    if (i < 0) { return false; }
+    return declared_fns[i];
+}
+
+fn set_fn_ret_type(name: str, rtype) {
+    var i <- fn_place(name);
+    if (i < 0) { return false; }
+    // Don't override explicit user annotations — let the checker complain instead
+    if (declared_fns[i].ret_type_ann.kind != "") {
+        return false;
+    }
+    declared_fns[i] <- {name: name, param_count: declared_fns[i].param_count, ret_type: rtype, param_types_ann: declared_fns[i].param_types_ann, ret_type_ann: declared_fns[i].ret_type_ann, is_arrow_var: declared_fns[i].is_arrow_var, gsig: declared_fns[i].gsig};
+    return false;
+}
+
+// ═══════════════════════════════════════════
+//  TYPE REPRESENTATION (universe 1)
+//  A Type is a struct {kind: str, ...}.
+//  Kinds:
+//    "int", "str", "any", "struct", "fn"     — primitive
+//    "array" with field `elem: Type`           — [T]
+//    "struct_lit" with field `fields: [...]`   — {name: T, ...}
+//    ""                                        — sentinel: no annotation
+//  Stored in var_types and declared_fns; returned by typeof_expr.
+//  Distinct from the .type string field on typed values (universe 2)
+//  used by the IR emitter for codegen decisions.
+// ═══════════════════════════════════════════
+
+// Type system primitives, structural helpers, and pure type-level
+// queries live in compiler/types.arrow (imported as T below).
+
+// ── Pre-scan: collect all fn declarations ──
+fn scan_fns(stmts) {
+    var i <- 0;
+    while (i < len(stmts)) {
+        if (stmts[i].node = "FnDecl") {
+            // Use return type annotation if present (a Type value)
+            var rt <- T.mk_any();
+            if (stmts[i].ret_type_ann.kind != "") {
+                rt <- stmts[i].ret_type_ann;
+            }
+            add_fn({name: stmts[i].name, param_count: len(stmts[i].params), ret_type: rt, param_types_ann: stmts[i].param_types_ann, ret_type_ann: stmts[i].ret_type_ann, is_arrow_var: false, gsig: stmts[i].gsig});
+        }
+        i <- i + 1;
+    }
+}
+
+// For each FnDecl, detect the "return-passthrough" pattern: every return in
+// the body returns the SAME parameter identifier (e.g. `return arr;` where
+// `arr` is a param). If so, record the param index in fn_returns_param so
+// call sites can specialize the return type to the caller's argument type.
+//
+// The detection is intentionally conservative: every ReturnStmt must match,
+// and there must be at least one. A function with both `return arr` and
+// `return []` won't qualify; nor will a function with no returns at all.
+fn scan_fn_param_returns(stmts) {
+    var i <- 0;
+    while (i < len(stmts)) {
+        if (stmts[i].node = "FnDecl") {
+            var params <- stmts[i].params;
+            var rets <- [];
+            collect_returns(stmts[i].body, rets);
+            if (len(rets) > 0) {
+                var first_idx <- -1;
+                var all_match <- true;
+                var j <- 0;
+                while (j < len(rets)) {
+                    var r <- rets[j];
+                    if (r.expr = false) { all_match <- false; }
+                    else if (r.expr.node != "Identifier") { all_match <- false; }
+                    else {
+                        var k <- 0;
+                        var idx <- -1;
+                        while (k < len(params)) {
+                            if (params[k] = r.expr.name) { idx <- k; }
+                            k <- k + 1;
+                        }
+                        if (idx = -1) { all_match <- false; }
+                        else if (first_idx = -1) { first_idx <- idx; }
+                        else if (first_idx != idx) { all_match <- false; }
+                    }
+                    j <- j + 1;
+                }
+                if (all_match && first_idx != -1) {
+                    set_fn_returns_param(stmts[i].name, first_idx);
+                }
+            }
+        }
+        i <- i + 1;
+    }
+}
+
+// ── Pre-scan: collect top-level variable names as globals ──
+fn scan_globals(nd) {
+    if (nd.node = "Assignment") {
+        if (!var_exists(global_vars, nd.name)) {
+            push(global_vars, nd.name);
+        }
+    }
+    else if (nd.node = "IfStmt") {
+        scan_globals_list(nd.then_body);
+        scan_globals_list(nd.else_body);
+    }
+    else if (nd.node = "MatchStmt") {
+        var mi <- 0;
+        while (mi < len(nd.arms)) { scan_globals_list(nd.arms[mi].body); mi <- mi + 1; }
+    }
+    else if (nd.node = "WhileStmt") {
+        scan_globals_list(nd.body);
+    }
+    else if (nd.node = "ForInStmt") {
+        if (!var_exists(global_vars, nd.var_name)) {
+            push(global_vars, nd.var_name);
+        }
+        scan_globals_list(nd.body);
+    }
+    else if (nd.node = "Block") {
+        scan_globals_list(nd.stmts);
+    }
+}
+
+fn scan_globals_list(stmts) {
+    var i <- 0;
+    while (i < len(stmts)) {
+        scan_globals(stmts[i]);
+        i <- i + 1;
+    }
+}

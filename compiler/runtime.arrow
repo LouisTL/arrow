@@ -1,0 +1,2629 @@
+// Arrow Lang compiler — runtime module
+//
+// The runtime of a compiled program, as LLVM IR text: each function here
+// writes a part of it with emit().
+
+import "out" {is_win, is_mac, emit};
+import "ir" {fn_symbol, global_symbol};
+
+// ── Struct support ──────────────────────
+
+// Struct layout: [count, val0, val1, ..., name_ptr0, name_ptr1, ...]
+// Total slots = 1 + 2*N.  All i64.
+
+// Emit the struct_find helper function
+// arrow_struct_find(ptr %sptr, ptr %name) -> i64 index. A missing field
+// traps (message + exit 1) instead of returning -1: the two callers
+// (struct_get / struct_set) would otherwise index with -1 and silently
+// read or write the wrong slot. The interpreter raises the same message.
+fn emit_struct_find_helper() {
+    emit("@.rt.field = private constant [33 x i8] c\"Error: Struct has no field '%s'\\0A\\00\"");
+    emit("define i64 @arrow_struct_find(ptr %sptr, ptr %name) {");
+    emit("entry:");
+    emit("  %count = load i64, ptr %sptr");
+    emit("  %idx = alloca i64");
+    emit("  store i64 0, ptr %idx");
+    emit("  br label %cond");
+    emit("cond:");
+    emit("  %i = load i64, ptr %idx");
+    emit("  %done = icmp slt i64 %i, %count");
+    emit("  br i1 %done, label %body, label %notfound");
+    emit("body:");
+    emit("  %i2 = load i64, ptr %idx");
+    // name slot = 1 + count + i
+    emit("  %ns1 = add i64 1, %count");
+    emit("  %ns2 = add i64 %ns1, %i2");
+    emit("  %nsp = getelementptr i64, ptr %sptr, i64 %ns2");
+    emit("  %ni = load i64, ptr %nsp");
+    emit("  %np = inttoptr i64 %ni to ptr");
+    emit("  %cmp = call i32 @strcmp(ptr %np, ptr %name)");
+    emit("  %eq = icmp eq i32 %cmp, 0");
+    emit("  br i1 %eq, label %found, label %next");
+    emit("found:");
+    emit("  %fi = load i64, ptr %idx");
+    emit("  ret i64 %fi");
+    emit("next:");
+    emit("  %i3 = load i64, ptr %idx");
+    emit("  %i4 = add i64 %i3, 1");
+    emit("  store i64 %i4, ptr %idx");
+    emit("  br label %cond");
+    emit("notfound:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.field, ptr %name)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("}");
+    emit("");
+}
+
+// Emit integer-to-string helper (no sprintf dependency)
+// A string value is the address of its bytes, which end with a 0 byte.
+// Two words come before the bytes: the length, without the 0 byte, then
+// the count: how many variables and cells hold the string, or -1 for one
+// that is never freed (a constant).
+fn emit_string_helpers() {
+    // A new string of %n bytes, held once. A routine that fills fewer
+    // bytes than it asked for says so with arrow_str_fit.
+    emit("define ptr @arrow_str_new(i64 %n) {");
+    emit("entry:");
+    emit("  %total = add i64 %n, 17");
+    emit("  %base = call ptr @malloc(i64 %total)");
+    emit("  store i64 %n, ptr %base");
+    emit("  %word = getelementptr i64, ptr %base, i64 1");
+    emit("  store i64 1, ptr %word");
+    emit("  %s = getelementptr i8, ptr %base, i64 16");
+    emit("  ret ptr %s");
+    emit("}");
+    emit("");
+    // The length of a string is where its 0 byte is.
+    emit("define void @arrow_str_fit(ptr %s) {");
+    emit("entry:");
+    emit("  %n = call i64 @strlen(ptr %s)");
+    emit("  %lenp = getelementptr i64, ptr %s, i64 -2");
+    emit("  store i64 %n, ptr %lenp");
+    emit("  ret void");
+    emit("}");
+    emit("");
+    // The three routines below stay out of line: a program has thousands
+    // of these calls, and inlining them all cost more time when the
+    // compiler was built than it saved when it ran.
+    // The count of a string: 1 or more holders; -1 never freed; -2 freed
+    // while ARROW_CHECK_FREED is set, where a freed string is overwritten
+    // and kept so that a later use of it shows.
+    emit("@arrow_check_freed = global i64 0");
+    emit("@.rt.checkfreed = private constant [18 x i8] c\"ARROW_CHECK_FREED\\00\"");
+    emit("@.rt.strfreed = private constant [45 x i8] c\"Error: a string was used after it was freed\\0A\\00\"");
+    emit("define i64 @arrow_str_retain(i64 %s) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp eq i64 %s, 0");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %s to ptr");
+    emit("  %word = getelementptr i8, ptr %p, i64 -8");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.strfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %more = add i64 %count, 1");
+    emit("  store i64 %more, ptr %word");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_str_pin(i64 %s) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp eq i64 %s, 0");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %s to ptr");
+    emit("  %word = getelementptr i8, ptr %p, i64 -8");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.strfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  store i64 -1, ptr %word");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_str_release(i64 %s) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp eq i64 %s, 0");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %s to ptr");
+    emit("  %word = getelementptr i8, ptr %p, i64 -8");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.strfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %less = sub i64 %count, 1");
+    emit("  store i64 %less, ptr %word");
+    emit("  %last = icmp eq i64 %less, 0");
+    emit("  br i1 %last, label %gone, label %done");
+    emit("gone:");
+    emit("  %check = load i64, ptr @arrow_check_freed");
+    emit("  %keep = icmp ne i64 %check, 0");
+    emit("  br i1 %keep, label %mark, label %free");
+    emit("mark:");
+    emit("  store i64 -2, ptr %word");
+    emit("  %lenp = getelementptr i64, ptr %p, i64 -2");
+    emit("  %n = load i64, ptr %lenp");
+    emit("  call ptr @memset(ptr %p, i32 33, i64 %n)");
+    emit("  br label %done");
+    emit("free:");
+    emit("  %base = getelementptr i64, ptr %p, i64 -2");
+    emit("  call void @free(ptr %base)");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    // A cell is two or three words, [tag, payload] or [tag, payload,
+    // member]; an any value or a union value is its address. Its first
+    // word is two halves: the tag, then the count, with the same values
+    // as a string's. A cell holds the string, the array or the struct
+    // inside it. A freed cell waits in the list of its size for the next
+    // one that is built; while ARROW_CHECK_FREED is set it is kept
+    // instead, with the tag 10 that no reader accepts.
+    emit("@arrow_cells2 = global ptr null");
+    emit("@arrow_cells3 = global ptr null");
+    emit("@.rt.cellfreed = private constant [44 x i8] c\"Error: a value was used after it was freed\\0A\\00\"");
+    emit("define i64 @arrow_cell2(i64 %tag, i64 %pay) noinline {");
+    emit("entry:");
+    emit("  %head = load ptr, ptr @arrow_cells2");
+    emit("  %empty = icmp eq ptr %head, null");
+    emit("  br i1 %empty, label %fresh, label %reuse");
+    emit("reuse:");
+    emit("  %link = getelementptr i64, ptr %head, i64 1");
+    emit("  %next = load ptr, ptr %link");
+    emit("  store ptr %next, ptr @arrow_cells2");
+    emit("  br label %fill");
+    emit("fresh:");
+    emit("  %made = call ptr @arena_alloc(i64 16)");
+    emit("  br label %fill");
+    emit("fill:");
+    emit("  %cell = phi ptr [ %head, %reuse ], [ %made, %fresh ]");
+    emit("  %tag32 = trunc i64 %tag to i32");
+    emit("  store i32 %tag32, ptr %cell");
+    emit("  %word = getelementptr i32, ptr %cell, i64 1");
+    emit("  store i32 1, ptr %word");
+    emit("  %pp = getelementptr i64, ptr %cell, i64 1");
+    emit("  store i64 %pay, ptr %pp");
+    emit("  %is_str = icmp eq i64 %tag, 3");
+    emit("  br i1 %is_str, label %hold, label %built");
+    emit("hold:");
+    emit("  call i64 @arrow_str_retain(i64 %pay)");
+    emit("  br label %built");
+    emit("built:");
+    emit("  %ci = ptrtoint ptr %cell to i64");
+    emit("  ret i64 %ci");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_cell3(i64 %tag, i64 %pay, i64 %member) noinline {");
+    emit("entry:");
+    emit("  %head = load ptr, ptr @arrow_cells3");
+    emit("  %empty = icmp eq ptr %head, null");
+    emit("  br i1 %empty, label %fresh, label %reuse");
+    emit("reuse:");
+    emit("  %link = getelementptr i64, ptr %head, i64 1");
+    emit("  %next = load ptr, ptr %link");
+    emit("  store ptr %next, ptr @arrow_cells3");
+    emit("  br label %fill");
+    emit("fresh:");
+    emit("  %made = call ptr @arena_alloc(i64 24)");
+    emit("  br label %fill");
+    emit("fill:");
+    emit("  %cell = phi ptr [ %head, %reuse ], [ %made, %fresh ]");
+    emit("  %tag32 = trunc i64 %tag to i32");
+    emit("  store i32 %tag32, ptr %cell");
+    emit("  %word = getelementptr i32, ptr %cell, i64 1");
+    emit("  store i32 1, ptr %word");
+    emit("  %pp = getelementptr i64, ptr %cell, i64 1");
+    emit("  store i64 %pay, ptr %pp");
+    emit("  %mp = getelementptr i64, ptr %cell, i64 2");
+    emit("  store i64 %member, ptr %mp");
+    emit("  %from4 = sub i64 %tag, 4");
+    emit("  %is_object = icmp ult i64 %from4, 3");
+    emit("  br i1 %is_object, label %hold, label %built");
+    emit("hold:");
+    emit("  call i64 @arrow_obj_retain(i64 %pay)");
+    emit("  br label %built");
+    emit("built:");
+    emit("  %ci = ptrtoint ptr %cell to i64");
+    emit("  ret i64 %ci");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_cell_retain(i64 %c) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp eq i64 %c, 0");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %c to ptr");
+    emit("  %word = getelementptr i32, ptr %p, i64 1");
+    emit("  %count = load i32, ptr %word");
+    emit("  %counted = icmp sgt i32 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i32 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.cellfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %more = add i32 %count, 1");
+    emit("  store i32 %more, ptr %word");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_cell_pin(i64 %c) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp eq i64 %c, 0");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %c to ptr");
+    emit("  %word = getelementptr i32, ptr %p, i64 1");
+    emit("  %count = load i32, ptr %word");
+    emit("  %counted = icmp sgt i32 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i32 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.cellfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  store i32 -1, ptr %word");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_cell_release(i64 %c) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp eq i64 %c, 0");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %c to ptr");
+    emit("  %word = getelementptr i32, ptr %p, i64 1");
+    emit("  %count = load i32, ptr %word");
+    emit("  %counted = icmp sgt i32 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i32 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.cellfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %less = sub i32 %count, 1");
+    emit("  store i32 %less, ptr %word");
+    emit("  %last = icmp eq i32 %less, 0");
+    emit("  br i1 %last, label %gone, label %done");
+    emit("gone:");
+    emit("  %tag = load i32, ptr %p");
+    emit("  %pp = getelementptr i64, ptr %p, i64 1");
+    emit("  %pay = load i64, ptr %pp");
+    emit("  switch i32 %tag, label %empty [ i32 3, label %drop_str");
+    emit("    i32 4, label %drop_array");
+    emit("    i32 5, label %drop_struct");
+    emit("    i32 6, label %drop_fn ]");
+    emit("drop_fn:");
+    emit("  call i64 @arrow_fn_release(i64 %pay)");
+    emit("  br label %empty");
+    emit("drop_str:");
+    emit("  call i64 @arrow_str_release(i64 %pay)");
+    emit("  br label %empty");
+    emit("drop_array:");
+    emit("  call i64 @arrow_array_release(i64 %pay)");
+    emit("  br label %empty");
+    emit("drop_struct:");
+    emit("  call i64 @arrow_struct_release(i64 %pay)");
+    emit("  br label %empty");
+    emit("empty:");
+    emit("  %check = load i64, ptr @arrow_check_freed");
+    emit("  %keep = icmp ne i64 %check, 0");
+    emit("  br i1 %keep, label %mark, label %free");
+    emit("mark:");
+    emit("  store i32 -2, ptr %word");
+    emit("  store i32 10, ptr %p");
+    emit("  store i64 0, ptr %pp");
+    emit("  br label %done");
+    emit("free:");
+    emit("  %from4 = sub i32 %tag, 4");
+    emit("  %wide = icmp ult i32 %from4, 3");
+    emit("  br i1 %wide, label %free3, label %free2");
+    emit("free2:");
+    emit("  %head2 = load ptr, ptr @arrow_cells2");
+    emit("  store ptr %head2, ptr %pp");
+    emit("  store ptr %p, ptr @arrow_cells2");
+    emit("  br label %done");
+    emit("free3:");
+    emit("  %head3 = load ptr, ptr @arrow_cells3");
+    emit("  store ptr %head3, ptr %pp");
+    emit("  store ptr %p, ptr @arrow_cells3");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    // An array and a struct have their count in the word before them, with
+    // the same values as a string's; a number below 4096 is no address
+    // and is left alone. One whose count reaches 0 waits in a list until
+    // arrow_drain lets go of its elements or fields and frees it: the
+    // list keeps a long chain of structs from nesting one call per link.
+    // A freed array header waits in @arrow_headers and a freed struct in
+    // the list of its number of fields for the next one that is built;
+    // while ARROW_CHECK_FREED is set they are kept instead, an array with
+    // the length -1 and a struct with no field.
+    emit("@arrow_headers = global ptr null");
+    emit("@arrow_structs = global [32 x ptr] zeroinitializer");
+    emit("@arrow_dead_arrays = global ptr null");
+    emit("@arrow_dead_structs = global ptr null");
+    emit("@arrow_dead_fns = global ptr null");
+    emit("@arrow_draining = global i64 0");
+    // A new array of %n elements with room for exactly those: the header
+    // [len, cap, slots] and the slots, which the caller fills.
+    emit("define i64 @arrow_array_new(i64 %n) noinline {");
+    emit("entry:");
+    emit("  %head = load ptr, ptr @arrow_headers");
+    emit("  %empty = icmp eq ptr %head, null");
+    emit("  br i1 %empty, label %fresh, label %reuse");
+    emit("reuse:");
+    emit("  %link = getelementptr i64, ptr %head, i64 2");
+    emit("  %next = load ptr, ptr %link");
+    emit("  store ptr %next, ptr @arrow_headers");
+    emit("  br label %fill");
+    emit("fresh:");
+    emit("  %made = call ptr @arena_alloc(i64 32)");
+    emit("  br label %fill");
+    emit("fill:");
+    emit("  %word = phi ptr [ %head, %reuse ], [ %made, %fresh ]");
+    emit("  store i64 1, ptr %word");
+    emit("  %h = getelementptr i64, ptr %word, i64 1");
+    emit("  store i64 %n, ptr %h");
+    emit("  %capp = getelementptr i64, ptr %word, i64 2");
+    emit("  store i64 %n, ptr %capp");
+    emit("  %dp = getelementptr i64, ptr %word, i64 3");
+    emit("  %none = icmp eq i64 %n, 0");
+    emit("  br i1 %none, label %bare, label %room");
+    emit("bare:");
+    emit("  store ptr null, ptr %dp");
+    emit("  br label %done");
+    emit("room:");
+    emit("  %bytes = mul i64 %n, 8");
+    emit("  %slots = call ptr @malloc(i64 %bytes)");
+    emit("  store ptr %slots, ptr %dp");
+    emit("  br label %done");
+    emit("done:");
+    emit("  %hi = ptrtoint ptr %h to i64");
+    emit("  ret i64 %hi");
+    emit("}");
+    emit("");
+    // A new struct of %n fields, [n, v0.., name0..], which the caller
+    // fills. The block has a third word even for no field: a freed block
+    // keeps the address of the next one there.
+    emit("define i64 @arrow_struct_new(i64 %n) noinline {");
+    emit("entry:");
+    emit("  %twice = shl i64 %n, 1");
+    emit("  %full = add i64 %twice, 2");
+    emit("  %bare = icmp eq i64 %n, 0");
+    emit("  %words = select i1 %bare, i64 3, i64 %full");
+    emit("  %bytes = shl i64 %words, 3");
+    emit("  %small = icmp ult i64 %n, 32");
+    emit("  br i1 %small, label %listed, label %big");
+    emit("listed:");
+    emit("  %lp = getelementptr [32 x ptr], ptr @arrow_structs, i64 0, i64 %n");
+    emit("  %head = load ptr, ptr %lp");
+    emit("  %empty = icmp eq ptr %head, null");
+    emit("  br i1 %empty, label %fresh, label %reuse");
+    emit("reuse:");
+    emit("  %link = getelementptr i64, ptr %head, i64 2");
+    emit("  %next = load ptr, ptr %link");
+    emit("  store ptr %next, ptr %lp");
+    emit("  br label %fill");
+    emit("fresh:");
+    emit("  %made = call ptr @arena_alloc(i64 %bytes)");
+    emit("  br label %fill");
+    emit("big:");
+    emit("  %large = call ptr @malloc(i64 %bytes)");
+    emit("  br label %fill");
+    emit("fill:");
+    emit("  %word = phi ptr [ %head, %reuse ], [ %made, %fresh ], [ %large, %big ]");
+    emit("  store i64 1, ptr %word");
+    emit("  %s = getelementptr i64, ptr %word, i64 1");
+    emit("  store i64 %n, ptr %s");
+    emit("  %si = ptrtoint ptr %s to i64");
+    emit("  ret i64 %si");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_obj_retain(i64 %o) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp ult i64 %o, 4096");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %o to ptr");
+    emit("  %word = getelementptr i64, ptr %p, i64 -1");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.cellfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %more = add i64 %count, 1");
+    emit("  store i64 %more, ptr %word");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_obj_pin(i64 %o) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp ult i64 %o, 4096");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %o to ptr");
+    emit("  %word = getelementptr i64, ptr %p, i64 -1");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.cellfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  store i64 -1, ptr %word");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_array_release(i64 %o) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp ult i64 %o, 4096");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %o to ptr");
+    emit("  %word = getelementptr i64, ptr %p, i64 -1");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.cellfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %less = sub i64 %count, 1");
+    emit("  store i64 %less, ptr %word");
+    emit("  %last = icmp eq i64 %less, 0");
+    emit("  br i1 %last, label %gone, label %done");
+    emit("gone:");
+    emit("  %dead = load ptr, ptr @arrow_dead_arrays");
+    emit("  store ptr %dead, ptr %word");
+    emit("  store ptr %p, ptr @arrow_dead_arrays");
+    emit("  call void @arrow_drain()");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_struct_release(i64 %o) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp ult i64 %o, 4096");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %o to ptr");
+    emit("  %word = getelementptr i64, ptr %p, i64 -1");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.cellfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %less = sub i64 %count, 1");
+    emit("  store i64 %less, ptr %word");
+    emit("  %last = icmp eq i64 %less, 0");
+    emit("  br i1 %last, label %gone, label %done");
+    emit("gone:");
+    emit("  %dead = load ptr, ptr @arrow_dead_structs");
+    emit("  store ptr %dead, ptr %word");
+    emit("  store ptr %p, ptr @arrow_dead_structs");
+    emit("  call void @arrow_drain()");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    // An arrow fn value is a block [code, n, box0..]: the address of its
+    // function, then the n variables it captures. Its count is in the
+    // word before it, as an array's is, and it waits in a list like one
+    // when the count reaches 0. Its function receives the address of
+    // box0. A captured variable lives in a box [value] with its count in
+    // the word before it and, before that, what the value is: 0 nothing
+    // counted, 1 a str, 2 a cell, 3 an array, 4 a struct, 5 an arrow fn
+    // value. A box holds its value and an arrow fn value holds its boxes.
+    // A freed box waits in @arrow_boxes for the next one, and a freed
+    // arrow fn value of fewer than 8 boxes in the list of its number of
+    // boxes; while ARROW_CHECK_FREED is set both are kept instead, and a
+    // call through a freed arrow fn value stops the program.
+    emit("@arrow_boxes = global ptr null");
+    emit("@arrow_fn_blocks = global [8 x ptr] zeroinitializer");
+    emit("define i64 @arrow_freed_call() {");
+    emit("entry:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.cellfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_fn_new(ptr %code, i64 %n) noinline {");
+    emit("entry:");
+    emit("  %words = add i64 %n, 3");
+    emit("  %bytes = shl i64 %words, 3");
+    emit("  %small = icmp ult i64 %n, 8");
+    emit("  br i1 %small, label %listed, label %big");
+    emit("listed:");
+    emit("  %lp = getelementptr [8 x ptr], ptr @arrow_fn_blocks, i64 0, i64 %n");
+    emit("  %head = load ptr, ptr %lp");
+    emit("  %empty = icmp eq ptr %head, null");
+    emit("  br i1 %empty, label %fresh, label %reuse");
+    emit("reuse:");
+    emit("  %link = getelementptr i64, ptr %head, i64 1");
+    emit("  %next = load ptr, ptr %link");
+    emit("  store ptr %next, ptr %lp");
+    emit("  br label %fill");
+    emit("fresh:");
+    emit("  %made = call ptr @arena_alloc(i64 %bytes)");
+    emit("  br label %fill");
+    emit("big:");
+    emit("  %large = call ptr @malloc(i64 %bytes)");
+    emit("  br label %fill");
+    emit("fill:");
+    emit("  %block = phi ptr [ %head, %reuse ], [ %made, %fresh ], [ %large, %big ]");
+    emit("  store i64 1, ptr %block");
+    emit("  %f = getelementptr i64, ptr %block, i64 1");
+    emit("  store ptr %code, ptr %f");
+    emit("  %np = getelementptr i64, ptr %block, i64 2");
+    emit("  store i64 %n, ptr %np");
+    emit("  %fi = ptrtoint ptr %f to i64");
+    emit("  ret i64 %fi");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_fn_release(i64 %o) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp ult i64 %o, 4096");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %o to ptr");
+    emit("  %word = getelementptr i64, ptr %p, i64 -1");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.cellfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %less = sub i64 %count, 1");
+    emit("  store i64 %less, ptr %word");
+    emit("  %last = icmp eq i64 %less, 0");
+    emit("  br i1 %last, label %gone, label %done");
+    emit("gone:");
+    emit("  %dead = load ptr, ptr @arrow_dead_fns");
+    emit("  store ptr %dead, ptr %word");
+    emit("  store ptr %p, ptr @arrow_dead_fns");
+    emit("  call void @arrow_drain()");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_box_new(i64 %kind) noinline {");
+    emit("entry:");
+    emit("  %head = load ptr, ptr @arrow_boxes");
+    emit("  %empty = icmp eq ptr %head, null");
+    emit("  br i1 %empty, label %fresh, label %reuse");
+    emit("reuse:");
+    emit("  %link = getelementptr i64, ptr %head, i64 2");
+    emit("  %next = load ptr, ptr %link");
+    emit("  store ptr %next, ptr @arrow_boxes");
+    emit("  br label %fill");
+    emit("fresh:");
+    emit("  %made = call ptr @arena_alloc(i64 24)");
+    emit("  br label %fill");
+    emit("fill:");
+    emit("  %block = phi ptr [ %head, %reuse ], [ %made, %fresh ]");
+    emit("  store i64 %kind, ptr %block");
+    emit("  %word = getelementptr i64, ptr %block, i64 1");
+    emit("  store i64 1, ptr %word");
+    emit("  %v = getelementptr i64, ptr %block, i64 2");
+    emit("  store i64 0, ptr %v");
+    emit("  %bi = ptrtoint ptr %v to i64");
+    emit("  ret i64 %bi");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_box_release(i64 %o) noinline {");
+    emit("entry:");
+    emit("  %is_null = icmp ult i64 %o, 4096");
+    emit("  br i1 %is_null, label %done, label %look");
+    emit("look:");
+    emit("  %p = inttoptr i64 %o to ptr");
+    emit("  %word = getelementptr i64, ptr %p, i64 -1");
+    emit("  %count = load i64, ptr %word");
+    emit("  %counted = icmp sgt i64 %count, 0");
+    emit("  br i1 %counted, label %held, label %fixed");
+    emit("fixed:");
+    emit("  %freed = icmp eq i64 %count, -2");
+    emit("  br i1 %freed, label %stale, label %done");
+    emit("stale:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.cellfreed)");
+    emit("  call void @exit(i32 3)");
+    emit("  unreachable");
+    emit("held:");
+    emit("  %less = sub i64 %count, 1");
+    emit("  store i64 %less, ptr %word");
+    emit("  %last = icmp eq i64 %less, 0");
+    emit("  br i1 %last, label %gone, label %done");
+    emit("gone:");
+    emit("  %kp = getelementptr i64, ptr %p, i64 -2");
+    emit("  %kind = load i64, ptr %kp");
+    emit("  %value = load i64, ptr %p");
+    emit("  switch i64 %kind, label %empty [ i64 1, label %drop_str");
+    emit("    i64 2, label %drop_cell");
+    emit("    i64 3, label %drop_array");
+    emit("    i64 4, label %drop_struct");
+    emit("    i64 5, label %drop_fn ]");
+    emit("drop_str:");
+    emit("  call i64 @arrow_str_release(i64 %value)");
+    emit("  br label %empty");
+    emit("drop_cell:");
+    emit("  call i64 @arrow_cell_release(i64 %value)");
+    emit("  br label %empty");
+    emit("drop_array:");
+    emit("  call i64 @arrow_array_release(i64 %value)");
+    emit("  br label %empty");
+    emit("drop_struct:");
+    emit("  call i64 @arrow_struct_release(i64 %value)");
+    emit("  br label %empty");
+    emit("drop_fn:");
+    emit("  call i64 @arrow_fn_release(i64 %value)");
+    emit("  br label %empty");
+    emit("empty:");
+    emit("  %check = load i64, ptr @arrow_check_freed");
+    emit("  %keep = icmp ne i64 %check, 0");
+    emit("  br i1 %keep, label %mark, label %free");
+    emit("mark:");
+    emit("  store i64 -2, ptr %word");
+    emit("  store i64 0, ptr %p");
+    emit("  br label %done");
+    emit("free:");
+    emit("  %boxes = load ptr, ptr @arrow_boxes");
+    emit("  store ptr %boxes, ptr %p");
+    emit("  store ptr %kp, ptr @arrow_boxes");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define void @arrow_drain() noinline {");
+    emit("entry:");
+    emit("  %busy = load i64, ptr @arrow_draining");
+    emit("  %nested = icmp ne i64 %busy, 0");
+    emit("  br i1 %nested, label %out, label %start");
+    emit("start:");
+    emit("  store i64 1, ptr @arrow_draining");
+    emit("  %check = load i64, ptr @arrow_check_freed");
+    emit("  %keep = icmp ne i64 %check, 0");
+    emit("  br label %next");
+    emit("next:");
+    emit("  %a = load ptr, ptr @arrow_dead_arrays");
+    emit("  %no_array = icmp eq ptr %a, null");
+    emit("  br i1 %no_array, label %structs, label %array");
+    emit("array:");
+    emit("  %aword = getelementptr i64, ptr %a, i64 -1");
+    emit("  %anext = load ptr, ptr %aword");
+    emit("  store ptr %anext, ptr @arrow_dead_arrays");
+    emit("  %alen = load i64, ptr %a");
+    emit("  %adp = getelementptr i64, ptr %a, i64 2");
+    emit("  %aslots = load ptr, ptr %adp");
+    emit("  br label %acond");
+    emit("acond:");
+    emit("  %ai = phi i64 [ 0, %array ], [ %ainc, %abody ]");
+    emit("  %amore = icmp slt i64 %ai, %alen");
+    emit("  br i1 %amore, label %abody, label %aend");
+    emit("abody:");
+    emit("  %aep = getelementptr i64, ptr %aslots, i64 %ai");
+    emit("  %acell = load i64, ptr %aep");
+    emit("  call i64 @arrow_cell_release(i64 %acell)");
+    emit("  %ainc = add i64 %ai, 1");
+    emit("  br label %acond");
+    emit("aend:");
+    emit("  br i1 %keep, label %amark, label %afree");
+    emit("amark:");
+    emit("  store i64 -2, ptr %aword");
+    emit("  store i64 -1, ptr %a");
+    emit("  br label %next");
+    emit("afree:");
+    emit("  call void @free(ptr %aslots)");
+    emit("  store i64 0, ptr %aword");
+    emit("  store i64 0, ptr %a");
+    emit("  store ptr null, ptr %adp");
+    emit("  %acapp = getelementptr i64, ptr %a, i64 1");
+    emit("  %ahead = load ptr, ptr @arrow_headers");
+    emit("  store ptr %ahead, ptr %acapp");
+    emit("  store ptr %aword, ptr @arrow_headers");
+    emit("  br label %next");
+    emit("structs:");
+    emit("  %s = load ptr, ptr @arrow_dead_structs");
+    emit("  %no_struct = icmp eq ptr %s, null");
+    emit("  br i1 %no_struct, label %fns, label %struct");
+    emit("struct:");
+    emit("  %sword = getelementptr i64, ptr %s, i64 -1");
+    emit("  %snext = load ptr, ptr %sword");
+    emit("  store ptr %snext, ptr @arrow_dead_structs");
+    emit("  %sn = load i64, ptr %s");
+    emit("  br label %scond");
+    emit("scond:");
+    emit("  %si = phi i64 [ 0, %struct ], [ %sinc, %sbody ]");
+    emit("  %smore = icmp slt i64 %si, %sn");
+    emit("  br i1 %smore, label %sbody, label %send");
+    emit("sbody:");
+    emit("  %sinc = add i64 %si, 1");
+    emit("  %sfp = getelementptr i64, ptr %s, i64 %sinc");
+    emit("  %scell = load i64, ptr %sfp");
+    emit("  call i64 @arrow_cell_release(i64 %scell)");
+    emit("  br label %scond");
+    emit("send:");
+    emit("  br i1 %keep, label %smark, label %sfree");
+    emit("smark:");
+    emit("  store i64 -2, ptr %sword");
+    emit("  store i64 0, ptr %s");
+    emit("  br label %next");
+    emit("sfree:");
+    emit("  store i64 0, ptr %sword");
+    emit("  store i64 0, ptr %s");
+    emit("  %ssmall = icmp ult i64 %sn, 32");
+    emit("  br i1 %ssmall, label %slist, label %sbig");
+    emit("slist:");
+    emit("  %slp = getelementptr [32 x ptr], ptr @arrow_structs, i64 0, i64 %sn");
+    emit("  %shead = load ptr, ptr %slp");
+    emit("  %slink = getelementptr i64, ptr %sword, i64 2");
+    emit("  store ptr %shead, ptr %slink");
+    emit("  store ptr %sword, ptr %slp");
+    emit("  br label %next");
+    emit("sbig:");
+    emit("  call void @free(ptr %sword)");
+    emit("  br label %next");
+    emit("fns:");
+    emit("  %f = load ptr, ptr @arrow_dead_fns");
+    emit("  %no_fn = icmp eq ptr %f, null");
+    emit("  br i1 %no_fn, label %finish, label %closure");
+    emit("closure:");
+    emit("  %fword = getelementptr i64, ptr %f, i64 -1");
+    emit("  %fnext = load ptr, ptr %fword");
+    emit("  store ptr %fnext, ptr @arrow_dead_fns");
+    emit("  %fnp = getelementptr i64, ptr %f, i64 1");
+    emit("  %fboxes = load i64, ptr %fnp");
+    emit("  br label %fcond");
+    emit("fcond:");
+    emit("  %fi = phi i64 [ 0, %closure ], [ %finc, %fbody ]");
+    emit("  %fmore = icmp slt i64 %fi, %fboxes");
+    emit("  br i1 %fmore, label %fbody, label %fend");
+    emit("fbody:");
+    emit("  %fat = add i64 %fi, 2");
+    emit("  %fbp = getelementptr i64, ptr %f, i64 %fat");
+    emit("  %fbox = load i64, ptr %fbp");
+    emit("  call i64 @arrow_box_release(i64 %fbox)");
+    emit("  %finc = add i64 %fi, 1");
+    emit("  br label %fcond");
+    emit("fend:");
+    emit("  br i1 %keep, label %fmark, label %ffree");
+    emit("fmark:");
+    emit("  store i64 -2, ptr %fword");
+    emit("  store ptr @arrow_freed_call, ptr %f");
+    emit("  store i64 0, ptr %fnp");
+    emit("  br label %next");
+    emit("ffree:");
+    emit("  %fsmall = icmp ult i64 %fboxes, 8");
+    emit("  br i1 %fsmall, label %flist, label %fbig");
+    emit("flist:");
+    emit("  %flp = getelementptr [8 x ptr], ptr @arrow_fn_blocks, i64 0, i64 %fboxes");
+    emit("  %fhead = load ptr, ptr %flp");
+    emit("  store ptr %fhead, ptr %f");
+    emit("  store i64 0, ptr %fword");
+    emit("  store ptr %fword, ptr %flp");
+    emit("  br label %next");
+    emit("fbig:");
+    emit("  call void @free(ptr %fword)");
+    emit("  br label %next");
+    emit("finish:");
+    emit("  store i64 0, ptr @arrow_draining");
+    emit("  br label %out");
+    emit("out:");
+    emit("  ret void");
+    emit("}");
+    emit("");
+    // A counted copy of a C string; null for null.
+    emit("define ptr @arrow_str_copy(ptr %c) {");
+    emit("entry:");
+    emit("  %cv = ptrtoint ptr %c to i64");
+    emit("  %is_null = icmp eq i64 %cv, 0");
+    emit("  br i1 %is_null, label %none, label %copy");
+    emit("copy:");
+    emit("  %n = call i64 @strlen(ptr %c)");
+    emit("  %s = call ptr @arrow_str_new(i64 %n)");
+    emit("  call ptr @strcpy(ptr %s, ptr %c)");
+    emit("  ret ptr %s");
+    emit("none:");
+    emit("  ret ptr null");
+    emit("}");
+    emit("");
+}
+
+// arrow_itoa(i64 %val) -> ptr
+fn emit_itoa_helper() {
+    emit("define ptr @arrow_itoa(i64 %val) {");
+    emit("entry:");
+    emit("  %buf = call ptr @arrow_str_new(i64 23)");
+    emit("  %tmp = alloca [24 x i8]");
+    emit("  %pos = alloca i64");
+    emit("  %cur = alloca i64");
+    emit("  %wp = alloca i64");
+    emit("  store i64 0, ptr %wp");
+    // Handle zero
+    emit("  %is_zero = icmp eq i64 %val, 0");
+    emit("  br i1 %is_zero, label %zero, label %check_neg");
+    emit("zero:");
+    emit("  store i8 48, ptr %buf");
+    emit("  %zp = getelementptr i8, ptr %buf, i64 1");
+    emit("  store i8 0, ptr %zp");
+    emit("  %zlenp = getelementptr i64, ptr %buf, i64 -2");
+    emit("  store i64 1, ptr %zlenp");
+    emit("  ret ptr %buf");
+    // Handle negative
+    emit("check_neg:");
+    emit("  %is_neg = icmp slt i64 %val, 0");
+    emit("  br i1 %is_neg, label %neg, label %start");
+    emit("neg:");
+    emit("  store i8 45, ptr %buf");
+    emit("  store i64 1, ptr %wp");
+    emit("  %abs = sub i64 0, %val");
+    emit("  store i64 %abs, ptr %cur");
+    emit("  store i64 0, ptr %pos");
+    emit("  br label %dloop");
+    emit("start:");
+    emit("  store i64 %val, ptr %cur");
+    emit("  store i64 0, ptr %pos");
+    emit("  br label %dloop");
+    // Extract digits into tmp (reversed)
+    emit("dloop:");
+    emit("  %c = load i64, ptr %cur");
+    emit("  %d = srem i64 %c, 10");
+    emit("  %ch = add i64 %d, 48");
+    emit("  %ch8 = trunc i64 %ch to i8");
+    emit("  %p = load i64, ptr %pos");
+    emit("  %tp = getelementptr i8, ptr %tmp, i64 %p");
+    emit("  store i8 %ch8, ptr %tp");
+    emit("  %p1 = add i64 %p, 1");
+    emit("  store i64 %p1, ptr %pos");
+    emit("  %nc = sdiv i64 %c, 10");
+    emit("  store i64 %nc, ptr %cur");
+    emit("  %more = icmp sgt i64 %nc, 0");
+    emit("  br i1 %more, label %dloop, label %rev");
+    // Reverse copy from tmp into buf (after optional '-')
+    emit("rev:");
+    emit("  %len = load i64, ptr %pos");
+    emit("  %ri = alloca i64");
+    emit("  store i64 0, ptr %ri");
+    emit("  br label %rcond");
+    emit("rcond:");
+    emit("  %r = load i64, ptr %ri");
+    emit("  %rdone = icmp slt i64 %r, %len");
+    emit("  br i1 %rdone, label %rbody, label %rend");
+    emit("rbody:");
+    emit("  %r2 = load i64, ptr %ri");
+    emit("  %src_idx = sub i64 %len, %r2");
+    emit("  %src_idx2 = sub i64 %src_idx, 1");
+    emit("  %sp = getelementptr i8, ptr %tmp, i64 %src_idx2");
+    emit("  %sc = load i8, ptr %sp");
+    emit("  %w = load i64, ptr %wp");
+    emit("  %dst_idx = add i64 %w, %r2");
+    emit("  %dp = getelementptr i8, ptr %buf, i64 %dst_idx");
+    emit("  store i8 %sc, ptr %dp");
+    emit("  %r3 = add i64 %r2, 1");
+    emit("  store i64 %r3, ptr %ri");
+    emit("  br label %rcond");
+    emit("rend:");
+    // Null terminate
+    emit("  %w2 = load i64, ptr %wp");
+    emit("  %total = add i64 %w2, %len");
+    emit("  %ep = getelementptr i8, ptr %buf, i64 %total");
+    emit("  store i8 0, ptr %ep");
+    emit("  %lenp = getelementptr i64, ptr %buf, i64 -2");
+    emit("  store i64 %total, ptr %lenp");
+    emit("  ret ptr %buf");
+    emit("}");
+    emit("");
+}
+
+// ── Emit arena allocator helper ─────────
+
+fn emit_arena_helper() {
+    emit("@arena_base = global ptr null");
+    emit("@arena_offset = global i64 0");
+    emit("@arena_cap = global i64 0");
+    emit("");
+    emit("define void @arena_init(i64 %size) {");
+    emit("entry:");
+    emit("  %p = call ptr @malloc(i64 %size)");
+    emit("  store ptr %p, ptr @arena_base");
+    emit("  store i64 0, ptr @arena_offset");
+    emit("  store i64 %size, ptr @arena_cap");
+    emit("  ret void");
+    emit("}");
+    emit("");
+    emit("define ptr @arena_alloc(i64 %size) {");
+    emit("entry:");
+    emit("  %off = load i64, ptr @arena_offset");
+    emit("  %cap = load i64, ptr @arena_cap");
+    emit("  %s1 = add i64 %size, 7");
+    emit("  %aligned = and i64 %s1, -8");
+    emit("  %new_off = add i64 %off, %aligned");
+    emit("  %fits = icmp sle i64 %new_off, %cap");
+    emit("  br i1 %fits, label %bump, label %fallback");
+    emit("fallback:");
+    emit("  %fb = call ptr @malloc(i64 %aligned)");
+    emit("  ret ptr %fb");
+    emit("bump:");
+    emit("  %base = load ptr, ptr @arena_base");
+    emit("  %ptr = getelementptr i8, ptr %base, i64 %off");
+    emit("  store i64 %new_off, ptr @arena_offset");
+    emit("  ret ptr %ptr");
+    emit("}");
+    emit("");
+}
+
+// ── Emit safe strcmp helper ─────────────
+// Handles "any" type comparisons safely: if either value looks like
+// a small integer (< 1MB), use pointer/integer comparison.
+// Otherwise, treat as string pointers and use strcmp.
+fn emit_safe_strcmp_helper() {
+    emit("define i32 @arrow_safe_strcmp(ptr %a, ptr %b) {");
+    emit("entry:");
+    emit("  %ai = ptrtoint ptr %a to i64");
+    emit("  %bi = ptrtoint ptr %b to i64");
+    emit("  %a_small = icmp ult i64 %ai, 1048576");
+    emit("  %b_small = icmp ult i64 %bi, 1048576");
+    emit("  %either_small = or i1 %a_small, %b_small");
+    emit("  br i1 %either_small, label %intcmp, label %strcmp");
+    emit("strcmp:");
+    emit("  %sr = call i32 @strcmp(ptr %a, ptr %b)");
+    emit("  ret i32 %sr");
+    emit("intcmp:");
+    // Real 3-way compare so the result works for <, >, <=, >= as well as = / !=.
+    // Returning i32 -1 / 0 / +1 mirrors strcmp's contract; the caller does
+    // `icmp <pred> i64 sc, 0` and gets the right answer for every relational op.
+    emit("  %lt = icmp slt i64 %ai, %bi");
+    emit("  %gt = icmp sgt i64 %ai, %bi");
+    emit("  %r1 = select i1 %lt, i32 -1, i32 0");
+    emit("  %ir = select i1 %gt, i32 1, i32 %r1");
+    emit("  ret i32 %ir");
+    emit("}");
+    emit("");
+
+    // arrow_to_str: runtime conversion of "any" value to string pointer
+    // If value < 1MB, it's an integer → convert via itoa
+    // Otherwise, it's already a string pointer → use as-is
+    emit("define ptr @arrow_to_str(i64 %val) {");
+    emit("entry:");
+    emit("  %small = icmp ult i64 %val, 1048576");
+    emit("  br i1 %small, label %do_itoa, label %use_ptr");
+    emit("do_itoa:");
+    emit("  %s = call ptr @arrow_itoa(i64 %val)");
+    emit("  ret ptr %s");
+    emit("use_ptr:");
+    emit("  %p = inttoptr i64 %val to ptr");
+    emit("  ret ptr %p");
+    emit("}");
+    emit("");
+}
+
+// ── Emit push helper ────────────────────
+
+// An array value is the address of a header [len, cap, slots] that never
+// moves; `slots` is the address of the elements, which arrow_push moves
+// when they are full. Every reference to the array holds the header, so
+// all of them see the push. An element holds a reference to its cell:
+// arrow_push and arrow_index_set take over the one their caller has for
+// the new cell, arrow_index_set lets go of the cell it replaces, and
+// arrow_pop hands the element's reference to its caller.
+fn emit_push_helper() {
+    emit("define i64 @arrow_push(i64 %arr.i, i64 %val) {");
+    emit("entry:");
+    emit("  %h = inttoptr i64 %arr.i to ptr");
+    emit("  %len = load i64, ptr %h");
+    emit("  %capp = getelementptr i64, ptr %h, i64 1");
+    emit("  %cap = load i64, ptr %capp");
+    emit("  %dp = getelementptr i64, ptr %h, i64 2");
+    emit("  %data = load ptr, ptr %dp");
+    emit("  %full = icmp sge i64 %len, %cap");
+    emit("  br i1 %full, label %grow, label %store");
+    emit("grow:");
+    emit("  %dbl = mul i64 %cap, 2");
+    emit("  %tiny = icmp slt i64 %dbl, 4");
+    emit("  %newcap = select i1 %tiny, i64 4, i64 %dbl");
+    emit("  %newbytes = mul i64 %newcap, 8");
+    emit("  %moved = call ptr @realloc(ptr %data, i64 %newbytes)");
+    emit("  store i64 %newcap, ptr %capp");
+    emit("  store ptr %moved, ptr %dp");
+    emit("  br label %store");
+    emit("store:");
+    emit("  %slots = phi ptr [ %data, %entry ], [ %moved, %grow ]");
+    emit("  %ep = getelementptr i64, ptr %slots, i64 %len");
+    emit("  store i64 %val, ptr %ep");
+    emit("  %nlen = add i64 %len, 1");
+    emit("  store i64 %nlen, ptr %h");
+    emit("  ret i64 %arr.i");
+    emit("}");
+    emit("");
+}
+
+// ── Emit array concat helper ────────────
+// arrow_array_concat(a, b) allocates a fresh array containing the elements
+// of `a` followed by `b`. Used to lower `arr_a + arr_b` at the IR level.
+
+fn emit_array_concat_helper() {
+    emit("define i64 @arrow_array_concat(i64 %a.i, i64 %b.i) {");
+    emit("entry:");
+    emit("  %a = inttoptr i64 %a.i to ptr");
+    emit("  %b = inttoptr i64 %b.i to ptr");
+    emit("  %alen = load i64, ptr %a");
+    emit("  %blen = load i64, ptr %b");
+    emit("  %adp = getelementptr i64, ptr %a, i64 2");
+    emit("  %adata = load ptr, ptr %adp");
+    emit("  %bdp = getelementptr i64, ptr %b, i64 2");
+    emit("  %bdata = load ptr, ptr %bdp");
+    emit("  %newlen = add i64 %alen, %blen");
+    emit("  %hi = call i64 @arrow_array_new(i64 %newlen)");
+    emit("  %h = inttoptr i64 %hi to ptr");
+    emit("  %dp = getelementptr i64, ptr %h, i64 2");
+    emit("  %data = load ptr, ptr %dp");
+    emit("  %ai_slot = alloca i64");
+    emit("  store i64 0, ptr %ai_slot");
+    emit("  br label %a_cond");
+    emit("a_cond:");
+    emit("  %ai = load i64, ptr %ai_slot");
+    emit("  %a_done = icmp sge i64 %ai, %alen");
+    emit("  br i1 %a_done, label %b_start, label %a_body");
+    emit("a_body:");
+    emit("  %a_src = getelementptr i64, ptr %adata, i64 %ai");
+    emit("  %a_val = load i64, ptr %a_src");
+    emit("  call i64 @arrow_cell_retain(i64 %a_val)");
+    emit("  %a_dst = getelementptr i64, ptr %data, i64 %ai");
+    emit("  store i64 %a_val, ptr %a_dst");
+    emit("  %ai_next = add i64 %ai, 1");
+    emit("  store i64 %ai_next, ptr %ai_slot");
+    emit("  br label %a_cond");
+    emit("b_start:");
+    emit("  %bi_slot = alloca i64");
+    emit("  store i64 0, ptr %bi_slot");
+    emit("  br label %b_cond");
+    emit("b_cond:");
+    emit("  %bi = load i64, ptr %bi_slot");
+    emit("  %b_done = icmp sge i64 %bi, %blen");
+    emit("  br i1 %b_done, label %done, label %b_body");
+    emit("b_body:");
+    emit("  %b_src = getelementptr i64, ptr %bdata, i64 %bi");
+    emit("  %b_val = load i64, ptr %b_src");
+    emit("  call i64 @arrow_cell_retain(i64 %b_val)");
+    emit("  %b_dst_idx = add i64 %bi, %alen");
+    emit("  %b_dst = getelementptr i64, ptr %data, i64 %b_dst_idx");
+    emit("  store i64 %b_val, ptr %b_dst");
+    emit("  %bi_next = add i64 %bi, 1");
+    emit("  store i64 %bi_next, ptr %bi_slot");
+    emit("  br label %b_cond");
+    emit("done:");
+    emit("  %ri = ptrtoint ptr %h to i64");
+    emit("  ret i64 %ri");
+    emit("}");
+    emit("");
+}
+
+fn emit_pop_helper() {
+    // arrow_pop(arr) -> element at index len-1; decrements len in place.
+    // On empty array: prints "Error: pop from empty array" and exits(1).
+    emit("@.str.pop_empty = private constant [29 x i8] c\"Error: pop from empty array\\0A\\00\"");
+    emit("define i64 @arrow_pop(i64 %arr.i) {");
+    emit("entry:");
+    emit("  %h = inttoptr i64 %arr.i to ptr");
+    emit("  %len = load i64, ptr %h");
+    emit("  %empty = icmp sle i64 %len, 0");
+    emit("  br i1 %empty, label %fail, label %ok");
+    emit("fail:");
+    emit("  call i32 @printf(ptr @.str.pop_empty)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("ok:");
+    emit("  %newlen = sub i64 %len, 1");
+    emit("  %dp = getelementptr i64, ptr %h, i64 2");
+    emit("  %data = load ptr, ptr %dp");
+    emit("  %ep = getelementptr i64, ptr %data, i64 %newlen");
+    emit("  %val = load i64, ptr %ep");
+    emit("  store i64 %newlen, ptr %h");
+    emit("  ret i64 %val");
+    emit("}");
+    emit("");
+}
+
+// ── Emit runtime trap helpers ───────────
+//
+// Bounds-checked element access, checked string indexing, and
+// zero-checked integer division/modulo. On an invalid operation each
+// helper prints the exact one-line message the interpreter prints and
+// exits with code 1, so interp/native parity extends to failing
+// programs. An array's length is the first word of its header; a
+// string's is kept two words before its bytes.
+fn emit_trap_helpers() {
+    emit("@.rt.oob = private constant [47 x i8] c\"Error: Index %lld out of bounds (length %lld)\\0A\\00\"");
+    emit("@.rt.div0 = private constant [25 x i8] c\"Error: Division by zero\\0A\\00\"");
+    emit("@.rt.mod0 = private constant [23 x i8] c\"Error: Modulo by zero\\0A\\00\"");
+    emit("define i64 @arrow_index_get(i64 %arr.i, i64 %idx) {");
+    emit("entry:");
+    emit("  %h = inttoptr i64 %arr.i to ptr");
+    emit("  %len = load i64, ptr %h");
+    emit("  %neg = icmp slt i64 %idx, 0");
+    emit("  %big = icmp sge i64 %idx, %len");
+    emit("  %bad = or i1 %neg, %big");
+    emit("  br i1 %bad, label %trap, label %ok");
+    emit("trap:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.oob, i64 %idx, i64 %len)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("ok:");
+    emit("  %dp = getelementptr i64, ptr %h, i64 2");
+    emit("  %data = load ptr, ptr %dp");
+    emit("  %ep = getelementptr i64, ptr %data, i64 %idx");
+    emit("  %v = load i64, ptr %ep");
+    emit("  ret i64 %v");
+    emit("}");
+    emit("");
+    emit("define void @arrow_index_set(i64 %arr.i, i64 %idx, i64 %val) {");
+    emit("entry:");
+    emit("  %h = inttoptr i64 %arr.i to ptr");
+    emit("  %len = load i64, ptr %h");
+    emit("  %neg = icmp slt i64 %idx, 0");
+    emit("  %big = icmp sge i64 %idx, %len");
+    emit("  %bad = or i1 %neg, %big");
+    emit("  br i1 %bad, label %trap, label %ok");
+    emit("trap:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.oob, i64 %idx, i64 %len)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("ok:");
+    emit("  %dp = getelementptr i64, ptr %h, i64 2");
+    emit("  %data = load ptr, ptr %dp");
+    emit("  %ep = getelementptr i64, ptr %data, i64 %idx");
+    emit("  %old = load i64, ptr %ep");
+    emit("  store i64 %val, ptr %ep");
+    emit("  call i64 @arrow_cell_release(i64 %old)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_char_at(i64 %s.i, i64 %idx) {");
+    emit("entry:");
+    emit("  %sp = inttoptr i64 %s.i to ptr");
+    emit("  %lenp = getelementptr i64, ptr %sp, i64 -2");
+    emit("  %len = load i64, ptr %lenp");
+    emit("  %neg = icmp slt i64 %idx, 0");
+    emit("  %big = icmp sge i64 %idx, %len");
+    emit("  %bad = or i1 %neg, %big");
+    emit("  br i1 %bad, label %trap, label %ok");
+    emit("trap:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.oob, i64 %idx, i64 %len)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("ok:");
+    emit("  %ep = getelementptr i8, ptr %sp, i64 %idx");
+    emit("  %ch = load i8, ptr %ep");
+    emit("  %buf = call ptr @arrow_str_new(i64 1)");
+    emit("  store i8 %ch, ptr %buf");
+    emit("  %np = getelementptr i8, ptr %buf, i64 1");
+    emit("  store i8 0, ptr %np");
+    emit("  %r = ptrtoint ptr %buf to i64");
+    emit("  ret i64 %r");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_div(i64 %a, i64 %b) {");
+    emit("entry:");
+    emit("  %z = icmp eq i64 %b, 0");
+    emit("  br i1 %z, label %trap, label %ok");
+    emit("trap:");
+    emit("  call i32 @printf(ptr @.rt.div0)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("ok:");
+    emit("  %q = sdiv i64 %a, %b");
+    emit("  ret i64 %q");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_rem(i64 %a, i64 %b) {");
+    emit("entry:");
+    emit("  %z = icmp eq i64 %b, 0");
+    emit("  br i1 %z, label %trap, label %ok");
+    emit("trap:");
+    emit("  call i32 @printf(ptr @.rt.mod0)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("ok:");
+    emit("  %q = srem i64 %a, %b");
+    emit("  ret i64 %q");
+    emit("}");
+    emit("");
+    // int(x): the fraction is dropped; NaN gives 0 and a value outside the
+    // int range gives the nearest end of it.
+    emit("define i64 @arrow_float_to_int(i64 %bits) {");
+    emit("entry:");
+    emit("  %d = bitcast i64 %bits to double");
+    emit("  %nan = fcmp uno double %d, %d");
+    emit("  br i1 %nan, label %zero, label %hi");
+    emit("zero:");
+    emit("  ret i64 0");
+    emit("hi:");
+    emit("  %big = fcmp oge double %d, 0x43E0000000000000");
+    emit("  br i1 %big, label %max, label %lo");
+    emit("max:");
+    emit("  ret i64 9223372036854775807");
+    emit("lo:");
+    emit("  %small = fcmp ole double %d, 0xC3E0000000000000");
+    emit("  br i1 %small, label %min, label %conv");
+    emit("min:");
+    emit("  ret i64 -9223372036854775808");
+    emit("conv:");
+    emit("  %r = fptosi double %d to i64");
+    emit("  ret i64 %r");
+    emit("}");
+    emit("");
+    // Checked any-cell unwrap: the cell's tag must be the expected kind
+    // (want; 8 accepts str or array) or opaque (7). A mismatch prints
+    // the interpreter's error line and exits 1. Emission side:
+    // ir_unwrap_any_checked.
+    emit("@.rt.anyexp = private constant [35 x i8] c\"Error: expected %s in any, got %s\\0A\\00\"");
+    emit("@.rt.kint = private constant [4 x i8] c\"int\\00\"");
+    emit("@.rt.kfloat = private constant [6 x i8] c\"float\\00\"");
+    emit("@.rt.kbool = private constant [5 x i8] c\"bool\\00\"");
+    emit("@.rt.kstr = private constant [4 x i8] c\"str\\00\"");
+    emit("@.rt.karr = private constant [6 x i8] c\"array\\00\"");
+    emit("@.rt.kstruct = private constant [7 x i8] c\"struct\\00\"");
+    emit("@.rt.kfn = private constant [3 x i8] c\"fn\\00\"");
+    emit("@.rt.kopq = private constant [7 x i8] c\"opaque\\00\"");
+    emit("@.rt.knone = private constant [5 x i8] c\"none\\00\"");
+    emit("@.rt.kfreed = private constant [14 x i8] c\"a freed value\\00\"");
+    emit("@.rt.knames = private constant [11 x ptr] [ptr @.rt.kint, ptr @.rt.kfloat, ptr @.rt.kbool, ptr @.rt.kstr, ptr @.rt.karr, ptr @.rt.kstruct, ptr @.rt.kfn, ptr @.rt.kopq, ptr @.rt.kopq, ptr @.rt.knone, ptr @.rt.kfreed]");
+    emit("define i64 @arrow_any_unwrap(i64 %cell.i, i64 %want) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell.i to ptr");
+    emit("  %tag.half = load i32, ptr %p");
+    emit("  %tag = zext i32 %tag.half to i64");
+    emit("  %pp = getelementptr i64, ptr %p, i64 1");
+    emit("  %pay = load i64, ptr %pp");
+    emit("  %eq = icmp eq i64 %tag, %want");
+    emit("  br i1 %eq, label %ok, label %ck7");
+    emit("ck7:");
+    emit("  %is7 = icmp eq i64 %tag, 7");
+    emit("  br i1 %is7, label %ok, label %ck8");
+    emit("ck8:");
+    emit("  %w8 = icmp eq i64 %want, 8");
+    emit("  br i1 %w8, label %idx, label %trap");
+    emit("idx:");
+    emit("  %t3 = icmp eq i64 %tag, 3");
+    emit("  %t4 = icmp eq i64 %tag, 4");
+    emit("  %tidx = or i1 %t3, %t4");
+    emit("  br i1 %tidx, label %ok, label %trap");
+    emit("ok:");
+    emit("  ret i64 %pay");
+    emit("trap:");
+    emit("  %wi = select i1 %w8, i64 4, i64 %want");
+    emit("  %gw = getelementptr ptr, ptr @.rt.knames, i64 %wi");
+    emit("  %wname = load ptr, ptr %gw");
+    emit("  %gt = getelementptr ptr, ptr @.rt.knames, i64 %tag");
+    emit("  %tname = load ptr, ptr %gt");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.anyexp, ptr %wname, ptr %tname)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("}");
+    emit("");
+    // The payload of a cell for a slot of unknown type, where nothing is
+    // counted: a string, an array, a struct or an arrow fn value is never
+    // freed from here on.
+    emit("define i64 @arrow_any_raw(i64 %cell.i) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell.i to ptr");
+    emit("  %tag = load i32, ptr %p");
+    emit("  %pp = getelementptr i64, ptr %p, i64 1");
+    emit("  %pay = load i64, ptr %pp");
+    emit("  switch i32 %tag, label %done [ i32 3, label %pin_str");
+    emit("    i32 4, label %pin_object");
+    emit("    i32 5, label %pin_object");
+    emit("    i32 6, label %pin_object ]");
+    emit("pin_str:");
+    emit("  call i64 @arrow_str_pin(i64 %pay)");
+    emit("  br label %done");
+    emit("pin_object:");
+    emit("  call i64 @arrow_obj_pin(i64 %pay)");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 %pay");
+    emit("}");
+    emit("");
+}
+
+// ── Emit tagged-any runtime helpers ─────
+//
+// Dispatchers for tagged any-cells: exact printing/formatting, a 3-way
+// dynamic compare (same-kind compares by kind, different kinds are never
+// equal, opaque falls back to the magnitude heuristic) with the
+// same-kind check an ordering comparison makes first, and a to-string
+// used by concatenation. Cells share the union layout; tags are the
+// universal namespace from any_tag_of.
+fn emit_dyn_helpers() {
+    emit("@.dyn.arr = private constant [8 x i8] c\"<array>\\00\"");
+    emit("@.dyn.struct = private constant [9 x i8] c\"<struct>\\00\"");
+    emit("@.dyn.fnv = private constant [5 x i8] c\"<fn>\\00\"");
+    emit("@.dyn.none = private constant [5 x i8] c\"none\\00\"");
+    emit("@.ps_lb = private constant [2 x i8] c\"{\\00\"");
+    emit("@.ps_rb = private constant [2 x i8] c\"}\\00\"");
+    emit("@.ps_nm = private constant [5 x i8] c\"%s: \\00\"");
+    emit("@.dyn.true = private constant [5 x i8] c\"true\\00\"");
+    emit("@.dyn.false = private constant [6 x i8] c\"false\\00\"");
+    emit("define void @arrow_print_dyn(i64 %cell) {");
+    emit("entry:");
+    emit("  %cp = inttoptr i64 %cell to ptr");
+    emit("  %tag.half = load i32, ptr %cp");
+    emit("  %tag = zext i32 %tag.half to i64");
+    emit("  %pp = getelementptr i64, ptr %cp, i64 1");
+    emit("  %pay = load i64, ptr %pp");
+    emit("  switch i64 %tag, label %opq [ i64 0, label %ti");
+    emit("    i64 1, label %tf");
+    emit("    i64 2, label %tb");
+    emit("    i64 3, label %ts");
+    emit("    i64 4, label %ta");
+    emit("    i64 5, label %tt");
+    emit("    i64 6, label %tn");
+    emit("    i64 9, label %tnone ]");
+    emit("ti:");
+    emit("  call i32 (ptr, ...) @printf(ptr @fmt_int, i64 %pay)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("tf:");
+    emit("  call void @arrow_print_float(i64 %pay)");
+    emit("  ret void");
+    emit("tb:");
+    emit("  call void @arrow_print_bool(i64 %pay)");
+    emit("  ret void");
+    emit("ts:");
+    emit("  %sp = inttoptr i64 %pay to ptr");
+    emit("  call i32 @puts(ptr %sp)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("ta:");
+    emit("  call void @arrow_format_arr(i64 %pay)");
+    emit("  call i32 (ptr, ...) @printf(ptr @.pa_nl)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("tt:");
+    emit("  call void @arrow_format_struct(i64 %pay)");
+    emit("  call void @arrow_print_newline()");
+    emit("  ret void");
+    emit("tn:");
+    emit("  call i32 @puts(ptr @.dyn.fnv)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("tnone:");
+    emit("  call i32 @puts(ptr @.dyn.none)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("opq:");
+    emit("  call void @arrow_print_any(i64 %pay)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+    emit("define void @arrow_format_dyn(i64 %cell) {");
+    emit("entry:");
+    emit("  %cp = inttoptr i64 %cell to ptr");
+    emit("  %tag.half = load i32, ptr %cp");
+    emit("  %tag = zext i32 %tag.half to i64");
+    emit("  %pp = getelementptr i64, ptr %cp, i64 1");
+    emit("  %pay = load i64, ptr %pp");
+    emit("  switch i64 %tag, label %opq [ i64 0, label %ti");
+    emit("    i64 1, label %tf");
+    emit("    i64 2, label %tb");
+    emit("    i64 3, label %ts");
+    emit("    i64 4, label %ta");
+    emit("    i64 5, label %tt");
+    emit("    i64 6, label %tn");
+    emit("    i64 9, label %tnone ]");
+    emit("ti:");
+    emit("  call void @arrow_format_int(i64 %pay)");
+    emit("  ret void");
+    emit("tf:");
+    emit("  call void @arrow_format_float(i64 %pay)");
+    emit("  ret void");
+    emit("tb:");
+    emit("  call void @arrow_format_bool(i64 %pay)");
+    emit("  ret void");
+    emit("ts:");
+    emit("  call void @arrow_format_str_q(i64 %pay)");
+    emit("  ret void");
+    emit("ta:");
+    emit("  call void @arrow_format_arr(i64 %pay)");
+    emit("  ret void");
+    emit("tt:");
+    emit("  call void @arrow_format_struct(i64 %pay)");
+    emit("  ret void");
+    emit("tn:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.dyn.fnv)");
+    emit("  ret void");
+    emit("tnone:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.dyn.none)");
+    emit("  ret void");
+    emit("opq:");
+    emit("  call void @arrow_format_any(i64 %pay)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+    emit("define void @arrow_format_struct(i64 %pay) {");
+    emit("entry:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.ps_lb)");
+    emit("  %sp = inttoptr i64 %pay to ptr");
+    emit("  %n = load i64, ptr %sp");
+    emit("  br label %loop");
+    emit("loop:");
+    emit("  %i = phi i64 [ 0, %entry ], [ %ni, %next ]");
+    emit("  %more = icmp slt i64 %i, %n");
+    emit("  br i1 %more, label %elem, label %done");
+    emit("elem:");
+    emit("  %first = icmp eq i64 %i, 0");
+    emit("  br i1 %first, label %noc, label %comma");
+    emit("comma:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.pa_cm)");
+    emit("  br label %noc");
+    emit("noc:");
+    emit("  %nsi = add i64 %n, 1");
+    emit("  %nsj = add i64 %nsi, %i");
+    emit("  %npp = getelementptr i64, ptr %sp, i64 %nsj");
+    emit("  %np = load i64, ptr %npp");
+    emit("  %npr = inttoptr i64 %np to ptr");
+    emit("  call i32 (ptr, ...) @printf(ptr @.ps_nm, ptr %npr)");
+    emit("  %vsi = add i64 %i, 1");
+    emit("  %vpp = getelementptr i64, ptr %sp, i64 %vsi");
+    emit("  %vc = load i64, ptr %vpp");
+    emit("  call void @arrow_format_dyn(i64 %vc)");
+    emit("  br label %next");
+    emit("next:");
+    emit("  %ni = add i64 %i, 1");
+    emit("  br label %loop");
+    emit("done:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.ps_rb)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+    emit("define void @arrow_format_arr(i64 %pay) {");
+    emit("entry:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.pa_lb)");
+    emit("  %ap = inttoptr i64 %pay to ptr");
+    emit("  %n = load i64, ptr %ap");
+    emit("  br label %loop");
+    emit("loop:");
+    emit("  %i = phi i64 [ 0, %entry ], [ %ni, %next ]");
+    emit("  %more = icmp slt i64 %i, %n");
+    emit("  br i1 %more, label %elem, label %done");
+    emit("elem:");
+    emit("  %first = icmp eq i64 %i, 0");
+    emit("  br i1 %first, label %noc, label %comma");
+    emit("comma:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.pa_cm)");
+    emit("  br label %noc");
+    emit("noc:");
+    emit("  %e = call i64 @arrow_index_get(i64 %pay, i64 %i)");
+    emit("  call void @arrow_format_dyn(i64 %e)");
+    emit("  br label %next");
+    emit("next:");
+    emit("  %ni = add i64 %i, 1");
+    emit("  br label %loop");
+    emit("done:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.pa_rb)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_push_dyn(i64 %ac.i, i64 %cell) {");
+    emit("entry:");
+    emit("  %acp = inttoptr i64 %ac.i to ptr");
+    emit("  %app = getelementptr i64, ptr %acp, i64 1");
+    emit("  %ap = load i64, ptr %app");
+    emit("  call i64 @arrow_push(i64 %ap, i64 %cell)");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_iset_dyn(i64 %ap, i64 %i, i64 %cell) {");
+    emit("entry:");
+    emit("  call void @arrow_index_set(i64 %ap, i64 %i, i64 %cell)");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("@.rt.nomatch = private constant [45 x i8] c\"Error: match expression had no matching arm\\0A\\00\"");
+    emit("define i64 @arrow_match_none() {");
+    emit("entry:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.nomatch)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("}");
+    emit("");
+    // Does %cell hold the array or fn member that %word names (see
+    // union_word)? Yes when it was stored as that member. No when it was
+    // stored as another member of the same union. A cell stored as a
+    // member of no union, or of another one, came through code that knows
+    // no types: nothing in an array or a fn tells two such members apart,
+    // so the first arm of its kind takes it.
+    emit("define i64 @arrow_union_is(i64 %cell, i64 %tag, i64 %word) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell to ptr");
+    emit("  %t.half = load i32, ptr %p");
+    emit("  %t = zext i32 %t.half to i64");
+    emit("  %kind = icmp eq i64 %t, %tag");
+    emit("  br i1 %kind, label %word1, label %no");
+    emit("word1:");
+    emit("  %mp = getelementptr i64, ptr %p, i64 2");
+    emit("  %m = load i64, ptr %mp");
+    emit("  %same = icmp eq i64 %m, %word");
+    emit("  br i1 %same, label %yes, label %other");
+    emit("other:");
+    emit("  %mu = lshr i64 %m, 8");
+    emit("  %wu = lshr i64 %word, 8");
+    emit("  %sibling = icmp eq i64 %mu, %wu");
+    emit("  br i1 %sibling, label %no, label %yes");
+    emit("yes:");
+    emit("  ret i64 1");
+    emit("no:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    // The same for a struct member, except that a struct that came
+    // through code that knows no types is that member when %like says it
+    // has the member's fields.
+    emit("define i64 @arrow_union_is_struct(i64 %cell, i64 %word, ptr %like) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell to ptr");
+    emit("  %t.half = load i32, ptr %p");
+    emit("  %t = zext i32 %t.half to i64");
+    emit("  %kind = icmp eq i64 %t, 5");
+    emit("  br i1 %kind, label %word1, label %no");
+    emit("word1:");
+    emit("  %mp = getelementptr i64, ptr %p, i64 2");
+    emit("  %m = load i64, ptr %mp");
+    emit("  %same = icmp eq i64 %m, %word");
+    emit("  br i1 %same, label %yes, label %other");
+    emit("other:");
+    emit("  %mu = lshr i64 %m, 8");
+    emit("  %wu = lshr i64 %word, 8");
+    emit("  %sibling = icmp eq i64 %mu, %wu");
+    emit("  br i1 %sibling, label %no, label %look");
+    emit("look:");
+    emit("  %pp = getelementptr i64, ptr %p, i64 1");
+    emit("  %s = load i64, ptr %pp");
+    emit("  %r = call i64 %like(i64 %s)");
+    emit("  ret i64 %r");
+    emit("yes:");
+    emit("  ret i64 1");
+    emit("no:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    // Does %cell hold a struct that %like takes?
+    emit("define i64 @arrow_look_struct(i64 %cell, ptr %like) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell to ptr");
+    emit("  %t.half = load i32, ptr %p");
+    emit("  %t = zext i32 %t.half to i64");
+    emit("  %kind = icmp eq i64 %t, 5");
+    emit("  br i1 %kind, label %look, label %no");
+    emit("look:");
+    emit("  %pp = getelementptr i64, ptr %p, i64 1");
+    emit("  %s = load i64, ptr %pp");
+    emit("  %r = call i64 %like(i64 %s)");
+    emit("  ret i64 %r");
+    emit("no:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    // A value of unknown type where a union is expected. %fits says
+    // whether a member takes it; an opaque value passes. Otherwise the
+    // program stops: %kinds names the kinds of the members and %mask has
+    // their bits, so a value of one of these kinds is a struct that no
+    // struct member takes.
+    emit("@.rt.nofit = private constant [39 x i8] c\"Error: %s fits no member of the union\\0A\\00\"");
+    emit("define i64 @arrow_union_check(i64 %cell, i64 %fits, ptr %kinds, i64 %mask) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell to ptr");
+    emit("  %t.half = load i32, ptr %p");
+    emit("  %t = zext i32 %t.half to i64");
+    emit("  %fit = icmp ne i64 %fits, 0");
+    emit("  %opaque = icmp eq i64 %t, 7");
+    emit("  %ok = or i1 %fit, %opaque");
+    emit("  br i1 %ok, label %yes, label %stop");
+    emit("yes:");
+    emit("  ret i64 %cell");
+    emit("stop:");
+    emit("  %gt = getelementptr ptr, ptr @.rt.knames, i64 %t");
+    emit("  %tname = load ptr, ptr %gt");
+    emit("  %bit = lshr i64 %mask, %t");
+    emit("  %low = and i64 %bit, 1");
+    emit("  %among = icmp ne i64 %low, 0");
+    emit("  br i1 %among, label %nofit, label %kind");
+    emit("nofit:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.nofit, ptr %tname)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("kind:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.anyexp, ptr %kinds, ptr %tname)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_struct_count_is(i64 %s, i64 %n) {");
+    emit("entry:");
+    emit("  %sp = inttoptr i64 %s to ptr");
+    emit("  %count = load i64, ptr %sp");
+    emit("  %eq = icmp eq i64 %count, %n");
+    emit("  %r = zext i1 %eq to i64");
+    emit("  ret i64 %r");
+    emit("}");
+    emit("");
+    // Does struct %s have a field %name whose cell has a tag of %mask (bit
+    // t set for tag t)? An opaque cell fits every mask.
+    emit("define i64 @arrow_struct_field_fits(i64 %s, ptr %name, i64 %mask) {");
+    emit("entry:");
+    emit("  %sp = inttoptr i64 %s to ptr");
+    emit("  %count = load i64, ptr %sp");
+    emit("  br label %cond");
+    emit("cond:");
+    emit("  %i = phi i64 [0, %entry], [%i1, %next]");
+    emit("  %more = icmp slt i64 %i, %count");
+    emit("  br i1 %more, label %body, label %miss");
+    emit("body:");
+    emit("  %ns1 = add i64 1, %count");
+    emit("  %ns2 = add i64 %ns1, %i");
+    emit("  %nsp = getelementptr i64, ptr %sp, i64 %ns2");
+    emit("  %ni = load i64, ptr %nsp");
+    emit("  %np = inttoptr i64 %ni to ptr");
+    emit("  %cmp = call i32 @strcmp(ptr %np, ptr %name)");
+    emit("  %eq = icmp eq i32 %cmp, 0");
+    emit("  br i1 %eq, label %found, label %next");
+    emit("next:");
+    emit("  %i1 = add i64 %i, 1");
+    emit("  br label %cond");
+    emit("found:");
+    emit("  %vs = add i64 %i, 1");
+    emit("  %vp = getelementptr i64, ptr %sp, i64 %vs");
+    emit("  %cell = load i64, ptr %vp");
+    emit("  %cp = inttoptr i64 %cell to ptr");
+    emit("  %tag.half = load i32, ptr %cp");
+    emit("  %tag = zext i32 %tag.half to i64");
+    emit("  %sh = and i64 %tag, 63");
+    emit("  %bit = lshr i64 %mask, %sh");
+    emit("  %one = and i64 %bit, 1");
+    emit("  %fits = icmp ne i64 %one, 0");
+    emit("  %opq = icmp eq i64 %tag, 7");
+    emit("  %ok = or i1 %fits, %opq");
+    emit("  %r = zext i1 %ok to i64");
+    emit("  ret i64 %r");
+    emit("miss:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    // %cur, unless %cell was stored as the member that %from names: then
+    // a cell for the same value stored as the member that %to names. The
+    // caller receives a reference either way.
+    emit("define i64 @arrow_union_retag(i64 %cell, i64 %cur, i64 %tag, i64 %from, i64 %to) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell to ptr");
+    emit("  %t.half = load i32, ptr %p");
+    emit("  %t = zext i32 %t.half to i64");
+    emit("  %kind = icmp eq i64 %t, %tag");
+    emit("  br i1 %kind, label %word1, label %keep");
+    emit("word1:");
+    emit("  %mp = getelementptr i64, ptr %p, i64 2");
+    emit("  %m = load i64, ptr %mp");
+    emit("  %hit = icmp eq i64 %m, %from");
+    emit("  br i1 %hit, label %make, label %keep");
+    emit("make:");
+    emit("  %pp = getelementptr i64, ptr %p, i64 1");
+    emit("  %pay = load i64, ptr %pp");
+    emit("  %ci = call i64 @arrow_cell3(i64 %tag, i64 %pay, i64 %to)");
+    emit("  ret i64 %ci");
+    emit("keep:");
+    emit("  call i64 @arrow_cell_retain(i64 %cur)");
+    emit("  ret i64 %cur");
+    emit("}");
+    emit("");
+    emit("define i32 @arrow_dyn_cmp(i64 %t1, i64 %p1, i64 %t2, i64 %p2) {");
+    emit("entry:");
+    emit("  %o1 = icmp eq i64 %t1, 7");
+    emit("  %o2 = icmp eq i64 %t2, 7");
+    emit("  %opq = or i1 %o1, %o2");
+    emit("  br i1 %opq, label %heur, label %tags");
+    emit("heur:");
+    emit("  %hp1 = inttoptr i64 %p1 to ptr");
+    emit("  %hp2 = inttoptr i64 %p2 to ptr");
+    emit("  %hr = call i32 @arrow_safe_strcmp(ptr %hp1, ptr %hp2)");
+    emit("  ret i32 %hr");
+    emit("tags:");
+    emit("  %same = icmp eq i64 %t1, %t2");
+    emit("  br i1 %same, label %kind, label %tcmp");
+    emit("tcmp:");
+    emit("  %tlt = icmp slt i64 %t1, %t2");
+    emit("  %tr1 = select i1 %tlt, i32 -1, i32 1");
+    emit("  ret i32 %tr1");
+    emit("kind:");
+    emit("  %isstr = icmp eq i64 %t1, 3");
+    emit("  br i1 %isstr, label %scmp, label %kf");
+    emit("scmp:");
+    emit("  %sp1 = inttoptr i64 %p1 to ptr");
+    emit("  %sp2 = inttoptr i64 %p2 to ptr");
+    emit("  %sr = call i32 @strcmp(ptr %sp1, ptr %sp2)");
+    emit("  ret i32 %sr");
+    emit("kf:");
+    emit("  %isf = icmp eq i64 %t1, 1");
+    emit("  br i1 %isf, label %fcmp3, label %icmp3");
+    emit("fcmp3:");
+    emit("  %d1 = bitcast i64 %p1 to double");
+    emit("  %d2 = bitcast i64 %p2 to double");
+    emit("  %flt = fcmp olt double %d1, %d2");
+    emit("  %fgt = fcmp ogt double %d1, %d2");
+    emit("  %fr1 = select i1 %flt, i32 -1, i32 0");
+    emit("  %fr = select i1 %fgt, i32 1, i32 %fr1");
+    emit("  ret i32 %fr");
+    emit("icmp3:");
+    emit("  %lt = icmp slt i64 %p1, %p2");
+    emit("  %gt = icmp sgt i64 %p1, %p2");
+    emit("  %r1 = select i1 %lt, i32 -1, i32 0");
+    emit("  %ir = select i1 %gt, i32 1, i32 %r1");
+    emit("  ret i32 %ir");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_dyn_same_kind(i64 %t1, i64 %t2) {");
+    emit("entry:");
+    emit("  %same = icmp eq i64 %t1, %t2");
+    emit("  %o1 = icmp eq i64 %t1, 7");
+    emit("  %o2 = icmp eq i64 %t2, 7");
+    emit("  %so1 = or i1 %same, %o1");
+    emit("  %ok = or i1 %so1, %o2");
+    emit("  br i1 %ok, label %done, label %trap");
+    emit("trap:");
+    emit("  %gw = getelementptr ptr, ptr @.rt.knames, i64 %t1");
+    emit("  %wname = load ptr, ptr %gw");
+    emit("  %gt = getelementptr ptr, ptr @.rt.knames, i64 %t2");
+    emit("  %tname = load ptr, ptr %gt");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.anyexp, ptr %wname, ptr %tname)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("done:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+    emit("@.pa_lb = private constant [2 x i8] c\"[\\00\"");
+    emit("@.pa_cm = private constant [3 x i8] c\", \\00\"");
+    emit("@.pa_rb = private constant [2 x i8] c\"]\\00\"");
+    emit("@.pa_nl = private constant [2 x i8] c\"\\0A\\00\"");
+    emit("define i64 @arrow_dyn_index(i64 %tag, i64 %pay, i64 %i) {");
+    emit("entry:");
+    emit("  %is_str = icmp eq i64 %tag, 3");
+    emit("  br i1 %is_str, label %sidx, label %aidx");
+    emit("sidx:");
+    emit("  %nsi = call i64 @arrow_char_at(i64 %pay, i64 %i)");
+    emit("  %sci = call i64 @arrow_cell2(i64 3, i64 %nsi)");
+    emit("  call i64 @arrow_str_release(i64 %nsi)");
+    emit("  ret i64 %sci");
+    emit("aidx:");
+    emit("  %e = call i64 @arrow_index_get(i64 %pay, i64 %i)");
+    emit("  call i64 @arrow_cell_retain(i64 %e)");
+    emit("  ret i64 %e");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_dyn_len(i64 %tag, i64 %pay) {");
+    emit("entry:");
+    emit("  %is_str = icmp eq i64 %tag, 3");
+    emit("  br i1 %is_str, label %slen, label %alen");
+    emit("slen:");
+    emit("  %sp = inttoptr i64 %pay to ptr");
+    emit("  %lenp = getelementptr i64, ptr %sp, i64 -2");
+    emit("  %sl = load i64, ptr %lenp");
+    emit("  ret i64 %sl");
+    emit("alen:");
+    emit("  %ap = inttoptr i64 %pay to ptr");
+    emit("  %al = load i64, ptr %ap");
+    emit("  ret i64 %al");
+    emit("}");
+    emit("");
+    emit("define i64 @arrow_dyn_str(i64 %tag, i64 %pay) {");
+    emit("entry:");
+    emit("  switch i64 %tag, label %opq [ i64 0, label %ti");
+    emit("    i64 1, label %tf");
+    emit("    i64 2, label %tb");
+    emit("    i64 3, label %ts");
+    emit("    i64 4, label %ta");
+    emit("    i64 5, label %tt");
+    emit("    i64 6, label %tn");
+    emit("    i64 9, label %tnone ]");
+    emit("ti:");
+    emit("  %is = call ptr @arrow_itoa(i64 %pay)");
+    emit("  %ii = ptrtoint ptr %is to i64");
+    emit("  ret i64 %ii");
+    emit("tf:");
+    emit("  %fb = call ptr @arrow_str_new(i64 39)");
+    emit("  %d = bitcast i64 %pay to double");
+    emit("  call void @arrow_fmt_float_to(double %d, ptr %fb)");
+    emit("  call void @arrow_str_fit(ptr %fb)");
+    emit("  %fi = ptrtoint ptr %fb to i64");
+    emit("  ret i64 %fi");
+    emit("tb:");
+    emit("  %bz = icmp eq i64 %pay, 0");
+    emit("  %bp = select i1 %bz, ptr @.dyn.false, ptr @.dyn.true");
+    emit("  %bc = call ptr @arrow_str_copy(ptr %bp)");
+    emit("  %bi = ptrtoint ptr %bc to i64");
+    emit("  ret i64 %bi");
+    emit("ts:");
+    emit("  call i64 @arrow_str_retain(i64 %pay)");
+    emit("  ret i64 %pay");
+    emit("ta:");
+    emit("  %ai.c = call ptr @arrow_str_copy(ptr @.dyn.arr)");
+    emit("  %ai = ptrtoint ptr %ai.c to i64");
+    emit("  ret i64 %ai");
+    emit("tt:");
+    emit("  %ti2.c = call ptr @arrow_str_copy(ptr @.dyn.struct)");
+    emit("  %ti2 = ptrtoint ptr %ti2.c to i64");
+    emit("  ret i64 %ti2");
+    emit("tn:");
+    emit("  %ni.c = call ptr @arrow_str_copy(ptr @.dyn.fnv)");
+    emit("  %ni = ptrtoint ptr %ni.c to i64");
+    emit("  ret i64 %ni");
+    emit("tnone:");
+    emit("  %nni.c = call ptr @arrow_str_copy(ptr @.dyn.none)");
+    emit("  %nni = ptrtoint ptr %nni.c to i64");
+    emit("  ret i64 %nni");
+    emit("opq:");
+    emit("  %op = call ptr @arrow_to_str(i64 %pay)");
+    emit("  %oc = call ptr @arrow_str_copy(ptr %op)");
+    emit("  %oi = ptrtoint ptr %oc to i64");
+    emit("  ret i64 %oi");
+    emit("}");
+    emit("");
+}
+
+// ── Emit keys helper ────────────────────
+//
+// arrow_keys(struct_ptr) returns a new [str] of the struct's field names.
+// Struct layout:
+//   slot 0      : count n
+//   slots 1..n  : values
+//   slots n+1.. : name pointers (as i64)
+fn emit_keys_helper() {
+    emit("define i64 @arrow_keys(i64 %s.i) {");
+    emit("entry:");
+    emit("  %s = inttoptr i64 %s.i to ptr");
+    emit("  %np = getelementptr i64, ptr %s, i64 0");
+    emit("  %n = load i64, ptr %np");
+    emit("  %hi = call i64 @arrow_array_new(i64 %n)");
+    emit("  %h = inttoptr i64 %hi to ptr");
+    emit("  %dp = getelementptr i64, ptr %h, i64 2");
+    emit("  %data = load ptr, ptr %dp");
+    emit("  br label %loop_cond");
+    emit("loop_cond:");
+    emit("  %i = phi i64 [0, %entry], [%i_next, %loop_body]");
+    emit("  %done = icmp sge i64 %i, %n");
+    emit("  br i1 %done, label %exit, label %loop_body");
+    emit("loop_body:");
+    emit("  %src_off = add i64 %i, %n");
+    emit("  %src_off1 = add i64 %src_off, 1");
+    emit("  %src_p = getelementptr i64, ptr %s, i64 %src_off1");
+    emit("  %name = load i64, ptr %src_p");
+    emit("  %ci = call i64 @arrow_cell2(i64 3, i64 %name)");
+    emit("  %dst_p = getelementptr i64, ptr %data, i64 %i");
+    emit("  store i64 %ci, ptr %dst_p");
+    emit("  %i_next = add i64 %i, 1");
+    emit("  br label %loop_cond");
+    emit("exit:");
+    emit("  %ri = ptrtoint ptr %h to i64");
+    emit("  ret i64 %ri");
+    emit("}");
+    emit("");
+}
+
+// ── Emit substring helper ───────────────
+// The bytes of %si from %start up to %end, as a new string. An end past
+// the string stops at its length; a start below 0 or past the end gives
+// the empty string.
+//
+// Signature: i64 @arrow_substring(i64 %s, i64 %start, i64 %end)
+fn emit_substring_helper() {
+    emit("define i64 @arrow_substring(i64 %si, i64 %start, i64 %end) {");
+    emit("entry:");
+    emit("  %sp = inttoptr i64 %si to ptr");
+    emit("  %lenp = getelementptr i64, ptr %sp, i64 -2");
+    emit("  %len = load i64, ptr %lenp");
+    emit("  %past = icmp sgt i64 %end, %len");
+    emit("  %stop = select i1 %past, i64 %len, i64 %end");
+    emit("  %span = sub i64 %stop, %start");
+    emit("  %before = icmp slt i64 %start, 0");
+    emit("  %backward = icmp slt i64 %span, 0");
+    emit("  %empty = or i1 %before, %backward");
+    emit("  %sl = select i1 %empty, i64 0, i64 %span");
+    emit("  %from = select i1 %empty, i64 0, i64 %start");
+    emit("  %buf = call ptr @arrow_str_new(i64 %sl)");
+    emit("  %src = getelementptr i8, ptr %sp, i64 %from");
+    emit("  call ptr @memcpy(ptr %buf, ptr %src, i64 %sl)");
+    emit("  %ntp = getelementptr i8, ptr %buf, i64 %sl");
+    emit("  store i8 0, ptr %ntp");
+    emit("  %ri = ptrtoint ptr %buf to i64");
+    emit("  ret i64 %ri");
+    emit("}");
+    emit("");
+}
+
+// ── Emit strcat helper ─────────────────
+// Used by the IR translator's `+` of strings (op = "strcat" in the IR).
+// Each operand is run through @arrow_to_str first, so this works for any
+// combination of str / int / any operands without compile-time dispatch.
+//
+// Signature: i64 @arrow_strcat(i64 %li, i64 %ri)
+fn emit_strcat_helper() {
+    emit("define i64 @arrow_strcat(i64 %li, i64 %ri) {");
+    emit("entry:");
+    emit("  %lp = call ptr @arrow_to_str(i64 %li)");
+    emit("  %rp = call ptr @arrow_to_str(i64 %ri)");
+    emit("  %llenp = getelementptr i64, ptr %lp, i64 -2");
+    emit("  %ll = load i64, ptr %llenp");
+    emit("  %rlenp = getelementptr i64, ptr %rp, i64 -2");
+    emit("  %rl = load i64, ptr %rlenp");
+    emit("  %tl = add i64 %ll, %rl");
+    emit("  %buf = call ptr @arrow_str_new(i64 %tl)");
+    emit("  call ptr @memcpy(ptr %buf, ptr %lp, i64 %ll)");
+    emit("  %mid = getelementptr i8, ptr %buf, i64 %ll");
+    emit("  %rall = add i64 %rl, 1");
+    emit("  call ptr @memcpy(ptr %mid, ptr %rp, i64 %rall)");
+    emit("  %lmade = icmp ult i64 %li, 1048576");
+    emit("  %lpi = ptrtoint ptr %lp to i64");
+    emit("  %ldrop = select i1 %lmade, i64 %lpi, i64 0");
+    emit("  call i64 @arrow_str_release(i64 %ldrop)");
+    emit("  %rmade = icmp ult i64 %ri, 1048576");
+    emit("  %rpi = ptrtoint ptr %rp to i64");
+    emit("  %rdrop = select i1 %rmade, i64 %rpi, i64 0");
+    emit("  call i64 @arrow_str_release(i64 %rdrop)");
+    emit("  %res = ptrtoint ptr %buf to i64");
+    emit("  ret i64 %res");
+    emit("}");
+    emit("");
+}
+
+// ── Emit read_file helper ───────────────
+
+fn emit_read_file_helper() {
+    // The result is a str | none cell that the caller holds: none when the
+    // file does not open or its first read fails, as a directory's does on
+    // the systems that open one.
+    emit("define i64 @arrow_read_file(ptr %path) {");
+    emit("entry:");
+    emit("  %probe = alloca i8");
+    emit("  %cell = call ptr @arena_alloc(i64 16)");
+    emit("  %count = getelementptr i32, ptr %cell, i64 1");
+    emit("  store i32 1, ptr %count");
+    emit("  %payload = getelementptr i64, ptr %cell, i64 1");
+    emit("  %fp = call ptr @fopen(ptr %path, ptr @.str.rb)");
+    emit("  %fpv = ptrtoint ptr %fp to i64");
+    emit("  %is_null = icmp eq i64 %fpv, 0");
+    emit("  br i1 %is_null, label %none, label %opened");
+    emit("opened:");
+    emit("  call i64 @fread(ptr %probe, i64 1, i64 1, ptr %fp)");
+    emit("  %err = call i32 @ferror(ptr %fp)");
+    emit("  %unreadable = icmp ne i32 %err, 0");
+    emit("  br i1 %unreadable, label %closed, label %sized");
+    emit("sized:");
+    emit("  call i32 @fseek(ptr %fp, i64 0, i32 2)");
+    emit("  %size = call i64 @ftell(ptr %fp)");
+    emit("  %unsized = icmp slt i64 %size, 0");
+    emit("  br i1 %unsized, label %closed, label %read");
+    emit("read:");
+    emit("  call i32 @fseek(ptr %fp, i64 0, i32 0)");
+    emit("  %buf = call ptr @arrow_str_new(i64 %size)");
+    emit("  %got = call i64 @fread(ptr %buf, i64 1, i64 %size, ptr %fp)");
+    emit("  %endp = getelementptr i8, ptr %buf, i64 %got");
+    emit("  store i8 0, ptr %endp");
+    emit("  call void @arrow_str_fit(ptr %buf)");
+    emit("  call i32 @fclose(ptr %fp)");
+    emit("  %bufv = ptrtoint ptr %buf to i64");
+    emit("  store i32 3, ptr %cell");
+    emit("  store i64 %bufv, ptr %payload");
+    emit("  br label %done");
+    emit("closed:");
+    emit("  call i32 @fclose(ptr %fp)");
+    emit("  br label %none");
+    emit("none:");
+    emit("  store i32 9, ptr %cell");
+    emit("  store i64 0, ptr %payload");
+    emit("  br label %done");
+    emit("done:");
+    emit("  %cellv = ptrtoint ptr %cell to i64");
+    emit("  ret i64 %cellv");
+    emit("}");
+    emit("");
+}
+
+// ── Emit file_exists helper ─────────────
+//
+// 1 when read_file would give the text: the file opens for reading and
+// its first read does not fail.
+
+fn emit_file_exists_helper() {
+    emit("define i64 @arrow_file_exists(i64 %path.i) {");
+    emit("entry:");
+    emit("  %probe = alloca i8");
+    emit("  %path = inttoptr i64 %path.i to ptr");
+    emit("  %fp = call ptr @fopen(ptr %path, ptr @.str.rb)");
+    emit("  %fpv = ptrtoint ptr %fp to i64");
+    emit("  %is_null = icmp eq i64 %fpv, 0");
+    emit("  br i1 %is_null, label %no, label %opened");
+    emit("opened:");
+    emit("  call i64 @fread(ptr %probe, i64 1, i64 1, ptr %fp)");
+    emit("  %err = call i32 @ferror(ptr %fp)");
+    emit("  call i32 @fclose(ptr %fp)");
+    emit("  %readable = icmp eq i32 %err, 0");
+    emit("  %r = zext i1 %readable to i64");
+    emit("  ret i64 %r");
+    emit("no:");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+}
+
+// ── Emit write_file helper ──────────────
+
+fn emit_write_file_helper() {
+    emit("define i64 @arrow_write_file(ptr %path, ptr %content) {");
+    emit("entry:");
+    emit("  %fp = call ptr @fopen(ptr %path, ptr @.str.wb)");
+    emit("  %fpv = ptrtoint ptr %fp to i64");
+    emit("  %is_null = icmp eq i64 %fpv, 0");
+    emit("  br i1 %is_null, label %fail, label %ok");
+    emit("fail:");
+    emit("  ret i64 0");
+    emit("ok:");
+    emit("  %slen = call i64 @strlen(ptr %content)");
+    emit("  %written = call i64 @fwrite(ptr %content, i64 1, i64 %slen, ptr %fp)");
+    emit("  %shut = call i32 @fclose(ptr %fp)");
+    emit("  %all = icmp eq i64 %written, %slen");
+    emit("  %flushed = icmp eq i32 %shut, 0");
+    emit("  %done = and i1 %all, %flushed");
+    emit("  %r = zext i1 %done to i64");
+    emit("  ret i64 %r");
+    emit("}");
+    emit("");
+}
+
+fn emit_append_file_helper() {
+    emit("define i64 @arrow_append_file(ptr %path, ptr %content) {");
+    emit("entry:");
+    emit("  %fp = call ptr @fopen(ptr %path, ptr @.str.ab)");
+    emit("  %fpv = ptrtoint ptr %fp to i64");
+    emit("  %is_null = icmp eq i64 %fpv, 0");
+    emit("  br i1 %is_null, label %fail, label %ok");
+    emit("fail:");
+    emit("  ret i64 0");
+    emit("ok:");
+    emit("  %slen = call i64 @strlen(ptr %content)");
+    emit("  %written = call i64 @fwrite(ptr %content, i64 1, i64 %slen, ptr %fp)");
+    emit("  %shut = call i32 @fclose(ptr %fp)");
+    emit("  %all = icmp eq i64 %written, %slen");
+    emit("  %flushed = icmp eq i32 %shut, 0");
+    emit("  %done = and i1 %all, %flushed");
+    emit("  %r = zext i1 %done to i64");
+    emit("  ret i64 %r");
+    emit("}");
+    emit("");
+}
+
+// ── Emit print helpers ──────────────────
+//
+// A small family of helpers used by typed printing. The IR emitter walks the
+// static type of a `print(x)` argument and composes calls to these for
+// composite types (arrays, structs). Primitives have a dedicated outer helper
+// (newline-terminated) and a "format" variant used inside collections (no
+// newline, strings get quoted).
+//
+// Constants:
+//   @.s.t       "true"
+//   @.s.f       "false"
+//   @.s.tnl     "true\n"
+//   @.s.fnl     "false\n"
+//   @.fmt.d     "%lld"
+//   @.fmt.s_    "%s"
+//   @.fmt.qs_   "\"%s\""
+
+fn emit_print_helpers() {
+    // Constants
+    emit("@.s.t = private constant [5 x i8] c\"true\\00\"");
+    emit("@.s.f = private constant [6 x i8] c\"false\\00\"");
+    emit("@.s.tnl = private constant [6 x i8] c\"true\\0A\\00\"");
+    emit("@.s.fnl = private constant [7 x i8] c\"false\\0A\\00\"");
+    emit("@.fmt.d = private constant [5 x i8] c\"%lld\\00\"");
+    emit("@.fmt.s_ = private constant [3 x i8] c\"%s\\00\"");
+    emit("@.fmt.qs_ = private constant [5 x i8] c\"\\22%s\\22\\00\"");
+    emit("");
+
+    // arrow_print_bool — outer: prints "true\n" or "false\n" + fflush.
+    emit("define void @arrow_print_bool(i64 %v) {");
+    emit("entry:");
+    emit("  %nz = icmp ne i64 %v, 0");
+    emit("  %s = select i1 %nz, ptr @.s.tnl, ptr @.s.fnl");
+    emit("  call i32 (ptr, ...) @printf(ptr @.fmt.s_, ptr %s)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+
+    // arrow_format_int — inner: prints "%lld" (no newline).
+    emit("define void @arrow_format_int(i64 %v) {");
+    emit("entry:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.fmt.d, i64 %v)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+
+    // arrow_format_str_q — inner: prints "\"%s\"" with surrounding quotes.
+    // Takes an i64 holding a string pointer; casts to ptr then printfs.
+    emit("define void @arrow_format_str_q(i64 %vi) {");
+    emit("entry:");
+    emit("  %v = inttoptr i64 %vi to ptr");
+    emit("  call i32 (ptr, ...) @printf(ptr @.fmt.qs_, ptr %v)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+
+    // arrow_format_bool — inner: prints "true" or "false" (no newline).
+    emit("define void @arrow_format_bool(i64 %v) {");
+    emit("entry:");
+    emit("  %nz = icmp ne i64 %v, 0");
+    emit("  %s = select i1 %nz, ptr @.s.t, ptr @.s.f");
+    emit("  call i32 (ptr, ...) @printf(ptr @.fmt.s_, ptr %s)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+
+    // arrow_print_lit — prints an i64-as-cstr-ptr without newline. Used for
+    // brackets, separators, and field names when formatting arrays/structs.
+    emit("define void @arrow_print_lit(i64 %vi) {");
+    emit("entry:");
+    emit("  %v = inttoptr i64 %vi to ptr");
+    emit("  call i32 (ptr, ...) @printf(ptr @.fmt.s_, ptr %v)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+
+    // arrow_print_newline — emit \n + fflush. Used as the trailing newline
+    // for top-level print of composite values, where we've already written
+    // the opening/closing brackets piecemeal.
+    emit("define void @arrow_print_newline() {");
+    emit("entry:");
+    emit("  call i32 @putchar(i32 10)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+
+    // ── Float formatting (Python-repr-compatible) ─────────────
+    //
+    // The goal: produce the shortest decimal string that round-trips to the
+    // same double, matching what Python's repr(float) and str(float) do.
+    // This is exactly what Grisu / Steele-White solve, but we don't need
+    // their speed — only their output. So we do the dumb version:
+    //
+    //   for precision = 1..17:
+    //       snprintf(buf, "%.*g", precision, v)
+    //       if strtod(buf) == v: break
+    //
+    // The first precision that round-trips is, by construction, the shortest
+    // round-trippable representation. If we reach 17 (always sufficient for
+    // doubles), we stop there. Then, if the result looks like an integer
+    // (no '.', no 'e', no 'inf'/'nan' markers), append ".0" to match Python's
+    // "always show a decimal point" rule for floats.
+    //
+    // Constants used:
+    //   @.fmt.pg        "%.*g"     for snprintf with width-precision arg
+    //   @.fmt.sn        "%s\n"     for printing the formatted buffer + newline
+    //   @.special_chars ".enN"     chars that mean "don't append .0"
+    emit("@.fmt.pg = private constant [5 x i8] c\"%.*g\\00\"");
+    emit("@.fmt.sn = private constant [4 x i8] c\"%s\\0A\\00\"");
+    emit("@.special_chars = private constant [5 x i8] c\".enN\\00\"");
+    emit("declare i32 @snprintf(ptr, i64, ptr, ...)");
+    emit("declare double @strtod(ptr, ptr)");
+    emit("declare ptr @strpbrk(ptr, ptr)");
+    emit("");
+
+    // Fill `buf` with the formatted text. Caller provides ≥40-byte buffer.
+    //
+    // We exhaustively try every precision 1..17 with snprintf("%.*g") and keep
+    // the SHORTEST output that round-trips through strtod. This matters
+    // because, for example, "%.1g" of 10.0 yields "1e+01" (5 chars, parses
+    // back to 10.0) while "%.2g" yields "10" (2 chars, also round-trips).
+    // Picking the shortest matches Python's repr(float) on every value we've
+    // tried, at the cost of a handful of snprintf calls per print.
+    emit("define void @arrow_fmt_float_to(double %v, ptr %buf) {");
+    emit("entry:");
+    emit("  %tmp = alloca [40 x i8]");
+    emit("  %best_len = alloca i64");
+    emit("  store i64 9999, ptr %best_len");
+    emit("  store i8 0, ptr %buf");
+    emit("  %prec_slot = alloca i32");
+    emit("  store i32 1, ptr %prec_slot");
+    emit("  br label %loop");
+    emit("loop:");
+    emit("  %prec = load i32, ptr %prec_slot");
+    emit("  call i32 (ptr, i64, ptr, ...) @snprintf(ptr %tmp, i64 40, ptr @.fmt.pg, i32 %prec, double %v)");
+    emit("  %parsed = call double @strtod(ptr %tmp, ptr null)");
+    emit("  %eq = fcmp oeq double %parsed, %v");
+    emit("  br i1 %eq, label %check_len, label %inc");
+    emit("check_len:");
+    emit("  %tmplen = call i64 @strlen(ptr %tmp)");
+    emit("  %best = load i64, ptr %best_len");
+    emit("  %shorter = icmp slt i64 %tmplen, %best");
+    emit("  br i1 %shorter, label %update, label %inc");
+    emit("update:");
+    emit("  store i64 %tmplen, ptr %best_len");
+    emit("  call ptr @strcpy(ptr %buf, ptr %tmp)");
+    emit("  br label %inc");
+    emit("inc:");
+    emit("  %p1 = add i32 %prec, 1");
+    emit("  store i32 %p1, ptr %prec_slot");
+    emit("  %toomany = icmp sgt i32 %p1, 17");
+    emit("  br i1 %toomany, label %done_fmt, label %loop");
+    emit("done_fmt:");
+    emit("  %special = call ptr @strpbrk(ptr %buf, ptr @.special_chars)");
+    emit("  %has_special = icmp ne ptr %special, null");
+    emit("  br i1 %has_special, label %retv, label %appdot");
+    emit("appdot:");
+    emit("  %len = call i64 @strlen(ptr %buf)");
+    emit("  %end1 = getelementptr i8, ptr %buf, i64 %len");
+    emit("  store i8 46, ptr %end1");
+    emit("  %len1 = add i64 %len, 1");
+    emit("  %end2 = getelementptr i8, ptr %buf, i64 %len1");
+    emit("  store i8 48, ptr %end2");
+    emit("  %len2 = add i64 %len, 2");
+    emit("  %end3 = getelementptr i8, ptr %buf, i64 %len2");
+    emit("  store i8 0, ptr %end3");
+    emit("  br label %retv");
+    emit("retv:");
+    emit("  ret void");
+    emit("}");
+    emit("");
+
+    // arrow_print_float — outer (top-level print): formats + newline + fflush.
+    emit("define void @arrow_print_float(i64 %vi) {");
+    emit("entry:");
+    emit("  %v = bitcast i64 %vi to double");
+    emit("  %buf = alloca [40 x i8]");
+    emit("  call void @arrow_fmt_float_to(double %v, ptr %buf)");
+    emit("  call i32 (ptr, ...) @printf(ptr @.fmt.sn, ptr %buf)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+
+    // arrow_format_float — inner (inside arrays / structs): no newline.
+    emit("define void @arrow_format_float(i64 %vi) {");
+    emit("entry:");
+    emit("  %v = bitcast i64 %vi to double");
+    emit("  %buf = alloca [40 x i8]");
+    emit("  call void @arrow_fmt_float_to(double %v, ptr %buf)");
+    emit("  call i32 (ptr, ...) @printf(ptr @.fmt.s_, ptr %buf)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+
+    // ── Runtime fallback for `any` ────────────
+    //
+    // When a value's static type was lost to `any` (e.g. an unannotated
+    // function return, or a field whose type joined across mixed-shape
+    // literals), we don't know at compile time whether to print it as int
+    // or string. The heuristic — same one used by arrow_safe_strcmp —
+    // checks the value's magnitude:
+    //
+    //   < 1 MiB    → treat as int (real ints rarely reach 2^20)
+    //   ≥ 1 MiB    → treat as a pointer to a C string
+    //
+    // It's not bulletproof (floats stored in `any` slots have bit patterns
+    // above the threshold, large counters can land below pointer space)
+    // but it correctly handles the common cases: small ints, all string
+    // pointers in our arena. We accept the trade-off because the alternative
+    // is no output at all for these values.
+    emit("define void @arrow_print_any(i64 %v) {");
+    emit("entry:");
+    emit("  %small = icmp ult i64 %v, 1048576");
+    emit("  br i1 %small, label %as_int, label %cellchk");
+    emit("as_int:");
+    emit("  call i32 (ptr, ...) @printf(ptr @fmt_int, i64 %v)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("cellchk:");
+    emit("  %tp = inttoptr i64 %v to ptr");
+    emit("  %tag = load i64, ptr %tp");
+    emit("  %pp = getelementptr i64, ptr %tp, i64 1");
+    emit("  %pay = load i64, ptr %pp");
+    emit("  %t0 = icmp eq i64 %tag, 0");
+    emit("  br i1 %t0, label %pa_int, label %c1");
+    emit("c1:");
+    emit("  %t1 = icmp eq i64 %tag, 1");
+    emit("  br i1 %t1, label %pa_flt, label %c2");
+    emit("c2:");
+    emit("  %t2 = icmp eq i64 %tag, 2");
+    emit("  br i1 %t2, label %pa_bool, label %c3");
+    emit("c3:");
+    emit("  %t3 = icmp eq i64 %tag, 3");
+    emit("  br i1 %t3, label %pa_str, label %c4");
+    emit("c4:");
+    emit("  %t4 = icmp eq i64 %tag, 4");
+    emit("  br i1 %t4, label %pa_arr, label %as_str");
+    emit("pa_arr:");
+    emit("  call void @arrow_format_arr(i64 %pay)");
+    emit("  call i32 (ptr, ...) @printf(ptr @.pa_nl)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("pa_int:");
+    emit("  call i32 (ptr, ...) @printf(ptr @fmt_int, i64 %pay)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("pa_flt:");
+    emit("  call void @arrow_print_float(i64 %pay)");
+    emit("  ret void");
+    emit("pa_bool:");
+    emit("  call void @arrow_print_bool(i64 %pay)");
+    emit("  ret void");
+    emit("pa_str:");
+    emit("  %sp2 = inttoptr i64 %pay to ptr");
+    emit("  call i32 @puts(ptr %sp2)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("as_str:");
+    emit("  %sp = inttoptr i64 %v to ptr");
+    emit("  call i32 @puts(ptr %sp)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+
+    // arrow_format_any — same dispatch, but no trailing newline; strings get
+    // quoted (matching the in-collection formatting of all other primitives).
+    emit("define void @arrow_format_any(i64 %v) {");
+    emit("entry:");
+    emit("  %small = icmp ult i64 %v, 1048576");
+    emit("  br i1 %small, label %as_int, label %cellchk");
+    emit("as_int:");
+    emit("  call void @arrow_format_int(i64 %v)");
+    emit("  ret void");
+    emit("cellchk:");
+    emit("  %tp = inttoptr i64 %v to ptr");
+    emit("  %tag = load i64, ptr %tp");
+    emit("  %pp = getelementptr i64, ptr %tp, i64 1");
+    emit("  %pay = load i64, ptr %pp");
+    emit("  %t0 = icmp eq i64 %tag, 0");
+    emit("  br i1 %t0, label %fa_int, label %c1");
+    emit("c1:");
+    emit("  %t1 = icmp eq i64 %tag, 1");
+    emit("  br i1 %t1, label %fa_flt, label %c2");
+    emit("c2:");
+    emit("  %t2 = icmp eq i64 %tag, 2");
+    emit("  br i1 %t2, label %fa_bool, label %c3");
+    emit("c3:");
+    emit("  %t3 = icmp eq i64 %tag, 3");
+    emit("  br i1 %t3, label %fa_str, label %c4");
+    emit("c4:");
+    emit("  %t4 = icmp eq i64 %tag, 4");
+    emit("  br i1 %t4, label %fa_arr, label %as_str");
+    emit("fa_arr:");
+    emit("  call void @arrow_format_arr(i64 %pay)");
+    emit("  ret void");
+    emit("fa_int:");
+    emit("  call void @arrow_format_int(i64 %pay)");
+    emit("  ret void");
+    emit("fa_flt:");
+    emit("  call void @arrow_format_float(i64 %pay)");
+    emit("  ret void");
+    emit("fa_bool:");
+    emit("  call void @arrow_format_bool(i64 %pay)");
+    emit("  ret void");
+    emit("fa_str:");
+    emit("  call void @arrow_format_str_q(i64 %pay)");
+    emit("  ret void");
+    emit("as_str:");
+    emit("  call void @arrow_format_str_q(i64 %v)");
+    emit("  ret void");
+    emit("}");
+    emit("");
+}
+
+// ── Emit input helper ───────────────────
+
+fn emit_input_helper() {
+    emit("define ptr @arrow_input() {");
+    emit("entry:");
+    emit("  %buf = call ptr @arrow_str_new(i64 4095)");
+    emit("  store i8 0, ptr %buf");
+    if (is_win[0] = 1) {
+        emit("  %stdin = call ptr @__acrt_iob_func(i32 0)");
+    } else if (is_mac[0] = 1) {
+        // macOS exposes stdio as __stdinp / __stdoutp / __stderrp.
+        emit("  %stdin = load ptr, ptr @__stdinp");
+    } else {
+        emit("  %stdin = load ptr, ptr @stdin");
+    }
+    emit("  %result = call ptr @fgets(ptr %buf, i32 4096, ptr %stdin)");
+    emit("  %slen = call i64 @strlen(ptr %buf)");
+    emit("  %has = icmp sgt i64 %slen, 0");
+    emit("  br i1 %has, label %strip, label %done");
+    emit("strip:");
+    emit("  %li = sub i64 %slen, 1");
+    emit("  %lp = getelementptr i8, ptr %buf, i64 %li");
+    emit("  %lc = load i8, ptr %lp");
+    emit("  %is_nl = icmp eq i8 %lc, 10");
+    emit("  %nv = select i1 %is_nl, i8 0, i8 %lc");
+    emit("  store i8 %nv, ptr %lp");
+    emit("  br label %done");
+    emit("done:");
+    emit("  call void @arrow_str_fit(ptr %buf)");
+    emit("  ret ptr %buf");
+    emit("}");
+    emit("");
+}
+
+// ── LLVM backend: target-specific implementations ────────
+
+fn llvm_emit_preamble() {
+    emit("; Arrow Lang -- compiled by self-hosted compiler");
+    emit("");
+
+    emit("declare i32 @printf(ptr, ...)");
+    emit("declare i32 @puts(ptr)");
+    emit("declare i32 @putchar(i32)");
+    emit("declare i32 @fflush(ptr)");
+    emit("declare ptr @malloc(i64)");
+    emit("declare ptr @realloc(ptr, i64)");
+    emit("declare void @free(ptr)");
+    emit("declare ptr @memset(ptr, i32, i64)");
+    emit("declare ptr @memcpy(ptr, ptr, i64)");
+    emit("declare ptr @getenv(ptr)");
+    emit("declare i64 @strlen(ptr)");
+    emit("declare ptr @strcpy(ptr, ptr)");
+    emit("declare ptr @strcat(ptr, ptr)");
+    emit("declare i32 @strcmp(ptr, ptr)");
+    emit("declare void @exit(i32)");
+    emit("declare i32 @system(ptr)");
+    emit("declare ptr @fopen(ptr, ptr)");
+    emit("declare i32 @fclose(ptr)");
+    emit("declare i64 @fread(ptr, i64, i64, ptr)");
+    emit("declare i64 @fwrite(ptr, i64, i64, ptr)");
+    emit("declare i32 @fseek(ptr, i64, i32)");
+    emit("declare i64 @ftell(ptr)");
+    emit("declare i32 @ferror(ptr)");
+    emit("declare ptr @fgets(ptr, i32, ptr)");
+    if (is_win[0] = 1) {
+        emit("declare ptr @__acrt_iob_func(i32)");
+    } else if (is_mac[0] = 1) {
+        emit("@__stdinp = external global ptr");
+    } else {
+        emit("@stdin = external global ptr");
+    }
+    emit("");
+}
+
+fn llvm_emit_globals(global_names: [str]) {
+    var i <- 0;
+    while (i < len(global_names)) {
+        emit("@" + global_symbol(global_names[i]) + " = global i64 0");
+        i <- i + 1;
+    }
+    emit("@arrow_argc = global i64 0");
+    emit("@arrow_argv = global i64 0");
+    emit("");
+}
+
+fn llvm_emit_runtime() {
+    emit_arena_helper();
+    emit_safe_strcmp_helper();
+    emit_push_helper();
+    emit_array_concat_helper();
+    emit_pop_helper();
+    emit_trap_helpers();
+    emit_dyn_helpers();
+    emit_keys_helper();
+    emit_struct_find_helper();
+    emit_string_helpers();
+    emit_itoa_helper();
+    emit_substring_helper();
+    emit_strcat_helper();
+    emit_read_file_helper();
+    emit_file_exists_helper();
+    emit_write_file_helper();
+    emit_append_file_helper();
+    emit_input_helper();
+    emit_print_helpers();
+}
+
+fn llvm_emit_main_wrapper() {
+    // C main: arena init, capture argc/argv, call $main, return 0.
+    emit("define i64 @main(i32 %argc, ptr %argv) {");
+    emit("entry:");
+    emit("  %argc64 = sext i32 %argc to i64");
+    emit("  store i64 %argc64, ptr @arrow_argc");
+    emit("  %argv64 = ptrtoint ptr %argv to i64");
+    emit("  store i64 %argv64, ptr @arrow_argv");
+    emit("  call void @arena_init(i64 268435456)");
+    emit("  %check.env = call ptr @getenv(ptr @.rt.checkfreed)");
+    emit("  %check.set = icmp ne ptr %check.env, null");
+    emit("  %check.on = zext i1 %check.set to i64");
+    emit("  store i64 %check.on, ptr @arrow_check_freed");
+    emit("  %ml = call i64 @" + fn_symbol("$main") + "()");
+    emit("  ret i64 0");
+    emit("}");
+    emit("");
+
+    // Constants the runtime uses. The IR module's string table already
+    // pools any user-supplied StringLits, but a few labels are referenced
+    // directly by hand-written runtime IR.
+    emit("@fmt_int = private constant [6 x i8] c\"%lld\\0A\\00\"");
+    emit("@.str.rb = private constant [3 x i8] c\"rb\\00\"");
+    emit("@.str.wb = private constant [3 x i8] c\"wb\\00\"");
+    emit("@.str.ab = private constant [3 x i8] c\"ab\\00\"");
+}

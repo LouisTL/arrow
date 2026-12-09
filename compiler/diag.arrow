@@ -1,0 +1,91 @@
+// Arrow Lang compiler — diag module
+//
+// The errors found by the passes, how they are printed, and user_name: a name
+// as its file wrote it, without its module's prefix or block scoping's `$2`.
+
+// Every top-level name of a module in its mangled form, with the name
+// written in the module; diagnostics show the written one (user_name).
+var module_names <- [];
+
+fn written_name(n: str): str {
+    var i <- 0;
+    while (i < len(module_names)) {
+        if (module_names[i].mangled = n) { return module_names[i].written; }
+        i <- i + 1;
+    }
+    return n;
+}
+
+var type_errors <- [];
+// The file whose statements are being checked; diagnostics name it.
+var src_filename <- ["<unknown>"];
+
+fn report_error_in(file: str, line: int, col: int, msg: str) {
+    push(type_errors, {file: file, line: line, col: col, msg: msg});
+}
+fn report_error(line: int, col: int, msg: str) {
+    report_error_in(src_filename[0], line, col, msg);
+}
+
+var scope_errors <- [];
+
+fn report_scope_error(line: int, col: int, msg: str) {
+    push(scope_errors, {file: src_filename[0], line: line, col: col, msg: msg});
+}
+
+// Prints file by file in the order given, by line within a file.
+fn print_type_errors(files: [str]) {
+    // Insertion sort by line for stable, source-order output.
+    // Note: type_errors[j].line returns "any" via DotExpr, which would make
+    // ">" emit strcmp. Pulling each side into a typed int local forces icmp.
+    var i <- 1;
+    while (i < len(type_errors)) {
+        var j <- i;
+        var keep_going <- 1;
+        while (j > 0 && keep_going = 1) {
+            var a: int <- type_errors[j - 1].line;
+            var b: int <- type_errors[j].line;
+            if (a > b) {
+                var tmp <- type_errors[j - 1];
+                type_errors[j - 1] <- type_errors[j];
+                type_errors[j] <- tmp;
+                j <- j - 1;
+            } else {
+                keep_going <- 0;
+            }
+        }
+        i <- i + 1;
+    }
+    var fi <- 0;
+    while (fi < len(files)) {
+        i <- 0;
+        while (i < len(type_errors)) {
+            var e <- type_errors[i];
+            // file:line:col: msg (col omitted when 0 — old AST nodes without col
+            // info still produce file:line: msg). Mirrors GCC/Clang convention so
+            // editors that parse compiler output land at the right column.
+            if (e.file = files[fi]) {
+                if (e.col > 0) {
+                    print(e.file + ":" + e.line + ":" + e.col + ": " + e.msg);
+                } else {
+                    print(e.file + ":" + e.line + ": " + e.msg);
+                }
+            }
+            i <- i + 1;
+        }
+        fi <- fi + 1;
+    }
+    if (len(type_errors) > 0) {
+        print("--");
+        print(len(type_errors) + " type error(s). Compilation aborted.");
+    }
+}
+
+fn user_name(n: str): str {
+    var i <- 0;
+    while (i < str_len(n)) {
+        if (char_at(n, i) = "$") { return written_name(substring(n, 0, i)); }
+        i <- i + 1;
+    }
+    return written_name(n);
+}

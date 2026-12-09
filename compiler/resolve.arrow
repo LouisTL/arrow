@@ -1,0 +1,570 @@
+// Arrow Lang compiler — resolve module
+//
+// Every type written in a program, resolved once all its files are loaded.
+
+import "types" as T;
+import "parser" {match_destructure_body};
+import "ast" {scope_and, name_in, find_rec, tlist_find, match_arm_names};
+import "diag" {src_filename, report_error_in, report_error};
+
+// ── whole-program type + import resolution ──
+// File ids: 0..n-1 index the loaded-module record arrays; -1 is the main
+// file. Every helper below takes the record arrays it reads so state stays
+// local to $main.
+
+fn ie_push_at(errs, label: str, ln: int, cl: int, msg: str) {
+    push(errs, label + ":" + ln + ":" + cl + ": import error: " + msg);
+    return 0;
+}
+fn ie_push_plain(errs, label: str, msg: str) {
+    push(errs, label + ": import error: " + msg);
+    return 0;
+}
+
+fn dot_split_head(n: str): str {
+    var i <- 0;
+    while (i < len(n)) { if (char_at(n, i) = ".") { return substring(n, 0, i); } i <- i + 1; }
+    return "";
+}
+fn dot_split_tail(n: str): str {
+    var i <- 0;
+    while (i < len(n)) { if (char_at(n, i) = ".") { return substring(n, i + 1, len(n)); } i <- i + 1; }
+    return n;
+}
+// The per-file view: own type decls, destructured type imports, namespace
+// edges. Returns {ok, fid, atype, line, col} — fid is the file whose view
+// governs the declaration's own right-hand side.
+fn view_types(fid: int, rec_types, main_types) { if (fid < 0) { return main_types; } return rec_types[fid]; }
+fn view_edges(fid: int, rec_edges, main_edges) { if (fid < 0) { return main_edges; } return rec_edges[fid]; }
+fn view_tbinds(fid: int, rec_tbinds, main_tbinds) { if (fid < 0) { return main_tbinds; } return rec_tbinds[fid]; }
+fn view_label(fid: int, rec_paths: [str], main_label: str): str { if (fid < 0) { return main_label; } return rec_paths[fid]; }
+
+fn type_decl_of(name: str, fid: int, rec_paths: [str], rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds) {
+    var head <- dot_split_head(name);
+    if (head != "") {
+        var base <- dot_split_tail(name);
+        var edges <- view_edges(fid, rec_edges, main_edges);
+        var i <- 0;
+        while (i < len(edges)) {
+            if (edges[i].ns = head) {
+                var ridx <- find_rec(rec_paths, edges[i].path);
+                if (ridx >= 0) {
+                    var ti <- tlist_find(rec_types[ridx], base);
+                    if (ti >= 0) {
+                        var d <- rec_types[ridx][ti];
+                        return {ok: true, fid: ridx, tparams: d.tparams, atype: d.atype, line: d.line, col: d.col};
+                    }
+                }
+            }
+            i <- i + 1;
+        }
+        return {ok: false, fid: 0 - 1, tparams: [], atype: {kind: ""}, line: 0, col: 0};
+    }
+    var own <- view_types(fid, rec_types, main_types);
+    var oi <- tlist_find(own, name);
+    if (oi >= 0) {
+        var od <- own[oi];
+        return {ok: true, fid: fid, tparams: od.tparams, atype: od.atype, line: od.line, col: od.col};
+    }
+    var tb <- view_tbinds(fid, rec_tbinds, main_tbinds);
+    var bi <- 0;
+    while (bi < len(tb)) {
+        if (tb[bi].bound = name) {
+            var ridx2 <- tb[bi].ridx;
+            var ti2 <- tlist_find(rec_types[ridx2], tb[bi].orig);
+            if (ti2 >= 0) {
+                var d2 <- rec_types[ridx2][ti2];
+                return {ok: true, fid: ridx2, tparams: d2.tparams, atype: d2.atype, line: d2.line, col: d2.col};
+            }
+        }
+        bi <- bi + 1;
+    }
+    return {ok: false, fid: 0 - 1, tparams: [], atype: {kind: ""}, line: 0, col: 0};
+}
+
+// Type parameters in scope while a generic declaration's types resolve:
+// [{name, type}], innermost last.
+var tp_binds <- [];
+// The file of each alias whose right-hand side is being resolved,
+// outermost first.
+var alias_files: [str] <- [];
+fn tp_find(name: str) {
+    var i <- len(tp_binds) - 1;
+    while (i >= 0) {
+        if (tp_binds[i].name = name) { return tp_binds[i].type; }
+        i <- i - 1;
+    }
+    return false;
+}
+fn targs_key(targs): str {
+    var k <- "";
+    var i <- 0;
+    while (i < len(targs)) {
+        if (i > 0) { k <- k + ","; }
+        k <- k + T.type_str(targs[i]);
+        i <- i + 1;
+    }
+    return k;
+}
+
+fn memo_find(memo, key: str): int {
+    var i <- 0;
+    while (i < len(memo)) { if (memo[i].key = key) { return i; } i <- i + 1; }
+    return 0 - 1;
+}
+
+fn resolve_tname(name: str, targs, use_ln: int, use_cl: int, fid: int, skeys: [str], slines: [int], scols: [int], snames: [str], memo, rec_paths: [str], rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label: str) {
+    var rargs <- [];
+    var ai <- 0;
+    while (ai < len(targs)) {
+        push(rargs, resolve_type(targs[ai], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label));
+        ai <- ai + 1;
+    }
+    var shown <- name;
+    if (len(rargs) > 0) { shown <- name + "<" + targs_key(rargs) + ">"; }
+    var key <- "" + fid + "|" + shown;
+    var mi <- memo_find(memo, key);
+    if (mi >= 0) { return memo[mi].rtype; }
+    if (name_in(skeys, key)) {
+        report_error_in(alias_files[0], slines[0], scols[0], "circular type alias '" + snames[0] + "'");
+        push(memo, {key: key, rtype: {kind: "any"}});
+        return {kind: "any"};
+    }
+    var d <- type_decl_of(name, fid, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds);
+    if (!d.ok) {
+        report_error(use_ln, use_cl, "unknown type '" + name + "'");
+        push(memo, {key: key, rtype: {kind: "any"}});
+        return {kind: "any"};
+    }
+    var want_n <- len(d.tparams);
+    if (want_n = 0 && len(rargs) > 0) {
+        report_error(use_ln, use_cl, "type '" + name + "' is not generic");
+        push(memo, {key: key, rtype: {kind: "any"}});
+        return {kind: "any"};
+    }
+    if (want_n != len(rargs)) {
+        var plural <- " type arguments but got ";
+        if (want_n = 1) { plural <- " type argument but got "; }
+        report_error(use_ln, use_cl, "type '" + name + "' expects " + want_n + plural + len(rargs));
+        push(memo, {key: key, rtype: {kind: "any"}});
+        return {kind: "any"};
+    }
+    push(skeys, key); push(slines, d.line); push(scols, d.col); push(snames, name);
+    var use_file <- src_filename[0];
+    src_filename[0] <- view_label(d.fid, rec_paths, main_label);
+    push(alias_files, src_filename[0]);
+    var bi <- 0;
+    while (bi < want_n) { push(tp_binds, {name: d.tparams[bi], type: rargs[bi]}); bi <- bi + 1; }
+    var r <- resolve_type(d.atype, d.fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+    bi <- 0;
+    while (bi < want_n) { pop(tp_binds); bi <- bi + 1; }
+    pop(skeys); pop(slines); pop(scols); pop(snames);
+    pop(alias_files);
+    src_filename[0] <- use_file;
+    var wrapped <- T.mk_named(r, shown);
+    push(memo, {key: key, rtype: wrapped});
+    return wrapped;
+}
+
+fn resolve_type(t, fid: int, skeys: [str], slines: [int], scols: [int], snames: [str], memo, rec_paths: [str], rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label: str) {
+    if (t.kind = "unresolved") {
+        var bound <- tp_find(t.name);
+        if (bound != false) {
+            if (len(t.targs) > 0) { report_error(t.line, t.col, "type '" + t.name + "' is not generic"); }
+            return bound;
+        }
+        return resolve_tname(t.name, t.targs, t.line, t.col, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+    }
+    if (t.kind = "array") {
+        var re <- resolve_type(t.elem, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        var ra <- T.mk_array(re);
+        if (t.tname != "") { ra <- T.mk_named(ra, t.tname); }
+        return ra;
+    }
+    if (t.kind = "struct_lit") {
+        var nf <- [];
+        var i <- 0;
+        while (i < len(t.fields)) {
+            var ft <- resolve_type(t.fields[i].type, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+            push(nf, {name: t.fields[i].name, type: ft});
+            i <- i + 1;
+        }
+        var rs <- T.mk_struct_lit(nf);
+        if (t.tname != "") { rs <- T.mk_named(rs, t.tname); }
+        return rs;
+    }
+    if (t.kind = "union") {
+        var nm <- [];
+        var j <- 0;
+        while (j < len(t.members)) {
+            var mt <- resolve_type(t.members[j], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+            push(nm, mt);
+            j <- j + 1;
+        }
+        var ru <- T.mk_union(nm);
+        if (t.tname != "") { ru <- T.mk_named(ru, t.tname); }
+        return ru;
+    }
+    if (T.fn_has_sig(t)) {
+        var fps <- [];
+        var fp <- 0;
+        while (fp < len(t.params)) {
+            push(fps, resolve_type(t.params[fp], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label));
+            fp <- fp + 1;
+        }
+        var frt <- resolve_type(t.ret, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        var rf <- T.mk_fn_sig(fps, frt);
+        if (t.tname != "") { rf <- T.mk_named(rf, t.tname); }
+        return rf;
+    }
+    return t;
+}
+
+// Resolve every stored annotation and match pattern under a statement
+// list, in place. Alias struct patterns get the same field destructuring
+// the parser applies to literal struct patterns.
+fn rt_stmts(stmts, fid: int, skeys: [str], slines: [int], scols: [int], snames: [str], memo, rec_paths: [str], rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label: str): int {
+    var i <- 0;
+    while (i < len(stmts)) {
+        rt_stmt(stmts[i], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        i <- i + 1;
+    }
+    return 0;
+}
+fn rt_stmt(s, fid: int, skeys: [str], slines: [int], scols: [int], snames: [str], memo, rec_paths: [str], rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label: str): int {
+    if (s.node = "Assignment") {
+        s.type_ann <- resolve_type(s.type_ann, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        rt_expr(s.expr, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        return 0;
+    }
+    if (s.node = "FnDecl") {
+        // A generic fn's signature is resolved twice: once with each type
+        // parameter as a marker (kept in s.gsig for call-site binding) and
+        // once with it as any (the annotations the rest of the compiler sees).
+        var tpi <- 0;
+        while (tpi < len(s.tparams)) {
+            if (type_decl_of(s.tparams[tpi], fid, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds).ok) {
+                report_error(s.line, s.col, "type parameter '" + s.tparams[tpi] + "' shadows a type");
+            }
+            tpi <- tpi + 1;
+        }
+        if (len(s.tparams) > 0) {
+            tpi <- 0;
+            while (tpi < len(s.tparams)) { push(tp_binds, {name: s.tparams[tpi], type: {kind: "tparam", name: s.tparams[tpi]}}); tpi <- tpi + 1; }
+            var gps <- [];
+            var gpi <- 0;
+            while (gpi < len(s.param_types_ann)) {
+                push(gps, resolve_type(s.param_types_ann[gpi], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label));
+                gpi <- gpi + 1;
+            }
+            var gret <- resolve_type(s.ret_type_ann, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+            s.gsig <- {tparams: s.tparams, params: gps, ret: gret};
+            tpi <- 0;
+            while (tpi < len(s.tparams)) { pop(tp_binds); tpi <- tpi + 1; }
+            tpi <- 0;
+            while (tpi < len(s.tparams)) { push(tp_binds, {name: s.tparams[tpi], type: {kind: "any"}}); tpi <- tpi + 1; }
+        }
+        var pi2 <- 0;
+        while (pi2 < len(s.param_types_ann)) {
+            s.param_types_ann[pi2] <- resolve_type(s.param_types_ann[pi2], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+            pi2 <- pi2 + 1;
+        }
+        s.ret_type_ann <- resolve_type(s.ret_type_ann, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        rt_stmts(s.body, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        tpi <- 0;
+        while (tpi < len(s.tparams)) { pop(tp_binds); tpi <- tpi + 1; }
+        return 0;
+    }
+    if (s.node = "ReturnStmt") {
+        if (s.expr != false) { rt_expr(s.expr, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); }
+        return 0;
+    }
+    if (s.node = "PrintStmt") { rt_expr(s.expr, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); return 0; }
+    if (s.node = "IfStmt") {
+        rt_expr(s.cond, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        rt_stmts(s.then_body, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        rt_stmts(s.else_body, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        return 0;
+    }
+    if (s.node = "WhileStmt") {
+        rt_expr(s.cond, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        rt_stmts(s.body, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        return 0;
+    }
+    if (s.node = "ForInStmt") {
+        rt_expr(s.iterable, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        rt_stmts(s.body, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        return 0;
+    }
+    if (s.node = "MatchStmt") {
+        rt_expr(s.scrutinee, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        var mi <- 0;
+        while (mi < len(s.arms)) {
+            var arm <- s.arms[mi];
+            var was_name <- (arm.ptype.kind = "unresolved");
+            arm.ptype <- resolve_type(arm.ptype, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+            if (was_name && arm.ptype.kind = "struct_lit" && !arm.wild) {
+                var bn <- arm.name;
+                if (bn = "" && s.scrutinee.node = "Identifier") { bn <- s.scrutinee.name; }
+                if (bn != "") { arm.body <- match_destructure_body(bn, arm.ptype, arm.body, s.line, s.col); }
+            }
+            rt_stmts(arm.body, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+            mi <- mi + 1;
+        }
+        return 0;
+    }
+    if (s.node = "Block") { rt_stmts(s.stmts, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); return 0; }
+    if (s.node = "IndexAssign") {
+        rt_expr(s.obj, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        rt_expr(s.index, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        rt_expr(s.value, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        return 0;
+    }
+    if (s.node = "DotAssign") {
+        rt_expr(s.obj, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        rt_expr(s.value, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        return 0;
+    }
+    rt_expr(s, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+    return 0;
+}
+fn rt_expr(e, fid: int, skeys: [str], slines: [int], scols: [int], snames: [str], memo, rec_paths: [str], rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label: str): int {
+    if (e.node = "ArrowFn") {
+        var pi3 <- 0;
+        while (pi3 < len(e.param_types_ann)) {
+            e.param_types_ann[pi3] <- resolve_type(e.param_types_ann[pi3], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+            pi3 <- pi3 + 1;
+        }
+        e.ret_type_ann <- resolve_type(e.ret_type_ann, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        if (e.is_expr) { rt_expr(e.body, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); }
+        else { rt_stmts(e.body, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); }
+        return 0;
+    }
+    if (e.node = "MatchExpr") {
+        rt_expr(e.scrutinee, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        var mi2 <- 0;
+        while (mi2 < len(e.arms)) {
+            e.arms[mi2].ptype <- resolve_type(e.arms[mi2].ptype, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+            rt_expr(e.arms[mi2].value, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+            mi2 <- mi2 + 1;
+        }
+        return 0;
+    }
+    if (e.node = "BinOp") { rt_expr(e.left, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); rt_expr(e.right, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); return 0; }
+    if (e.node = "UnaryOp") { rt_expr(e.operand, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); return 0; }
+    if (e.node = "CallExpr") {
+        rt_expr(e.callee, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        var j <- 0;
+        while (j < len(e.args)) { rt_expr(e.args[j], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); j <- j + 1; }
+        return 0;
+    }
+    if (e.node = "IndexExpr") { rt_expr(e.obj, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); rt_expr(e.index, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); return 0; }
+    if (e.node = "DotExpr") { rt_expr(e.obj, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); return 0; }
+    if (e.node = "ArrayLit") {
+        var j2 <- 0;
+        while (j2 < len(e.elements)) { rt_expr(e.elements[j2], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); j2 <- j2 + 1; }
+        return 0;
+    }
+    if (e.node = "StructLit") {
+        var j3 <- 0;
+        while (j3 < len(e.fields)) { rt_expr(e.fields[j3].val, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label); j3 <- j3 + 1; }
+        return 0;
+    }
+    return 0;
+}
+
+// Bare-identifier rewrites for destructured value imports; reads rewrite
+// to the mangled target, writes to an imported name are rejected.
+fn bindr_stmts(stmts, bnames: [str], bmang: [str], scope: [str], label: str, errs): int {
+    var i <- 0;
+    while (i < len(stmts)) {
+        bindr_stmt(stmts[i], bnames, bmang, scope, label, errs);
+        if (stmts[i].node = "Assignment" && stmts[i].is_decl) { push(scope, stmts[i].name); }
+        i <- i + 1;
+    }
+    return 0;
+}
+fn bindr_stmt(s, bnames: [str], bmang: [str], scope: [str], label: str, errs): int {
+    if (s.node = "Assignment") {
+        if (name_in(bnames, s.name) && !name_in(scope, s.name) && !s.is_decl) {
+            ie_push_at(errs, label, s.line, s.col, "cannot assign to imported '" + s.name + "'");
+        }
+        bindr_expr(s.expr, bnames, bmang, scope, label, errs);
+        return 0;
+    }
+    if (s.node = "FnDecl") {
+        var sub: [str] <- [];
+        var i <- 0;
+        while (i < len(scope)) { push(sub, scope[i]); i <- i + 1; }
+        i <- 0;
+        while (i < len(s.params)) { push(sub, s.params[i]); i <- i + 1; }
+        bindr_stmts(s.body, bnames, bmang, sub, label, errs);
+        return 0;
+    }
+    if (s.node = "ReturnStmt") { if (s.expr != false) { bindr_expr(s.expr, bnames, bmang, scope, label, errs); } return 0; }
+    if (s.node = "PrintStmt") { bindr_expr(s.expr, bnames, bmang, scope, label, errs); return 0; }
+    if (s.node = "IfStmt") {
+        bindr_expr(s.cond, bnames, bmang, scope, label, errs);
+        var t1: [str] <- []; var t2: [str] <- [];
+        var i2 <- 0;
+        while (i2 < len(scope)) { push(t1, scope[i2]); push(t2, scope[i2]); i2 <- i2 + 1; }
+        bindr_stmts(s.then_body, bnames, bmang, t1, label, errs);
+        bindr_stmts(s.else_body, bnames, bmang, t2, label, errs);
+        return 0;
+    }
+    if (s.node = "WhileStmt") {
+        bindr_expr(s.cond, bnames, bmang, scope, label, errs);
+        var w1: [str] <- [];
+        var i3 <- 0;
+        while (i3 < len(scope)) { push(w1, scope[i3]); i3 <- i3 + 1; }
+        bindr_stmts(s.body, bnames, bmang, w1, label, errs);
+        return 0;
+    }
+    if (s.node = "ForInStmt") {
+        bindr_expr(s.iterable, bnames, bmang, scope, label, errs);
+        var f1: [str] <- [];
+        var i4 <- 0;
+        while (i4 < len(scope)) { push(f1, scope[i4]); i4 <- i4 + 1; }
+        push(f1, s.var_name);
+        bindr_stmts(s.body, bnames, bmang, f1, label, errs);
+        return 0;
+    }
+    if (s.node = "MatchStmt") {
+        bindr_expr(s.scrutinee, bnames, bmang, scope, label, errs);
+        var mi <- 0;
+        while (mi < len(s.arms)) {
+            bindr_stmts(s.arms[mi].body, bnames, bmang, scope_and(scope, match_arm_names(s.arms[mi], s.scrutinee, false)), label, errs);
+            mi <- mi + 1;
+        }
+        return 0;
+    }
+    if (s.node = "Block") {
+        var b1: [str] <- [];
+        var i6 <- 0;
+        while (i6 < len(scope)) { push(b1, scope[i6]); i6 <- i6 + 1; }
+        bindr_stmts(s.stmts, bnames, bmang, b1, label, errs);
+        return 0;
+    }
+    if (s.node = "IndexAssign") { bindr_expr(s.obj, bnames, bmang, scope, label, errs); bindr_expr(s.index, bnames, bmang, scope, label, errs); bindr_expr(s.value, bnames, bmang, scope, label, errs); return 0; }
+    if (s.node = "DotAssign") { bindr_expr(s.obj, bnames, bmang, scope, label, errs); bindr_expr(s.value, bnames, bmang, scope, label, errs); return 0; }
+    bindr_expr(s, bnames, bmang, scope, label, errs);
+    return 0;
+}
+fn bindr_expr(e, bnames: [str], bmang: [str], scope: [str], label: str, errs): int {
+    if (e.node = "Identifier") {
+        if (!name_in(scope, e.name)) {
+            var bi <- 0;
+            while (bi < len(bnames)) {
+                if (bnames[bi] = e.name) { e.name <- bmang[bi]; return 0; }
+                bi <- bi + 1;
+            }
+        }
+        return 0;
+    }
+    if (e.node = "DotExpr") { bindr_expr(e.obj, bnames, bmang, scope, label, errs); return 0; }
+    if (e.node = "BinOp") { bindr_expr(e.left, bnames, bmang, scope, label, errs); bindr_expr(e.right, bnames, bmang, scope, label, errs); return 0; }
+    if (e.node = "UnaryOp") { bindr_expr(e.operand, bnames, bmang, scope, label, errs); return 0; }
+    if (e.node = "CallExpr") {
+        bindr_expr(e.callee, bnames, bmang, scope, label, errs);
+        var j <- 0;
+        while (j < len(e.args)) { bindr_expr(e.args[j], bnames, bmang, scope, label, errs); j <- j + 1; }
+        return 0;
+    }
+    if (e.node = "IndexExpr") { bindr_expr(e.obj, bnames, bmang, scope, label, errs); bindr_expr(e.index, bnames, bmang, scope, label, errs); return 0; }
+    if (e.node = "ArrayLit") {
+        var j2 <- 0;
+        while (j2 < len(e.elements)) { bindr_expr(e.elements[j2], bnames, bmang, scope, label, errs); j2 <- j2 + 1; }
+        return 0;
+    }
+    if (e.node = "StructLit") {
+        var j3 <- 0;
+        while (j3 < len(e.fields)) { bindr_expr(e.fields[j3].val, bnames, bmang, scope, label, errs); j3 <- j3 + 1; }
+        return 0;
+    }
+    if (e.node = "ArrowFn") {
+        var sub: [str] <- [];
+        var i <- 0;
+        while (i < len(scope)) { push(sub, scope[i]); i <- i + 1; }
+        i <- 0;
+        while (i < len(e.params)) { push(sub, e.params[i]); i <- i + 1; }
+        if (e.is_expr) { bindr_expr(e.body, bnames, bmang, sub, label, errs); }
+        else { bindr_stmts(e.body, bnames, bmang, sub, label, errs); }
+        return 0;
+    }
+    if (e.node = "MatchExpr") {
+        bindr_expr(e.scrutinee, bnames, bmang, scope, label, errs);
+        var mi <- 0;
+        while (mi < len(e.arms)) {
+            bindr_expr(e.arms[mi].value, bnames, bmang, scope_and(scope, match_arm_names(e.arms[mi], e.scrutinee, true)), label, errs);
+            mi <- mi + 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+// Collect (namespace, field) heads of every `ns.field` expression so
+// membership can be validated against the module's exports before the
+// mangling rewrite makes the reference unrecoverable.
+fn nsref_stmts(stmts, acc): int {
+    var i <- 0;
+    while (i < len(stmts)) { nsref_stmt(stmts[i], acc); i <- i + 1; }
+    return 0;
+}
+fn nsref_stmt(s, acc): int {
+    if (s.node = "Assignment") { nsref_expr(s.expr, acc); return 0; }
+    if (s.node = "FnDecl") { nsref_stmts(s.body, acc); return 0; }
+    if (s.node = "ReturnStmt") { if (s.expr != false) { nsref_expr(s.expr, acc); } return 0; }
+    if (s.node = "PrintStmt") { nsref_expr(s.expr, acc); return 0; }
+    if (s.node = "IfStmt") { nsref_expr(s.cond, acc); nsref_stmts(s.then_body, acc); nsref_stmts(s.else_body, acc); return 0; }
+    if (s.node = "WhileStmt") { nsref_expr(s.cond, acc); nsref_stmts(s.body, acc); return 0; }
+    if (s.node = "ForInStmt") { nsref_expr(s.iterable, acc); nsref_stmts(s.body, acc); return 0; }
+    if (s.node = "MatchStmt") {
+        nsref_expr(s.scrutinee, acc);
+        var mi <- 0;
+        while (mi < len(s.arms)) { nsref_stmts(s.arms[mi].body, acc); mi <- mi + 1; }
+        return 0;
+    }
+    if (s.node = "Block") { nsref_stmts(s.stmts, acc); return 0; }
+    if (s.node = "IndexAssign") { nsref_expr(s.obj, acc); nsref_expr(s.index, acc); nsref_expr(s.value, acc); return 0; }
+    if (s.node = "DotAssign") { nsref_expr(s.obj, acc); nsref_expr(s.value, acc); return 0; }
+    nsref_expr(s, acc);
+    return 0;
+}
+fn nsref_expr(e, acc): int {
+    if (e.node = "DotExpr") {
+        if (e.obj.node = "Identifier") { push(acc, {ns: e.obj.name, field: e.field}); return 0; }
+        nsref_expr(e.obj, acc);
+        return 0;
+    }
+    if (e.node = "BinOp") { nsref_expr(e.left, acc); nsref_expr(e.right, acc); return 0; }
+    if (e.node = "UnaryOp") { nsref_expr(e.operand, acc); return 0; }
+    if (e.node = "CallExpr") {
+        nsref_expr(e.callee, acc);
+        var j <- 0;
+        while (j < len(e.args)) { nsref_expr(e.args[j], acc); j <- j + 1; }
+        return 0;
+    }
+    if (e.node = "IndexExpr") { nsref_expr(e.obj, acc); nsref_expr(e.index, acc); return 0; }
+    if (e.node = "ArrayLit") {
+        var j2 <- 0;
+        while (j2 < len(e.elements)) { nsref_expr(e.elements[j2], acc); j2 <- j2 + 1; }
+        return 0;
+    }
+    if (e.node = "StructLit") {
+        var j3 <- 0;
+        while (j3 < len(e.fields)) { nsref_expr(e.fields[j3].val, acc); j3 <- j3 + 1; }
+        return 0;
+    }
+    if (e.node = "ArrowFn") {
+        if (e.is_expr) { nsref_expr(e.body, acc); } else { nsref_stmts(e.body, acc); }
+        return 0;
+    }
+    if (e.node = "MatchExpr") {
+        nsref_expr(e.scrutinee, acc);
+        var mi <- 0;
+        while (mi < len(e.arms)) { nsref_expr(e.arms[mi].value, acc); mi <- mi + 1; }
+        return 0;
+    }
+    return 0;
+}

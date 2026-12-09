@@ -1,0 +1,55 @@
+// Arrow Lang compiler — out module
+//
+// The lines of the .ll file being written, and the platform it is written for.
+
+// Output buffer: array of lines
+var ir_lines <- [""];  // init with "" so global type tracking knows it holds strings
+var deferred_ir <- [""];  // buffer for arrow function definitions
+var emit_target <- [0];  // 0 = ir_lines, 1 = deferred_ir
+
+// Platform detection. is_win = 1 on Windows; is_mac = 1 on macOS; both 0 on Linux.
+// is_mac matters because macOS doesn't expose `stdin` as a real symbol — the
+// underlying name is __stdinp.
+var is_win <- [1]; // default Windows, overridden at startup
+var is_mac <- [0];
+
+fn emit(s: str) {
+    if (emit_target[0] = 0) {
+        push(ir_lines, s);
+    } else {
+        push(deferred_ir, s);
+    }
+}
+
+fn write_ir_lines(path: str) {
+    // Write IR directly to file in chunks without building one huge string
+    // First write truncates (wb), subsequent writes append (ab)
+    var chunk <- "";
+    var count <- 0;
+    var first <- 1;
+    var i <- 0;
+    while (i < len(ir_lines)) {
+        if (str_len(ir_lines[i]) > 0) {
+            chunk <- chunk + ir_lines[i] + from_char_code(10);
+            count <- count + 1;
+        }
+        if (count >= 200) {
+            if (first = 1) {
+                write_file(path, chunk);
+                first <- 0;
+            } else {
+                append_file(path, chunk);
+            }
+            chunk <- "";
+            count <- 0;
+        }
+        i <- i + 1;
+    }
+    if (str_len(chunk) > 0) {
+        if (first = 1) {
+            write_file(path, chunk);
+        } else {
+            append_file(path, chunk);
+        }
+    }
+}

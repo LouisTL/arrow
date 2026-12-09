@@ -1,0 +1,433 @@
+// Arrow Lang compiler — ir module
+//
+// The intermediate representation: values, instructions, blocks, functions
+// and a module, with the text of a module written line by line.
+
+import "types" as T;
+import "ir_render" as irr;
+import "out" {emit};
+
+type Val <- {kind: str, name: str, type: struct};
+
+// ═══════════════════════════════════════════
+//  ARROW IR — data structures & renderer
+//
+//  The compiler's intermediate representation. User functions and the
+//  synthetic $main wrapper are translated through this layer; an
+//  LLVM text renderer at the bottom of the section produces the final
+//  `.ll` file. The shapes are designed to allow a second backend (e.g.
+//  Cranelift, a hand-rolled x86_64 emitter) to consume the same IR
+//  module without touching the AST.
+//
+//  Shapes (all are plain Arrow structs):
+//
+//    Value =
+//      { kind: "reg",        name: str,  type: Type }   // %name
+//      { kind: "const_int",  val: int,   type: Type }   // literal integer
+//      { kind: "const_str",  id: str,    type: Type }   // @strN (pooled)
+//      { kind: "const_sym",  id: str,    type: Type }   // @name, a global symbol
+//      { kind: "label",      name: str,                 }  // basic-block label
+//
+//    Instruction =
+//      { op: str,            // "add", "strcat", "call", ...
+//        dst: str,           // result register name, or "" when void
+//        dst_type: Type,     // T.mk_unann() when void
+//        operands: [Value],  // inputs
+//        extra: <any> }      // op-specific (call target, field name, etc.)
+//
+//    BasicBlock =
+//      { label: str,
+//        insts: [Instruction],     // non-terminator instructions
+//        terminator: Instruction | false }   // br/cond_br/ret
+//
+//    Function =
+//      { name: str,
+//        params: [{name: str, type: Type}],
+//        ret_type: Type,
+//        blocks: [BasicBlock] }
+//
+//    Module =
+//      { functions: [Function],
+//        str_table: [{id: str, text: str}] }
+//
+//  Terminator discipline: every BasicBlock in a well-formed Function has a
+//  non-false terminator at render time. During construction the field can be
+//  false; set_terminator(bb, ...) fills it.
+//
+//  The instructions are built by the ii_* functions below, and
+//  ir_render_inst (compiler/ir_render.arrow) has one case for each.
+// ═══════════════════════════════════════════
+
+// ── Value constructors ──────────────────────────────
+
+fn ir_reg(name: str, t): Val {
+    return {kind: "reg", name: name, type: t};
+}
+
+// NOTE: `n` is deliberately unannotated (raw tier), matching
+// ir_const_float — NumberLit and match-arm literal tokens carry their
+// digits as lexer strings and flow here unconverted; rendering
+// concatenates them into IR text, where a digit string and an int are
+// indistinguishable. An int annotation here is a lie the interpreter's
+// runtime kind checks catch (a none-sourced str at an int-annotated edge).
+fn ir_const_int(n) {
+    return {kind: "const_int", val: n, type: T.mk_int()};
+}
+
+// Float constant: `val` is the source-level text ("1.5", "3.14159", "0.1").
+// Rendered as the bare text — LLVM accepts decimal float literals in any
+// position that takes a `double` operand (e.g. `fadd double 1.5, %x`).
+fn ir_const_float(val: str) {
+    return {kind: "const_float", val: val, type: T.mk_float()};
+}
+
+fn ir_const_str(id: str) {
+    // id is a string-table id like "str7"
+    return {kind: "const_str", id: id, type: T.mk_str()};
+}
+
+// A global symbol by its name, such as a function passed as a pointer.
+fn ir_const_str_raw(id: str) {
+    return {kind: "const_sym", id: id, type: T.mk_str()};
+}
+
+fn ir_label(name: str) {
+    return {kind: "label", name: name};
+}
+
+// ── Instruction constructor ─────────────────────────
+
+fn ir_inst(op: str, dst: str, dst_type, operands, extra) {
+    return {op: op, dst: dst, dst_type: dst_type, operands: operands, extra: extra};
+}
+
+// Convenience: a void instruction (no result).
+fn ir_void_inst(op: str, operands, extra: bool) {
+    return {op: op, dst: "", dst_type: T.mk_unann(), operands: operands, extra: extra};
+}
+
+// ── BasicBlock ──────────────────────────────────────
+
+fn ir_block(label: str) {
+    return {label: label, insts: [], terminator: false};
+}
+
+fn ir_push_inst(bb, inst): int {
+    push(bb.insts, inst);
+    return 0;
+}
+
+fn ir_set_terminator(bb, term): int {
+    bb.terminator <- term;
+    return 0;
+}
+
+// ── Function ────────────────────────────────────────
+
+// Symbols. A name of the program never stands alone as a symbol: its
+// function is "<name>.fn", the function that lets it be a value
+// "<name>.shim", its top-level variable "<name>.global". A name of C holds
+// no dot, and a name of the runtime that holds one starts with it, so no
+// name in a program can be the name of one of theirs. A function that the
+// compiler makes for itself is in the list of functions under a name that
+// starts with "$", which no program can write: "$main" is the top-level
+// code, "$arrow1" the first arrow fn.
+fn fn_symbol(name: str): str { return name + ".fn"; }
+fn shim_symbol(name: str): str { return name + ".shim"; }
+fn global_symbol(name: str): str { return name + ".global"; }
+
+fn ir_function(name: str, symbol: str, params, ret_type) {
+    return {
+        name: name,
+        symbol: symbol,
+        params: params,
+        ret_type: ret_type,
+        blocks: []
+    };
+}
+
+fn ir_fn_add_block(f, bb): int {
+    push(f.blocks, bb);
+    return 0;
+}
+
+// ── Module ──────────────────────────────────────────
+
+fn ir_module() {
+    return {
+        functions: [],
+        str_table: [],
+        // Counter for unique str ids. Using a separate boxed counter (not
+        // len(str_table)) sidesteps any quirk in len() called on a struct
+        // field after intervening allocations.
+        next_str_id: [0],
+        // Track which FnDecls have had a shim emitted, so that
+        // higher-order references to the same fn share one shim. Needed for
+        // passing regular FnDecls as values (e.g. apply(add, 10, 20)) where
+        // the call-site expects a arrow fn value calling convention.
+        shimmed_fns: [],
+        // One entry for each arrow_like_<n> function (ir_ensure_struct_like).
+        like_fns: []
+    };
+}
+
+fn ir_mod_add_function(m, f): int {
+    push(m.functions, f);
+    return 0;
+}
+
+fn ir_mod_add_str(m, text: str): str {
+    // Return the id used to refer to this string via ir_const_str. We use
+    // a separate next_str_id counter rather than len(m.str_table) for the
+    // id generation — the latter was historically fragile under realloc.
+    var next_id <- m.next_str_id[0];
+    var id <- "str" + next_id;
+    m.next_str_id[0] <- next_id + 1;
+    push(m.str_table, {id: id, text: text});
+    return id;
+}
+
+// ── Convenience instruction builders ────────────────
+//
+// Each wraps ir_inst with the right operand ordering. Extra field carries
+// op-specific data (the callee name for `call`, field name for struct_get, etc.).
+
+fn ii_add(dst: str, l, r)       { return ir_inst("add",     dst, T.mk_int(), [l, r], false); }
+fn ii_sub(dst: str, l, r)       { return ir_inst("sub",     dst, T.mk_int(), [l, r], false); }
+fn ii_mul(dst: str, l, r)       { return ir_inst("mul",     dst, T.mk_int(), [l, r], false); }
+fn ii_sdiv(dst: str, l, r)      { return ir_inst("sdiv",    dst, T.mk_int(), [l, r], false); }
+fn ii_srem(dst: str, l, r)      { return ir_inst("srem",    dst, T.mk_int(), [l, r], false); }
+fn ii_neg(dst: str, v)          { return ir_inst("neg",     dst, T.mk_int(), [v],    false); }
+
+// ── Float arithmetic ──────────────────
+//
+// Arrow stores floats in i64 slots via `bitcast double … to i64` so the whole
+// ABI (vars, params, arrays, structs, closure envs) stays uniformly i64.
+// Each arithmetic site has to:
+//   1. Cast each operand from i64 to double (bitcast for floats, sitofp for ints).
+//   2. Run the float op in double space.
+//   3. Bitcast the double result back to i64 for storage.
+//
+// Helpers below render exactly one cast or one float op per inst — the binop
+// emitter orchestrates the sequence. Operands marked "double-typed" are
+// register names that the renderer trusts to already be doubles; mixing them
+// with i64 registers will produce LLVM type errors at clang time, which is a
+// loud failure mode and helpful for catching codegen bugs.
+
+fn ii_fadd(dst: str, l: Val, r: Val)      { return ir_inst("fadd",    dst, T.mk_float(), [l, r], false); }
+fn ii_fsub(dst: str, l: Val, r: Val)      { return ir_inst("fsub",    dst, T.mk_float(), [l, r], false); }
+fn ii_fmul(dst: str, l: Val, r: Val)      { return ir_inst("fmul",    dst, T.mk_float(), [l, r], false); }
+fn ii_fdiv(dst: str, l: Val, r: Val)      { return ir_inst("fdiv",    dst, T.mk_float(), [l, r], false); }
+fn ii_fneg(dst: str, v: Val)         { return ir_inst("fneg",    dst, T.mk_float(), [v],    false); }
+// LLVM fcmp predicates: oeq, one, olt, ole, ogt, oge. The "o" variants are
+// "ordered" — they return false if either operand is NaN. We use them so
+// `nan = nan` is false, matching Python/IEEE.
+fn ii_fcmp(dst: str, op: str, l: Val, r: Val) {
+    return ir_inst("fcmp", dst, T.mk_int(), [l, r], op);
+}
+
+// Cast i64 (storage form of a float) ↔ double.
+fn ii_bc_i_to_d(dst: str, v: Val)    { return ir_inst("bc_i_to_d", dst, T.mk_float(), [v], false); }
+fn ii_bc_d_to_i(dst: str, v)    { return ir_inst("bc_d_to_i", dst, T.mk_int(),   [v], false); }
+// A new box for a captured variable; dst is its address. Reads and
+// writes of the variable go through this address, so the arrow fns that
+// capture it and the function that declares it see one variable. kind
+// says what the box lets go of with its value (box_kind).
+fn ii_box_alloc(dst: str, kind: int) { return ir_inst("box_alloc", dst, T.mk_int(), [ir_const_int(kind)], false); }
+// load through a box pointer. operand is the box ptr held as i64
+// (e.g. loaded from a slot, or received as a captured env value); we
+// inttoptr it to ptr before the i64 load so LLVM accepts the type.
+fn ii_box_load(dst: str, p: Val)     { return ir_inst("box_load",  dst, T.mk_int(),   [p], false); }
+// store through a box pointer. operands = [value, box_ptr_i64].
+// dst is a scratch register name for the inttoptr — caller passes a
+// fresh tmp via ir_fresh_tmp(b, "bsp").
+fn ii_box_store(dst: str, v, p: Val)  { return ir_inst("box_store", dst, T.mk_int(), [v, p], false); }
+// Cast i64 (an int value) to double via signed int-to-fp.
+fn ii_sitofp(dst: str, v)       { return ir_inst("sitofp",    dst, T.mk_float(), [v], false); }
+
+fn ii_icmp(dst: str, op: str, l, r) {
+    // op is "eq","ne","slt","sle","sgt","sge"
+    return ir_inst("icmp", dst, T.mk_int(), [l, r], op);
+}
+
+fn ii_strcmp(dst: str, op: str, l: Val, r: Val) {
+    return ir_inst("strcmp", dst, T.mk_int(), [l, r], op);
+}
+
+fn ii_alloca(dst: str, t)       { return ir_inst("alloca",  dst, t,        [],     false); }
+fn ii_load(dst: str, t, ptr: Val)    { return ir_inst("load",    dst, t,        [ptr],  false); }
+fn ii_store(val, ptr: Val)           { return ir_void_inst("store",              [val, ptr], false); }
+
+fn ii_strcat(dst: str, l: Val, r: Val)    { return ir_inst("strcat",  dst, T.mk_str(), [l, r], false); }
+fn ii_strlen(dst: str, s: Val)       { return ir_inst("strlen",  dst, T.mk_int(), [s],    false); }
+fn ii_int_to_str(dst: str, n: Val)   { return ir_inst("int_to_str", dst, T.mk_str(), [n], false); }
+
+// String ops. Each one is lowered inline by the LLVM renderer to match
+// what the runtime expects.
+fn ii_char_code(dst: str, s: Val)        { return ir_inst("char_code", dst, T.mk_int(), [s], false); }
+fn ii_char_at(dst: str, s: Val, idx)     { return ir_inst("char_at",   dst, T.mk_str(), [s, idx], false); }
+fn ii_from_char_code(dst: str, n)   { return ir_inst("from_char_code", dst, T.mk_str(), [n], false); }
+// substring is delegated to a runtime helper @arrow_substring — keeps the
+// IR linear instead of generating a copy loop.
+fn ii_substring(dst: str, s: Val, st, ed) { return ir_inst("substring", dst, T.mk_str(), [s, st, ed], false); }
+
+// IO ops — each calls into the corresponding arrow_* runtime helper.
+fn ii_read_file(dst: str, path: Val)     { return ir_inst("read_file",   dst, T.read_file_type(), [path], false); }
+fn ii_file_exists(dst: str, path: Val)   { return ir_inst("file_exists", dst, T.mk_bool(), [path], false); }
+fn ii_write_file(dst: str, p: Val, c: Val)    { return ir_inst("write_file",  dst, T.mk_bool(), [p, c], false); }
+fn ii_append_file(dst: str, p: Val, c: Val)   { return ir_inst("append_file", dst, T.mk_bool(), [p, c], false); }
+fn ii_exec_cmd(dst: str, c: Val)         { return ir_inst("exec_cmd",    dst, T.mk_int(), [c], false); }
+fn ii_input(dst: str)               { return ir_inst("input",       dst, T.mk_str(), [],   false); }
+fn ii_input_with_prompt(dst: str, p) { return ir_inst("input",       dst, T.mk_str(), [p],  false); }
+
+fn ii_array_new(dst: str, elem_type, elems) {
+    // elems is [Value]; elem_type is a Type (element kind)
+    return ir_inst("array_new", dst, T.mk_array(elem_type), elems, elem_type);
+}
+fn ii_array_len(dst: str, arr: Val) { return ir_inst("array_len", dst, T.mk_int(), [arr], false); }
+fn ii_array_get(dst: str, elem_type, arr: Val, idx) {
+    return ir_inst("array_get", dst, elem_type, [arr, idx], false);
+}
+fn ii_array_set(prefix: str, arr: Val, idx, val) {
+    // prefix is a fresh register-name root used by the renderer to synthesize
+    // the intermediate cast/GEP/store registers. Caller's responsibility to
+    // make it unique within the function (e.g. ir_fresh_tmp(b, "aset")).
+    return ir_inst("array_set", prefix, T.mk_unann(), [arr, idx, val], false);
+}
+fn ii_array_push(dst: str, arr: Val, val) {
+    return ir_inst("array_push", dst, arr.type, [arr, val], false);
+}
+fn ii_array_concat(dst: str, a: Val, b: Val) {
+    // Returns freshly-allocated array containing a's elems followed by b's.
+    return ir_inst("array_concat", dst, a.type, [a, b], false);
+}
+fn ii_array_pop(dst: str, elem_type, arr: Val) {
+    return ir_inst("array_pop", dst, elem_type, [arr], false);
+}
+
+fn ii_union_new(dst: str, tag, payload) { return ir_inst("union_new", dst, T.mk_int(), [tag, payload], false); }
+fn ii_union_tag(dst: str, cell: Val)            { return ir_inst("union_tag", dst, T.mk_int(), [cell], false); }
+fn ii_union_payload(dst: str, cell: Val)        { return ir_inst("union_payload", dst, T.mk_int(), [cell], false); }
+fn ii_union_cell(dst: str, tag, payload, member) { return ir_inst("union_cell", dst, T.mk_int(), [tag, payload, member], false); }
+fn ii_struct_get(dst: str, field_type, s: Val, field: str) {
+    return ir_inst("struct_get", dst, field_type, [s], field);
+}
+fn ii_struct_set(prefix: str, s: Val, field: str, val) {
+    return ir_inst("struct_set", prefix, T.mk_unann(), [s, val], field);
+}
+fn ii_struct_keys(dst: str, s: Val) {
+    return ir_inst("struct_keys", dst, T.mk_array(T.mk_str()), [s], false);
+}
+
+fn ii_call(dst: str, ret_type, callee: str, args) {
+    return ir_inst("call", dst, ret_type, args, callee);
+}
+
+// Arrow fn values. One is the address of a block [code, n, box0..]: its
+// function and the boxes of the variables it captures.
+// `closure_make`: build the block. operands = the boxes; extra = fn_name.
+// `closure_call`: call the function with the address of box0 before the
+// user args. operands = [the value, arg0, arg1, ...].
+fn ii_closure_make(dst: str, fn_name: str, captures) {
+    return ir_inst("closure_make", dst, T.mk_int(), captures, fn_name);
+}
+fn ii_closure_call(dst: str, ret_type, pair_val: Val, args) {
+    var ops <- [pair_val];
+    var i <- 0;
+    while (i < len(args)) { push(ops, args[i]); i <- i + 1; }
+    return ir_inst("closure_call", dst, ret_type, ops, false);
+}
+
+fn ii_br(label: str)            { return ir_void_inst("br", [ir_label(label)], false); }
+fn ii_cond_br(i1_reg: str, cond, then_lbl: str, else_lbl: str) {
+    // i1_reg is the name for the intermediate icmp-ne result (e.g. "%br1").
+    // Must be unique within the function — caller's responsibility.
+    return ir_inst("cond_br", i1_reg, T.mk_unann(), [cond, ir_label(then_lbl), ir_label(else_lbl)], false);
+}
+fn ii_ret(val)                  { return ir_void_inst("ret", [val], false); }
+
+// Print: separate ops for int and str so the lowering can use printf / puts
+// without re-deriving the value's type from operand metadata. The AST→IR
+// translator picks which one to emit using typeof_expr on the source node.
+fn ii_print_int(val)            { return ir_void_inst("print_int", [val], false); }
+fn ii_print_str(ptr_reg: str, val: Val) {
+    // ptr_reg is the name for the intermediate inttoptr cast (e.g. "%pp1").
+    // Caller's responsibility to make it unique within the function.
+    return ir_inst("print_str", ptr_reg, T.mk_unann(), [val], false);
+}
+fn ii_print_bool(val)           { return ir_void_inst("print_bool", [val], false); }
+fn ii_print_float(val: Val)          { return ir_void_inst("print_float", [val], false); }
+
+// Format helpers — used to compose printed output for composite values.
+// These don't add a trailing newline; the translator emits ii_print_newline
+// at the end of a top-level composite print.
+fn ii_format_int(val: Val)           { return ir_void_inst("format_int", [val], false); }
+fn ii_format_str_q(val: Val)         { return ir_void_inst("format_str_q", [val], false); }
+fn ii_format_bool(val: Val)          { return ir_void_inst("format_bool", [val], false); }
+fn ii_format_float(val: Val)         { return ir_void_inst("format_float", [val], false); }
+// Runtime-dispatching variants used when the static type is `any` — they
+// use the int-vs-pointer size heuristic to guess whether to format as int
+// or as a (quoted) string.
+fn ii_print_any(val: Val)            { return ir_void_inst("print_any", [val], false); }
+fn ii_format_any(val: Val)           { return ir_void_inst("format_any", [val], false); }
+fn ii_print_dyn(val: Val)            { return ir_void_inst("print_dyn", [val], false); }
+fn ii_format_dyn(val: Val)           { return ir_void_inst("format_dyn", [val], false); }
+fn ii_dyn_cmp(dst: str, t1, p1: Val, t2, p2: Val) { return ir_inst("dyncmp", dst, T.mk_int(), [t1, p1, t2, p2], false); }
+fn ii_dyn_str(dst: str, t: Val, p: Val)   { return ir_inst("dyn_str", dst, T.mk_str(), [t, p], false); }
+fn ii_print_lit(val: Val)            { return ir_void_inst("print_lit", [val], false); }
+fn ii_print_newline()           { return ir_void_inst("print_newline", [], false); }
+
+// Logical NOT: dst = (operand == 0) ? 1 : 0, i64. Used by UnaryOp("!").
+fn ii_lnot(dst: str, v)         { return ir_inst("lnot", dst, T.mk_int(), [v], false); }
+
+// Low-level escape hatches for the current runtime:
+fn ii_ptrtoint(dst: str, v)     { return ir_inst("ptrtoint", dst, T.mk_int(), [v], false); }
+
+// Render a Module line by line into ir_lines: one string for a module
+// as large as compiler.arrow's would be rebuilt at every concatenation.
+fn ir_render_module_to_lines(m) {
+    // String table
+    var i <- 0;
+    while (i < len(m.str_table)) {
+        var ste <- m.str_table[i];
+        emit(irr.ir_str_constant(ste));
+        i <- i + 1;
+    }
+    if (len(m.str_table) > 0) { emit(""); }
+    // Functions — render each function's body line-by-line.
+    i <- 0;
+    while (i < len(m.functions)) {
+        ir_render_function_to_lines(m.functions[i]);
+        emit("");
+        i <- i + 1;
+    }
+}
+
+fn ir_render_function_to_lines(f) {
+    var params_s <- "";
+    var i <- 0;
+    while (i < len(f.params)) {
+        if (i > 0) { params_s <- params_s + ", "; }
+        params_s <- params_s + "i64 %" + f.params[i].name + ".arg";
+        i <- i + 1;
+    }
+    emit("define " + irr.ir_llvm_type(f.ret_type) + " @" + f.symbol + "(" + params_s + ") {");
+    i <- 0;
+    while (i < len(f.blocks)) {
+        ir_render_block_to_lines(f.blocks[i]);
+        i <- i + 1;
+    }
+    emit("}");
+}
+
+fn ir_render_block_to_lines(bb) {
+    emit(bb.label + ":");
+    var i <- 0;
+    while (i < len(bb.insts)) {
+        emit("  " + irr.ir_render_inst(bb.insts[i]));
+        i <- i + 1;
+    }
+    if (bb.terminator != false) {
+        emit("  " + irr.ir_render_inst(bb.terminator));
+    }
+}
