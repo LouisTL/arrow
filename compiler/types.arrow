@@ -16,9 +16,6 @@ fn mk_bool(): any { return {kind: "bool"}; }
 fn mk_float(): any { return {kind: "float"}; }
 fn mk_any(): any { return {kind: "any"}; }
 fn mk_struct(): any { return {kind: "struct"}; }
-fn mk_ptr(): any { return {kind: "ptr"}; }
-fn mk_i32(): any { return {kind: "i32"}; }
-fn mk_fn(): any { return {kind: "fn", params: false, ret: false, tname: ""}; }
 fn mk_fn_sig(params, ret): any { return {kind: "fn", params: params, ret: ret, tname: ""}; }
 // A fn type written as `(T, U) => R` carries its signature; the bare fn
 // kind (a function value whose signature the checker never saw) does not.

@@ -1,0 +1,14 @@
+fn run(n: int, passes: int): int {
+    var xs: [int] <- [];
+    var i <- 0;
+    while (i < n) { push(xs, i); i <- i + 1; }
+    var total <- 0;
+    var pass <- 0;
+    while (pass < passes) {
+        var j <- 0;
+        while (j < len(xs)) { total <- total + xs[j]; j <- j + 1; }
+        pass <- pass + 1;
+    }
+    return total;
+}
+print(run(3000000, 20));

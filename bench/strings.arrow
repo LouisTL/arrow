@@ -1,0 +1,11 @@
+fn run(n: int): int {
+    var total <- 0;
+    var i <- 0;
+    while (i < n) {
+        var s <- "item " + i + "!";
+        total <- total + len(s);
+        i <- i + 1;
+    }
+    return total;
+}
+print(run(5000000));

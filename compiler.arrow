@@ -23,7 +23,6 @@ import "compiler/ir_render" as irr;
 // ── Parser ──────────────────────────────
 type Val <- {kind: str, name: str, type: struct};
 var toks<-[];var pos<-[0];
-var type_aliases<-[[]]; // structural type aliases (3d): [{name, atype}]
 
 // Parse errors are accumulated rather than printed. Like type_errors and
 // import_errors, they're flushed at the end of compilation; if any are
@@ -200,8 +199,6 @@ fn pty(){var t<-pty_one();if(ci("PIPE")){var ms<-[t];while(ci("PIPE")){eat("PIPE
 fn pty_one(){if(ci("LPAREN")){eat("LPAREN");var fps<-[];if(!ci("RPAREN")){push(fps,pty());while(ci("COMMA")){eat("COMMA");push(fps,pty());}}eat("RPAREN");if(len(fps)=1&&!ci("FAT_ARROW")){return fps[0];}eat("FAT_ARROW");return T.mk_fn_sig(fps,pty());}if(ci("LBRACKET")){eat("LBRACKET");var et<-pty();eat("RBRACKET");return T.mk_array(et);}if(ci("LBRACE")){eat("LBRACE");var fs<-[];if(!ci("RBRACE")){var fn1<-pname("field");eat("COLON");var ft<-pty();push(fs,{name:fn1,type:ft});while(ci("COMMA")){eat("COMMA");if(ci("RBRACE")){eat("RBRACE");return T.mk_struct_lit(fs);}var fn2<-pname("field");eat("COLON");var ft2<-pty();push(fs,{name:fn2,type:ft2});}}eat("RBRACE");return T.mk_struct_lit(fs);}if(ci("none")){adv();return{kind:"none"};}var n<-pname("type");if(n="int"){return{kind:"int"};}if(n="str"){return{kind:"str"};}if(n="bool"){return{kind:"bool"};}if(n="float"){return{kind:"float"};}if(n="any"){return{kind:"any"};}if(n="struct"){return{kind:"struct"};}if(n="fn"){return{kind:"fn"};}if(ci("DOT")){adv();n<-n+"."+pname("type");}var uln<-toks[pos[0]-1].line;var ucl<-toks[pos[0]-1].col;var targs<-[];if(ci("LT")){eat("LT");push(targs,pty());while(ci("COMMA")){eat("COMMA");push(targs,pty());}eat("GT");}return{kind:"unresolved",name:n,targs:targs,line:uln,col:ucl};}
 // `<A, B>` after a declared name; [] when absent.
 fn ptparams(): [str]{var ps:[str]<-[];if(ci("LT")){eat("LT");push(ps,pname("type parameter"));while(ci("COMMA")){eat("COMMA");push(ps,pname("type parameter"));}eat("GT");}return ps;}
-fn set_type_alias(name: str, t){var a<-type_aliases[0];var i<-0;while(i<len(a)){if(a[i].name=name){a[i]<-{name:name,atype:t};return false;}i<-i+1;}push(type_aliases[0],{name:name,atype:t});return false;}
-fn get_type_alias(name: str){var a<-type_aliases[0];var i<-0;while(i<len(a)){if(a[i].name=name){return a[i].atype;}i<-i+1;}return{kind:""};}
 // type Name <- Type;  structural alias (3d). Registers the alias and is
 // elided from the AST (handled in pp), so no later pass sees a new node.
 fn ptype_decl(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var kw<-ev("IDENT");var name<-pname("type");var tps<-ptparams();eat("ARROW");var ty<-pty();eat("SEMI");return{node:"TypeDecl",name:name,tparams:tps,atype:ty,line:ln,col:cl};}
@@ -284,20 +281,6 @@ fn ppm(){
 //  files are cached (so importing utils twice doesn't duplicate symbols)
 //  and an active-import stack provides cycle detection.
 
-// Strip ".arrow" suffix if present, then take the basename for namespace use.
-fn module_basename(path: str): str {
-    var bl <- len(path);
-    var base <- path;
-    if (bl > 6 && substring(base, bl - 6, bl) = ".arrow") {
-        base <- substring(base, 0, bl - 6);
-        bl <- bl - 6;
-    }
-    var si <- bl - 1;
-    while (si >= 0 && char_at(base, si) != "/" && char_at(base, si) != "\\") { si <- si - 1; }
-    if (si >= 0) { base <- substring(base, si + 1, bl); }
-    return base;
-}
-
 // Return everything up to and including the last "/" or "\\" — handle both
 // so Windows paths like ".\examples\foo.arrow" produce ".\examples\\".
 fn dirname(path: str): str {
@@ -309,9 +292,6 @@ fn dirname(path: str): str {
 }
 
 // Global state for the resolver.
-var imported_paths <- [];        // [str] — paths we've already resolved (dedup)
-var imported_mod_names <- [];    // [str] — namespace names exposed to caller
-var import_in_progress <- [];    // [str] — stack used for cycle detection
 var import_errors <- [];         // [str] — accumulated import-time errors
 
 // Reject anything that would have a side effect at import time.
@@ -1397,22 +1377,6 @@ fn write_ir_lines(path: str) {
     }
 }
 
-// Counter for unique names
-var tmp_counter <- [0];
-fn fresh(prefix: str): str {
-    tmp_counter[0] <- tmp_counter[0] + 1;
-    return prefix + tmp_counter[0];
-}
-
-// Label counter
-var lbl_counter <- [0];
-fn fresh_lbl(prefix: str): str {
-    lbl_counter[0] <- lbl_counter[0] + 1;
-    return prefix + lbl_counter[0];
-}
-
-// Track which variables have been allocated in current function
-var fn_vars <- []; // {name, depth} entries for locals allocated in the current function
 var current_fn <- [""]; // name of function being compiled
 
 // Arrow function counter
@@ -1520,24 +1484,9 @@ fn adopt_arrow(e, ft) {
 // The declared_fns view of a call through a value of fn type, so the
 // call checks (arity, arguments) read one record shape.
 fn fn_type_entry(name: str, ft) {
-    return {name: name, param_count: len(ft.params), ret_type: ft.ret, ret_fields: false, param_types: ft.params, param_types_ann: ft.params, ret_type_ann: ft.ret, is_arrow_var: true, gsig: false};
+    return {name: name, param_count: len(ft.params), ret_type: ft.ret, param_types_ann: ft.params, ret_type_ann: ft.ret, is_arrow_var: true, gsig: false};
 }
 
-// String constants
-var str_constants <- []; // [{id, text}]
-var str_counter <- [0];
-
-fn add_string(text: str): str {
-    str_counter[0] <- str_counter[0] + 1;
-    var id <- "str" + str_counter[0];
-    push(str_constants, {id: id, text: text});
-    return id;
-}
-
-// Track allocated variables per function — boxed in array
-var alloc_vars <- [[]]; // alloc_vars[0] is the current var list [{name, reg}]
-
-// Track variable types: var_name -> "int" or "str"
 fn list_copy(xs) {
     var out <- [];
     var i <- 0;
@@ -1567,25 +1516,6 @@ fn is_global(name: str): bool {
         i <- i + 1;
     }
     return false;
-}
-
-fn find_var(name: str): str {
-    var vars <- alloc_vars[0];
-    var i <- len(vars) - 1;
-    while (i >= 0) {
-        if (vars[i].name = name) { return vars[i].reg; }
-        i <- i - 1;
-    }
-    // Fall back to global
-    if (is_global(name)) { return "@g_" + name; }
-    return "";
-}
-
-fn add_var(name: str): str {
-    var reg <- "%" + name;
-    if (find_var(name) != "") { return find_var(name); }
-    push(alloc_vars[0], {name: name, reg: reg});
-    return reg;
 }
 
 fn set_var_type(name: str, vtype) {
@@ -1648,67 +1578,13 @@ fn get_decl_type(name: str): any {
     return T.mk_unann();
 }
 
-// Track array element types: var_name -> elem_type ("int" or "str")
-var array_elem_types <- [[]]; // array_elem_types[0] is list of [{var_name, elem_type}]
-var global_array_types <- []; // persistent list for globals [{var_name, elem_type}]
-
-fn set_array_elem_type(var_name: str, etype: str) {
-    var types <- array_elem_types[0];
-    var i <- 0;
-    while (i < len(types)) {
-        if (types[i].var_name = var_name) {
-            if (etype = "str") {
-                types[i] <- {var_name: var_name, elem_type: etype};
-            }
-            return false;
-        }
-        i <- i + 1;
-    }
-    push(array_elem_types[0], {var_name: var_name, elem_type: etype});
-    return false;
-}
-
-fn set_global_array_type(var_name: str, etype: str) {
-    var i <- 0;
-    while (i < len(global_array_types)) {
-        if (global_array_types[i].var_name = var_name) {
-            if (etype = "str") {
-                global_array_types[i] <- {var_name: var_name, elem_type: etype};
-            }
-            return false;
-        }
-        i <- i + 1;
-    }
-    push(global_array_types, {var_name: var_name, elem_type: etype});
-    return false;
-}
-
-fn get_array_elem_type(var_name: str) {
-    // Check local scope first
-    var types <- array_elem_types[0];
-    var i <- len(types) - 1;
-    while (i >= 0) {
-        if (types[i].var_name = var_name) {
-            if (types[i].elem_type = "str") { return T.mk_str(); }
-            return T.mk_int();
-        }
-        i <- i - 1;
-    }
-    // Fall back to global array types
-    i <- 0;
-    while (i < len(global_array_types)) {
-        if (global_array_types[i].var_name = var_name) {
-            if (global_array_types[i].elem_type = "str") { return T.mk_str(); }
-            return T.mk_int();
-        }
-        i <- i + 1;
-    }
-    // Miss: raw tier.
-    return T.mk_unann();
-}
-
-// Function declarations we need to track
-var declared_fns <- []; // [{name, param_count, ret_type, ret_fields, param_types}]
+// The functions, in the order they are declared.
+var declared_fns <- []; // [{name, param_count, ret_type, param_types_ann, ret_type_ann, is_arrow_var, gsig}]
+// Their names in sorted order, and for each name its place in declared_fns:
+// find_fn is a binary search. Functions declared under one name keep their
+// order, so the first one declared is the one found.
+var fn_names: [str] <- [];
+var fn_places: [int] <- [];
 
 // Side-table: functions whose body always returns one specific parameter
 // unchanged (like `fn sort(arr) { ...mutations... return arr; }`). For these,
@@ -1740,163 +1616,59 @@ fn get_fn_returns_param(name: str): int {
     return -1;
 }
 
+// The place in fn_names of the first function declared as `name`, or the
+// place where that name would go.
+fn fn_name_place(name: str): int {
+    var lo <- 0;
+    var hi <- len(fn_names);
+    while (lo < hi) {
+        var mid <- (lo + hi) / 2;
+        if (fn_names[mid] < name) { lo <- mid + 1; } else { hi <- mid; }
+    }
+    return lo;
+}
+
+// The place in declared_fns of the first function declared as `name`, or -1.
+fn fn_place(name: str): int {
+    var at <- fn_name_place(name);
+    if (at < len(fn_names)) {
+        if (fn_names[at] = name) { return fn_places[at]; }
+    }
+    return -1;
+}
+
+fn add_fn(info) {
+    var name: str <- info.name;
+    var at <- fn_name_place(name);
+    while (at < len(fn_names) && fn_names[at] = name) { at <- at + 1; }
+    push(fn_names, name);
+    push(fn_places, len(declared_fns));
+    var i <- len(fn_names) - 1;
+    while (i > at) {
+        fn_names[i] <- fn_names[i - 1];
+        fn_places[i] <- fn_places[i - 1];
+        i <- i - 1;
+    }
+    fn_names[at] <- name;
+    fn_places[at] <- len(declared_fns);
+    push(declared_fns, info);
+}
+
 fn find_fn(name: str) {
-    var i <- 0;
-    while (i < len(declared_fns)) {
-        if (declared_fns[i].name = name) { return declared_fns[i]; }
-        i <- i + 1;
+    var i <- fn_place(name);
+    if (i < 0) { return false; }
+    return declared_fns[i];
+}
+
+fn set_fn_ret_type(name: str, rtype) {
+    var i <- fn_place(name);
+    if (i < 0) { return false; }
+    // Don't override explicit user annotations — let the checker complain instead
+    if (declared_fns[i].ret_type_ann.kind != "") {
+        return false;
     }
+    declared_fns[i] <- {name: name, param_count: declared_fns[i].param_count, ret_type: rtype, param_types_ann: declared_fns[i].param_types_ann, ret_type_ann: declared_fns[i].ret_type_ann, is_arrow_var: declared_fns[i].is_arrow_var, gsig: declared_fns[i].gsig};
     return false;
-}
-
-fn set_fn_ret_type(name: str, rtype, rfields: bool) {
-    var i <- 0;
-    while (i < len(declared_fns)) {
-        if (declared_fns[i].name = name) {
-            // Don't override explicit user annotations — let the checker complain instead
-            if (declared_fns[i].ret_type_ann.kind != "") {
-                return false;
-            }
-            declared_fns[i] <- {name: name, param_count: declared_fns[i].param_count, ret_type: rtype, ret_fields: rfields, param_types: declared_fns[i].param_types, param_types_ann: declared_fns[i].param_types_ann, ret_type_ann: declared_fns[i].ret_type_ann, is_arrow_var: declared_fns[i].is_arrow_var, gsig: declared_fns[i].gsig};
-            return false;
-        }
-        i <- i + 1;
-    }
-    return false;
-}
-
-// Set a parameter type for a function (from call-site analysis)
-fn set_fn_param_type(fn_name: str, param_idx: int, ptype) {
-    var fi <- find_fn(fn_name);
-    if (fi = false) { return false; }
-    if (param_idx < len(fi.param_types)) {
-        // Don't override explicit user annotations — let the checker complain instead
-        if (param_idx < len(fi.param_types_ann)) {
-            if (fi.param_types_ann[param_idx].kind != "") {
-                return false;
-            }
-        }
-        // Upgrade from "any" or "int" to a more specific type, never downgrade from "str"
-        if (fi.param_types[param_idx].kind != "str") {
-            fi.param_types[param_idx] <- ptype;
-        }
-    }
-    return false;
-}
-
-// Scan all statements for call sites to infer parameter types
-fn scan_call_sites(stmts) {    var work <- [];
-    var i <- 0;
-    while (i < len(stmts)) {
-        push(work, stmts[i]);
-        i <- i + 1;
-    }
-    var wi <- 0;
-    while (wi < len(work)) {
-        var nd <- work[wi];
-        wi <- wi + 1;
-        work <- scs_handle(nd, work);
-    }
-}
-
-fn scs_handle(nd, work) {
-    work <- scs_stmt(nd, work);
-    work <- scs_expr(nd, work);
-    return work;
-}
-
-fn scs_stmt(nd, work) {
-    if (nd.node = "Assignment") { push(work, nd.expr); }
-    if (nd.node = "PrintStmt") { push(work, nd.expr); }
-    if (nd.node = "ReturnStmt") { if (nd.expr != false) { push(work, nd.expr); } }
-    if (nd.node = "IfStmt") {
-        push(work, nd.cond);
-        var i <- 0;
-        while (i < len(nd.then_body)) { push(work, nd.then_body[i]); i <- i + 1; }
-        i <- 0;
-        while (i < len(nd.else_body)) { push(work, nd.else_body[i]); i <- i + 1; }
-    }
-    if (nd.node = "MatchStmt") {
-        push(work, nd.scrutinee);
-        var mi <- 0;
-        while (mi < len(nd.arms)) { var mj <- 0; while (mj < len(nd.arms[mi].body)) { push(work, nd.arms[mi].body[mj]); mj <- mj + 1; } mi <- mi + 1; }
-    }
-    if (nd.node = "WhileStmt") {
-        push(work, nd.cond);
-        var i <- 0;
-        while (i < len(nd.body)) { push(work, nd.body[i]); i <- i + 1; }
-    }
-    if (nd.node = "ForInStmt") {
-        push(work, nd.iterable);
-        var i <- 0;
-        while (i < len(nd.body)) { push(work, nd.body[i]); i <- i + 1; }
-    }
-    if (nd.node = "IndexAssign") {
-        push(work, nd.obj);
-        push(work, nd.index);
-        push(work, nd.value);
-    }
-    if (nd.node = "DotAssign") {
-        push(work, nd.obj);
-        push(work, nd.value);
-    }
-    if (nd.node = "Block") {
-        var i <- 0;
-        while (i < len(nd.stmts)) { push(work, nd.stmts[i]); i <- i + 1; }
-    }
-    if (nd.node = "FnDecl") {
-        var i <- 0;
-        while (i < len(nd.body)) { push(work, nd.body[i]); i <- i + 1; }
-    }
-    return work;
-}
-
-fn scs_expr(nd, work) {
-    if (nd.node = "MatchExpr") {
-        push(work, nd.scrutinee);
-        var mxi <- 0;
-        while (mxi < len(nd.arms)) { push(work, nd.arms[mxi].value); mxi <- mxi + 1; }
-    }
-    if (nd.node = "CallExpr") {
-        if (nd.callee.node = "Identifier") {
-            var fi <- find_fn(nd.callee.name);
-            if (fi != false) {
-                var j <- 0;
-                while (j < len(nd.args)) {
-                    if (j < fi.param_count) {
-                        if (is_str_expr(nd.args[j])) {
-                            set_fn_param_type(fi.name, j, T.mk_str());
-                        }
-                    }
-                    j <- j + 1;
-                }
-            }
-        }
-        var j <- 0;
-        while (j < len(nd.args)) { push(work, nd.args[j]); j <- j + 1; }
-    }
-    if (nd.node = "BinOp") { push(work, nd.left); push(work, nd.right); }
-    if (nd.node = "UnaryOp") { push(work, nd.operand); }
-    if (nd.node = "ArrayLit") {
-        var j <- 0;
-        while (j < len(nd.elements)) { push(work, nd.elements[j]); j <- j + 1; }
-    }
-    if (nd.node = "IndexExpr") { push(work, nd.obj); push(work, nd.index); }
-    if (nd.node = "DotExpr") { push(work, nd.obj); }
-    if (nd.node = "StructLit") {
-        var j <- 0;
-        while (j < len(nd.fields)) { push(work, nd.fields[j].val); j <- j + 1; }
-    }
-    if (nd.node = "ArrowFn") {
-        // Scan arrow function body for call sites
-        if (nd.is_expr = false) {
-            var j <- 0;
-            while (j < len(nd.body)) { push(work, nd.body[j]); j <- j + 1; }
-        } else {
-            push(work, nd.body);
-        }
-    }
-    return work;
 }
 
 // ═══════════════════════════════════════════
@@ -1915,71 +1687,17 @@ fn scs_expr(nd, work) {
 // Type system primitives, structural helpers, and pure type-level
 // queries live in compiler/types.arrow (imported as T below).
 
-// ── Typed result helpers (universe 2) ────
-fn tv(reg: str, vtype: str) { return {reg: reg, type: vtype, fields: false}; }
-fn tv_int(reg: str) { return {reg: reg, type: "int", fields: false}; }
-fn tv_str(reg: str) { return {reg: reg, type: "str", fields: false}; }
-
-// Convert a typed value to i64 (for storing, passing as arg, etc.)
-// Strings are already i8*-as-i64 via ptrtoint, so no conversion needed.
-// This just returns the reg — all values are i64 in our IR.
-fn to_i64(t): str { return t.reg; }
-
-// Convert an i64 value to a string (for string concat with non-strings)
-// Calls our own arrow_itoa helper (no sprintf dependency)
-fn int_to_str(reg: str): str {
-    var r <- fresh("%i2s");
-    var rp <- fresh("%i2sp");
-    emit("  " + r + " = call ptr @arrow_itoa(i64 " + reg + ")");
-    emit("  " + rp + " = ptrtoint ptr " + r + " to i64");
-    return rp;
-}
-
-// Ensure a typed value is a string (i8* as i64)
-// If it's already a string, return as-is; if int, convert via itoa
-fn ensure_str(t): str {
-    if (t.type = "str") { return t.reg; }
-    return int_to_str(t.reg);
-}
-
-// Like ensure_str, but when we know the context is string-heavy,
-// treat "int" as a string pointer (don't itoa it)
-fn as_str_ptr(t): str {
-    return t.reg; // i64 is already the right value — just use it as-is
-}
-
 // ── Pre-scan: collect all fn declarations ──
 fn scan_fns(stmts) {
     var i <- 0;
     while (i < len(stmts)) {
         if (stmts[i].node = "FnDecl") {
-            // param_types_ann from AST is already a list of Type values (T.mk_unann() if absent)
-            // param_types is the working type used for inference (starts at any, widens via call sites)
-            var pt <- [];
-            var j <- 0;
-            while (j < len(stmts[i].params)) {
-                var ann <- T.mk_unann();
-                if (j < len(stmts[i].param_types_ann)) {
-                    ann <- stmts[i].param_types_ann[j];
-                }
-                if (ann.kind != "") {
-                    push(pt, ann);
-                } else {
-                    push(pt, T.mk_any());
-                }
-                j <- j + 1;
-            }
             // Use return type annotation if present (a Type value)
             var rt <- T.mk_any();
             if (stmts[i].ret_type_ann.kind != "") {
                 rt <- stmts[i].ret_type_ann;
             }
-            push(declared_fns, {name: stmts[i].name, param_count: len(stmts[i].params), ret_type: rt, ret_fields: false, param_types: pt, param_types_ann: stmts[i].param_types_ann, ret_type_ann: stmts[i].ret_type_ann, is_arrow_var: false, gsig: stmts[i].gsig});
-            var pj <- 0;
-            while (pj < len(stmts[i].param_types_ann)) {
-                var pct <- stmts[i].param_types_ann[pj];
-                pj <- pj + 1;
-            }
+            add_fn({name: stmts[i].name, param_count: len(stmts[i].params), ret_type: rt, param_types_ann: stmts[i].param_types_ann, ret_type_ann: stmts[i].ret_type_ann, is_arrow_var: false, gsig: stmts[i].gsig});
         }
         i <- i + 1;
     }
@@ -2072,16 +1790,6 @@ fn scan_globals(nd) {
     if (nd.node = "Assignment") {
         if (!var_exists(global_vars, nd.name)) {
             push(global_vars, nd.name);
-        }
-        // Detect string arrays: x <- ["..."]
-        if (nd.expr.node = "ArrayLit") {
-            var i <- 0;
-            while (i < len(nd.expr.elements)) {
-                if (is_str_expr(nd.expr.elements[i])) {
-                    set_global_array_type(nd.name, "str");
-                }
-                i <- i + 1;
-            }
         }
     }
     else if (nd.node = "IfStmt") {
@@ -2254,36 +1962,6 @@ fn cv_expr(nd, work, vars: [str]) {
 fn read_file_type() {
     return T.mk_union(T.union_normalize([T.mk_str(), {kind: "none"}]));
 }
-
-fn is_str_expr(nd): bool {
-    if (nd.node = "StringLit") { return true; }
-    // Note: DotExpr used to return true here as a blanket heuristic ("struct fields
-    // are usually strings in Arrow") but that's a lie for the majority of fields
-    // (body, args, params, etc. are arrays). The lie was latent because len() and
-    // other code paths defaulted to array ops regardless of the tag. Removing the
-    // heuristic means some DotExpr-returning-str cases (field lookups that really
-    // do return strings) fall through to T.mk_any() — which is fine for correctness,
-    // just slightly less precise.
-    if (nd.node = "BinOp") {
-        if (nd.op = "+") {
-            return is_str_expr(nd.left) || is_str_expr(nd.right);
-        }
-    }
-    if (nd.node = "CallExpr") {
-        if (nd.callee.node = "Identifier") {
-            var nm <- nd.callee.name;
-            if (nm = "char_at") { return true; }
-            if (nm = "from_char_code") { return true; }
-            if (nm = "substring") { return true; }
-            if (nm = "input") { return true; }
-        }
-    }
-    return false;
-}
-
-// ── String concatenation ────────────────
-// ── String comparison ───────────────────
-// ── Emit statement ──────────────────────
 
 // ── Struct support ──────────────────────
 
@@ -3270,8 +2948,6 @@ fn emit_itoa_helper() {
     emit("");
 }
 
-// ── Capture detection ──────────────────
-// Find variables referenced in an arrow fn body that aren't params or locally defined
 // ── Type inference pass ────────────────
 // Pure type computation — no IR emission. Used to populate var_types
 // before emit_function runs its body, so emit_expr returns concrete
@@ -3580,8 +3256,7 @@ fn typeof_expr(nd): any {
                 if (get_decl_type(nd.obj.name).kind = "any") { return T.mk_any(); }
             }
             if (ot.kind = "array") { return ot.elem; }
-            // Fall back to the side table for arrays we set up before var_types existed
-            return get_array_elem_type(nd.obj.name);
+            return T.mk_unann();
         }
         // Index into a non-Identifier (e.g. nested [[int]] subscript)
         var ot <- typeof_expr(nd.obj);
@@ -3815,17 +3490,6 @@ fn infer_body(stmts) {
                     }
                 }
             }
-            // Track array element types from array literals
-            if (s.expr.node = "ArrayLit") {
-                var j <- 0;
-                while (j < len(s.expr.elements)) {
-                    var ety <- typeof_expr(s.expr.elements[j]);
-                    if (ety.kind = "str") {
-                        set_array_elem_type(s.name, "str");
-                    }
-                    j <- j + 1;
-                }
-            }
         }
         if (s.node = "IfStmt") {
             infer_body(s.then_body);
@@ -3880,7 +3544,7 @@ fn infer_body(stmts) {
                     if (pr_cur != false) {
                         if (pr_cur.ret_type.kind = "any" || rt.kind = "any") { pr_ok <- false; }
                     }
-                    if (pr_ok) { set_fn_ret_type(current_fn[0], rt, false); }
+                    if (pr_ok) { set_fn_ret_type(current_fn[0], rt); }
                 }
             }
         }
@@ -3951,7 +3615,6 @@ fn infer_body(stmts) {
                         }
                     }
                     set_var_type(arr_arg.name, T.mk_array(new_elem));
-                    if (new_elem.kind = "str") { set_array_elem_type(arr_arg.name, "str"); }
                 }
             }
         }
@@ -5123,10 +4786,8 @@ fn check_expr(e) {
         // checked against the enclosing function's return type.
         var saved_vt <- var_types[0];
         var saved_dt <- decl_types[0];
-        var saved_at <- array_elem_types[0];
         var_types[0] <- list_copy(saved_vt);
         decl_types[0] <- list_copy(saved_dt);
-        array_elem_types[0] <- list_copy(saved_at);
         var pi <- 0;
         while (pi < len(e.params)) {
             var pann <- T.mk_unann();
@@ -5156,7 +4817,6 @@ fn check_expr(e) {
         current_fn[0] <- saved_fn;
         var_types[0] <- saved_vt;
         decl_types[0] <- saved_dt;
-        array_elem_types[0] <- saved_at;
     }
 }
 
@@ -5206,89 +4866,6 @@ fn print_type_errors(files: [str]) {
         print("--");
         print(len(type_errors) + " type error(s). Compilation aborted.");
     }
-}
-
-
-fn find_captures(body, params, is_expr: bool) {
-    var refs: [str] <- [];
-    // Collect all Identifier references via worklist
-    var work <- [];
-    if (is_expr = false) {
-        var i <- 0;
-        while (i < len(body)) { push(work, body[i]); i <- i + 1; }
-    } else {
-        push(work, body);
-    }
-    var wi <- 0;
-    while (wi < len(work)) {
-        var nd <- work[wi];
-        wi <- wi + 1;
-        if (nd.node = "Identifier") {
-            if (!var_exists(refs, nd.name)) { push(refs, nd.name); }
-        }
-        // Walk children
-        if (nd.node = "Assignment") { push(work, nd.expr); }
-        if (nd.node = "PrintStmt") { push(work, nd.expr); }
-        if (nd.node = "ReturnStmt") { if (nd.expr != false) { push(work, nd.expr); } }
-        if (nd.node = "IfStmt") {
-            push(work, nd.cond);
-            var i <- 0;
-            while (i < len(nd.then_body)) { push(work, nd.then_body[i]); i <- i + 1; }
-            i <- 0;
-            while (i < len(nd.else_body)) { push(work, nd.else_body[i]); i <- i + 1; }
-        }
-        if (nd.node = "MatchStmt") {
-            push(work, nd.scrutinee);
-            var mi <- 0;
-            while (mi < len(nd.arms)) { var mj <- 0; while (mj < len(nd.arms[mi].body)) { push(work, nd.arms[mi].body[mj]); mj <- mj + 1; } mi <- mi + 1; }
-        }
-        if (nd.node = "MatchExpr") {
-            push(work, nd.scrutinee);
-            var mxi <- 0;
-            while (mxi < len(nd.arms)) { push(work, nd.arms[mxi].value); mxi <- mxi + 1; }
-        }
-        if (nd.node = "WhileStmt") {
-            push(work, nd.cond);
-            var i <- 0;
-            while (i < len(nd.body)) { push(work, nd.body[i]); i <- i + 1; }
-        }
-        if (nd.node = "ForInStmt") {
-            push(work, nd.iterable);
-            var i <- 0;
-            while (i < len(nd.body)) { push(work, nd.body[i]); i <- i + 1; }
-        }
-        if (nd.node = "BinOp") { push(work, nd.left); push(work, nd.right); }
-        if (nd.node = "UnaryOp") { push(work, nd.operand); }
-        if (nd.node = "CallExpr") {
-            push(work, nd.callee);
-            var i <- 0;
-            while (i < len(nd.args)) { push(work, nd.args[i]); i <- i + 1; }
-        }
-        if (nd.node = "ArrayLit") {
-            var i <- 0;
-            while (i < len(nd.elements)) { push(work, nd.elements[i]); i <- i + 1; }
-        }
-        if (nd.node = "IndexExpr") { push(work, nd.obj); push(work, nd.index); }
-        if (nd.node = "IndexAssign") { push(work, nd.obj); push(work, nd.index); push(work, nd.value); }
-        if (nd.node = "DotExpr") { push(work, nd.obj); }
-        if (nd.node = "DotAssign") { push(work, nd.obj); push(work, nd.value); }
-        if (nd.node = "StructLit") {
-            var i <- 0;
-            while (i < len(nd.fields)) { push(work, nd.fields[i].val); i <- i + 1; }
-        }
-    }
-    // Filter: keep refs that are NOT params and ARE in current enclosing scope
-    var caps: [str] <- [];
-    var i <- 0;
-    while (i < len(refs)) {
-        if (!var_exists(params, refs[i])) {
-            if (find_var(refs[i]) != "") {
-                push(caps, refs[i]);
-            }
-        }
-        i <- i + 1;
-    }
-    return caps;
 }
 
 // Walk an arrow-fn body to find references to outer-scope variables — those
@@ -7088,7 +6665,6 @@ if (rc_detect = 0) {
 //      { kind: "const_str",  id: str,    type: Type }   // @strN (pooled)
 //      { kind: "const_sym",  id: str,    type: Type }   // @name, a global symbol
 //      { kind: "label",      name: str,                 }  // basic-block label
-//      { kind: "global",     name: str,  type: Type }   // @g_name
 //
 //    Instruction =
 //      { op: str,            // "add", "strcat", "call", ...
@@ -7100,45 +6676,24 @@ if (rc_detect = 0) {
 //    BasicBlock =
 //      { label: str,
 //        insts: [Instruction],     // non-terminator instructions
-//        terminator: Instruction | false }   // br/cond_br/ret/ret_void
+//        terminator: Instruction | false }   // br/cond_br/ret
 //
 //    Function =
 //      { name: str,
 //        params: [{name: str, type: Type}],
 //        ret_type: Type,
-//        blocks: [BasicBlock],
-//        // used during construction:
-//        next_reg: [int],          // fresh-register counter (boxed)
-//        next_label: [int] }       // fresh-label counter (boxed)
+//        blocks: [BasicBlock] }
 //
 //    Module =
 //      { functions: [Function],
-//        str_table: [{id: str, text: str}],
-//        globals:   [{name: str, type: Type}],
-//        externs:   [{name: str, params: [Type], ret_type: Type, is_variadic: int}] }
+//        str_table: [{id: str, text: str}] }
 //
 //  Terminator discipline: every BasicBlock in a well-formed Function has a
 //  non-false terminator at render time. During construction the field can be
 //  false; set_terminator(bb, ...) fills it.
 //
-//  Opcode set (each backend implements its own lowering):
-//    Arithmetic (int):   add sub mul sdiv srem neg
-//    Compare (int):      icmp_eq icmp_ne icmp_slt icmp_sle icmp_sgt icmp_sge
-//    String-aware cmp:   strcmp_eq strcmp_ne  (higher-level than icmp)
-//    Logical:            land lor lnot
-//    Memory (stack):     alloca load store
-//    Memory (heap):      malloc  (treated as extern call by some backends)
-//    String ops:         strcat strlen char_code char_at substring from_char_code int_to_str
-//    Array ops:          array_new array_len array_get array_set array_push array_pop array_keys
-//    Struct ops:         struct_new struct_get struct_set
-//    Calls:              call indirect_call
-//    Control flow:       br cond_br ret ret_void unreachable
-//    Misc:               print io_read_file io_write_file io_append_file io_exec io_input io_args
-//                        ptrtoint inttoptr  (only used by the low-level slice of the IR)
-//
-//  The io_* and ptr*/* ops are placeholders: they may become regular `call`s
-//  to externs when the runtime-vs-IR split is fully settled. For now they're
-//  first-class so each backend can decide.
+//  The instructions are built by the ii_* functions below, and
+//  ir_render_inst (compiler/ir_render.arrow) has one case for each.
 // ═══════════════════════════════════════════
 
 // ── Value constructors ──────────────────────────────
@@ -7165,7 +6720,7 @@ fn ir_const_float(val: str) {
 }
 
 fn ir_const_str(id: str) {
-    // id is a string-table id like "str7" (produced by add_string-style API)
+    // id is a string-table id like "str7"
     return {kind: "const_str", id: id, type: T.mk_str()};
 }
 
@@ -7176,10 +6731,6 @@ fn ir_const_str_raw(id: str) {
 
 fn ir_label(name: str) {
     return {kind: "label", name: name};
-}
-
-fn ir_global(name: str, t) {
-    return {kind: "global", name: name, type: t};
 }
 
 // ── Instruction constructor ─────────────────────────
@@ -7210,27 +6761,14 @@ fn ir_set_terminator(bb, term): int {
 }
 
 // ── Function ────────────────────────────────────────
-//
-// Fresh-name counters are boxed (length-1 arrays) so helper fns can mutate them.
+
 fn ir_function(name: str, params, ret_type) {
     return {
         name: name,
         params: params,
         ret_type: ret_type,
-        blocks: [],
-        next_reg: [0],
-        next_label: [0]
+        blocks: []
     };
-}
-
-fn ir_fn_fresh_reg(f, prefix: str): str {
-    f.next_reg[0] <- f.next_reg[0] + 1;
-    return "%" + prefix + f.next_reg[0];
-}
-
-fn ir_fn_fresh_label(f, prefix: str): str {
-    f.next_label[0] <- f.next_label[0] + 1;
-    return prefix + f.next_label[0];
 }
 
 fn ir_fn_add_block(f, bb): int {
@@ -7244,8 +6782,6 @@ fn ir_module() {
     return {
         functions: [],
         str_table: [],
-        globals: [],
-        externs: [],
         // Counter for unique str ids. Using a separate boxed counter (not
         // len(str_table)) sidesteps any quirk in len() called on a struct
         // field after intervening allocations.
@@ -7274,24 +6810,6 @@ fn ir_mod_add_str(m, text: str): str {
     m.next_str_id[0] <- next_id + 1;
     push(m.str_table, {id: id, text: text});
     return id;
-}
-
-// Variant that takes an explicit id (e.g. "fmt"). Useful for hand-built
-// IR test code that wants specific names. Caller is responsible for
-// uniqueness.
-fn ir_mod_add_str_raw(m, id: str, text: str): int {
-    push(m.str_table, {id: id, text: text});
-    return 0;
-}
-
-fn ir_mod_add_global(m, name: str, t): int {
-    push(m.globals, {name: name, type: t});
-    return 0;
-}
-
-fn ir_mod_add_extern(m, name: str, params, ret_type, is_variadic: int): int {
-    push(m.externs, {name: name, params: params, ret_type: ret_type, is_variadic: is_variadic});
-    return 0;
 }
 
 // ── Convenience instruction builders ────────────────
@@ -7351,10 +6869,6 @@ fn ii_box_load(dst: str, p: Val)     { return ir_inst("box_load",  dst, T.mk_int
 fn ii_box_store(dst: str, v, p: Val)  { return ir_inst("box_store", dst, T.mk_int(), [v, p], false); }
 // Cast i64 (an int value) to double via signed int-to-fp.
 fn ii_sitofp(dst: str, v)       { return ir_inst("sitofp",    dst, T.mk_float(), [v], false); }
-// Cast double back to a signed i64 (truncate-toward-zero).
-fn ii_fptosi(dst: str, v)       { return ir_inst("fptosi",    dst, T.mk_int(),   [v], false); }
-// Zero-extend i1 → i64. Used after fcmp to get a bool-as-int.
-fn ii_zext_i1(dst: str, v)      { return ir_inst("zext_i1",   dst, T.mk_int(),   [v], false); }
 
 fn ii_icmp(dst: str, op: str, l, r) {
     // op is "eq","ne","slt","sle","sgt","sge"
@@ -7420,10 +6934,6 @@ fn ii_union_new(dst: str, tag, payload) { return ir_inst("union_new", dst, T.mk_
 fn ii_union_tag(dst: str, cell: Val)            { return ir_inst("union_tag", dst, T.mk_int(), [cell], false); }
 fn ii_union_payload(dst: str, cell: Val)        { return ir_inst("union_payload", dst, T.mk_int(), [cell], false); }
 fn ii_union_cell(dst: str, tag, payload, member) { return ir_inst("union_cell", dst, T.mk_int(), [tag, payload, member], false); }
-fn ii_struct_new(dst: str, fields) {
-    // fields: [{name: str, val: Value}]
-    return ir_inst("struct_new", dst, T.mk_struct(), [], fields);
-}
 fn ii_struct_get(dst: str, field_type, s: Val, field: str) {
     return ir_inst("struct_get", dst, field_type, [s], field);
 }
@@ -7436,12 +6946,6 @@ fn ii_struct_keys(dst: str, s: Val) {
 
 fn ii_call(dst: str, ret_type, callee: str, args) {
     return ir_inst("call", dst, ret_type, args, callee);
-}
-fn ii_indirect_call(dst: str, ret_type, fn_ptr, args) {
-    var ops <- [fn_ptr];
-    var i <- 0;
-    while (i < len(args)) { push(ops, args[i]); i <- i + 1; }
-    return ir_inst("indirect_call", dst, ret_type, ops, false);
 }
 
 // Arrow fn values. One is the address of a block [code, n, box0..]: its
@@ -7466,8 +6970,6 @@ fn ii_cond_br(i1_reg: str, cond, then_lbl: str, else_lbl: str) {
     return ir_inst("cond_br", i1_reg, T.mk_unann(), [cond, ir_label(then_lbl), ir_label(else_lbl)], false);
 }
 fn ii_ret(val)                  { return ir_void_inst("ret", [val], false); }
-fn ii_ret_void()                { return ir_void_inst("ret_void", [], false); }
-fn ii_unreachable()             { return ir_void_inst("unreachable", [], false); }
 
 // Print: separate ops for int and str so the lowering can use printf / puts
 // without re-deriving the value's type from operand metadata. The AST→IR
@@ -7499,55 +7001,24 @@ fn ii_dyn_cmp(dst: str, t1, p1: Val, t2, p2: Val) { return ir_inst("dyncmp", dst
 fn ii_dyn_str(dst: str, t: Val, p: Val)   { return ir_inst("dyn_str", dst, T.mk_str(), [t, p], false); }
 fn ii_print_lit(val: Val)            { return ir_void_inst("print_lit", [val], false); }
 fn ii_print_newline()           { return ir_void_inst("print_newline", [], false); }
-// Generic print op — translator code prefers the typed variants
-// (ii_print_int, ii_print_str), but ii_print stays around as a single hook
-// for backends that want one entry point.
-fn ii_print(val)                { return ir_void_inst("print", [val], false); }
 
 // Logical NOT: dst = (operand == 0) ? 1 : 0, i64. Used by UnaryOp("!").
 fn ii_lnot(dst: str, v)         { return ir_inst("lnot", dst, T.mk_int(), [v], false); }
 
 // Low-level escape hatches for the current runtime:
 fn ii_ptrtoint(dst: str, v)     { return ir_inst("ptrtoint", dst, T.mk_int(), [v], false); }
-fn ii_inttoptr(dst: str, v)     { return ir_inst("inttoptr", dst, T.mk_any(), [v], false); }
 
-// Render a Module by pushing line-by-line into ir_lines. Avoids the O(N²)
-// string-concat blowup that ir_render_module hits for large modules like
-// compiler.arrow itself. Output is functionally identical — just streamed
-// through ir_lines instead of returned as one big string.
+// Render a Module line by line into ir_lines: one string for a module
+// as large as compiler.arrow's would be rebuilt at every concatenation.
 fn ir_render_module_to_lines(m) {
-    // Externs
-    var i <- 0;
-    while (i < len(m.externs)) {
-        var ex <- m.externs[i];
-        ps <- "";
-        var j <- 0;
-        while (j < len(ex.params)) {
-            if (j > 0) { ps <- ps + ", "; }
-            ps <- ps + irr.ir_llvm_type(ex.params[j]);
-            j <- j + 1;
-        }
-        if (ex.is_variadic = 1) {
-            if (len(ex.params) > 0) { ps <- ps + ", "; }
-            ps <- ps + "...";
-        }
-        emit("declare " + irr.ir_llvm_type(ex.ret_type) + " @" + ex.name + "(" + ps + ")");
-        i <- i + 1;
-    }
     // String table
-    i <- 0;
+    var i <- 0;
     while (i < len(m.str_table)) {
         var ste <- m.str_table[i];
         emit(irr.ir_str_constant(ste));
         i <- i + 1;
     }
-    // Globals
-    i <- 0;
-    while (i < len(m.globals)) {
-        emit("@g_" + m.globals[i].name + " = global i64 0");
-        i <- i + 1;
-    }
-    if (len(m.externs) + len(m.str_table) + len(m.globals) > 0) { emit(""); }
+    if (len(m.str_table) > 0) { emit(""); }
     // Functions — render each function's body line-by-line.
     i <- 0;
     while (i < len(m.functions)) {
@@ -8612,12 +8083,10 @@ fn ir_emit_expr_node(b, nd) {
         // inferred-type mirror becomes a no-op rather than a conflict.
         if (nd.ret_type_ann.kind != "") {
             if (find_fn(afn_name) = false) {
-                push(declared_fns, {
+                add_fn({
                     name: afn_name,
                     param_count: len(nd.params),
                     ret_type: nd.ret_type_ann,
-                    ret_fields: false,
-                    param_types: [],
                     param_types_ann: nd.param_types_ann,
                     ret_type_ann: nd.ret_type_ann,
                     is_arrow_var: false,
@@ -8646,9 +8115,7 @@ fn ir_emit_expr_node(b, nd) {
         // var_types for the closure scope (params + captures + locals).
         // Captures keep their outer types so subsequent typeof_expr in body
         // sees them correctly.
-        var old_vars <- alloc_vars[0];
         var old_types <- var_types[0];
-        var old_arr_types <- array_elem_types[0];
         var old_decl_types <- decl_types[0];
         var cap_outer_types <- [];
         var cap_decl_types <- [];
@@ -8660,9 +8127,7 @@ fn ir_emit_expr_node(b, nd) {
             push(cap_decl_types, get_decl_type(captures[i]));
             i <- i + 1;
         }
-        alloc_vars[0] <- [];
         var_types[0] <- [];
-        array_elem_types[0] <- [];
         decl_types[0] <- [];
 
         // Preserve type info for top-level globals into the arrow fn scope.
@@ -8876,9 +8341,7 @@ fn ir_emit_expr_node(b, nd) {
         ir_fn_release_at_exit(sub);
 
         // Restore outer compilation state.
-        alloc_vars[0] <- old_vars;
         var_types[0] <- old_types;
-        array_elem_types[0] <- old_arr_types;
         decl_types[0] <- old_decl_types;
 
         // Add the new function to the module.
@@ -8905,19 +8368,17 @@ fn ir_emit_expr_node(b, nd) {
         // assigned to (the surrounding Assignment will mirror this onto the
         // var's entry too).
         if (find_fn(afn_name) = false) {
-            push(declared_fns, {
+            add_fn({
                 name: afn_name,
                 param_count: len(nd.params),
                 ret_type: ret_type_inferred,
-                ret_fields: false,
-                param_types: [],
                 param_types_ann: nd.param_types_ann,
                 ret_type_ann: T.mk_unann(),
                 is_arrow_var: false,
                 gsig: false
             });
         } else {
-            set_fn_ret_type(afn_name, ret_type_inferred, false);
+            set_fn_ret_type(afn_name, ret_type_inferred);
         }
 
         // Stash {pair_value, fn_name, param_count, ret_type} in a side struct
@@ -10667,7 +10128,7 @@ fn ir_emit_stmt_node(b, stmt): int {
     if (stmt.node = "PrintStmt") {
         var pv <- ir_emit_expr(b, stmt.expr);
         // Decide formatting based on the expression's static type. typeof_expr
-        // consults var_types (set by scan_call_sites + infer_body in our prep
+        // consults var_types (set by infer_body in our prep
         // pass) so identifiers / params / fields with inferred types are
         // recognized, not just surface literals. For composite types
         // (array, struct_lit) ir_emit_format_value emits an inline runtime
@@ -10960,13 +10421,12 @@ fn ir_emit_stmt_node(b, stmt): int {
 }
 
 // Translate an AST FnDecl into an IR Function. The owning Module is passed
-// so emitters that need to register string constants or externs can do so.
+// so emitters that need to register string constants can do so.
 // The caller is responsible for adding the returned Function to the Module.
 //
-// This function mirrors the prep dance done by the existing emit_function:
-// save the caller's type-tracking state, populate param types from the
-// call-site-analysis info, run infer_body to populate var_types for this
-// function's locals, then emit. State is restored on the way out.
+// It saves the caller's type-tracking state, types the parameters by their
+// annotations, runs infer_body to populate var_types for this function's
+// locals, then emits. State is restored on the way out.
 fn emit_function_via_ir(nd, mod) {
     var params <- [];
     var i <- 0;
@@ -10981,22 +10441,17 @@ fn emit_function_via_ir(nd, mod) {
     var b <- ir_builder_new(f, ent_bb, mod);
 
     // Save type-tracking state and start fresh for this function's body.
-    var old_vars <- alloc_vars[0];
     var old_types <- var_types[0];
-    var old_arr_types <- array_elem_types[0];
     var old_decl_types <- decl_types[0];
-    alloc_vars[0] <- [];
     var_types[0] <- [];
-    array_elem_types[0] <- [];
     decl_types[0] <- [];
     var old_fn <- current_fn[0];
     current_fn[0] <- nd.name;
 
-    // Preserve type info for top-level globals into this function's scope.
-    // Mirrors what the existing compile() does implicitly via shared state —
-    // typeof_expr inside the body needs to see e.g. tmp_counter as an int
-    // array global, not as `any`, so `prefix + tmp_counter[0]` correctly
-    // routes to strcat-with-int-conversion rather than int-add.
+    // Preserve type info for top-level globals into this function's scope:
+    // typeof_expr inside the body needs to see a global at its type, not
+    // as `any`. With a global `counter: [int]`, `prefix + counter[0]` is a
+    // concatenation of a str and an int, not an addition.
     var gi <- 0;
     while (gi < len(old_types)) {
         if (is_global(old_types[gi].name)) {
@@ -11011,14 +10466,6 @@ fn emit_function_via_ir(nd, mod) {
         }
         gi <- gi + 1;
     }
-    // Same for array element types and struct layouts of globals.
-    gi <- 0;
-    while (gi < len(old_arr_types)) {
-        if (is_global(old_arr_types[gi].var_name)) {
-            push(array_elem_types[0], old_arr_types[gi]);
-        }
-        gi <- gi + 1;
-    }
     gi <- 0;
     while (gi < len(old_decl_types)) {
         if (is_global(old_decl_types[gi].name)) {
@@ -11027,28 +10474,18 @@ fn emit_function_via_ir(nd, mod) {
         gi <- gi + 1;
     }
 
-    // Populate param types from call-site analysis (already run by caller).
+    // A parameter has the type of its annotation, which is `any` when
+    // none is written; an `any` parameter is declared `any`, so that
+    // typeof_expr reads it as a cell.
     var fi_info <- find_fn(nd.name);
     i <- 0;
     while (i < len(nd.params)) {
-        // Annotation-first param typing: an explicit annotation is the
-        // param's type, and an explicitly-any param joins the tagged tier
-        // — call sites wrap its arguments into cells — so it keeps `any`
-        // and is enrolled as declared-any for typeof's tier gate. Without
-        // an annotation, a call-site join landing on `any` still maps to
-        // `none`: nothing wraps those arguments (raw tier).
-        var pt2 <- T.mk_any();
         var pann2 <- T.mk_unann();
-        if (fi_info != false && i < len(fi_info.param_types)) {
-            pt2 <- fi_info.param_types[i];
-        }
         if (fi_info != false && i < len(fi_info.param_types_ann)) {
             pann2 <- fi_info.param_types_ann[i];
         }
-        if (pann2.kind != "") { pt2 <- pann2; }
-        if (pt2.kind = "any" && pann2.kind != "any") { pt2 <- T.mk_unann(); }
         if (pann2.kind = "any") { set_decl_type(nd.params[i], pann2); }
-        set_var_type(nd.params[i], pt2);
+        set_var_type(nd.params[i], pann2);
         i <- i + 1;
     }
 
@@ -11067,9 +10504,7 @@ fn emit_function_via_ir(nd, mod) {
     // keeps the in-memory module well-formed while the errors are reported.
     if (len(type_errors) > 0) {
         ir_set_terminator(b.cur_block, ii_ret(ir_const_int(0)));
-        alloc_vars[0] <- old_vars;
         var_types[0] <- old_types;
-        array_elem_types[0] <- old_arr_types;
         decl_types[0] <- old_decl_types;
         current_fn[0] <- old_fn;
         return f;
@@ -11169,9 +10604,7 @@ fn emit_function_via_ir(nd, mod) {
     ir_fn_release_at_exit(b);
 
     // Restore caller's type-tracking state.
-    alloc_vars[0] <- old_vars;
     var_types[0] <- old_types;
-    array_elem_types[0] <- old_arr_types;
     decl_types[0] <- old_decl_types;
     current_fn[0] <- old_fn;
 
@@ -11424,9 +10857,9 @@ fn pr_fns(stmts): int {
                 var mixf <- [0, 0, 0];
                 pr_scan_mix(s.body, mixf);
                 if (mixf[0] = 1 || mixf[1] = 1 || mixf[2] = 1) {
-                    set_fn_ret_type(s.name, T.mk_any(), false);
+                    set_fn_ret_type(s.name, T.mk_any());
                 } else {
-                    set_fn_ret_type(s.name, {kind: "none"}, false);
+                    set_fn_ret_type(s.name, {kind: "none"});
                 }
             }
             pr_fns(s.body);
@@ -11682,9 +11115,8 @@ fn compile_via_ir(stmts, srcs: [str], backend) {
     scope_rename_program(stmts);
     backend_emit_preamble(backend);
 
-    // Pre-passes: function table, call-site type inference, globals.
+    // Pre-passes: the function table and the return types.
     scan_fns(stmts);
-    scan_call_sites(stmts);
     scan_fn_param_returns(stmts);
     prepass_ret_infer(stmts);
 
@@ -11740,12 +11172,10 @@ fn compile_via_ir(stmts, srcs: [str], backend) {
         body: top_stmts
     };
     // Register __main_logic in the function table so calls / lookups resolve.
-    push(declared_fns, {
+    add_fn({
         name: "__main_logic",
         param_count: 0,
         ret_type: T.mk_int(),
-        ret_fields: [],
-        param_types: [],
         param_types_ann: [],
         ret_type_ann: T.mk_unann(),
         is_arrow_var: false,

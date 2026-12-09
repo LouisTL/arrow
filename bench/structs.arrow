@@ -1,0 +1,22 @@
+type P <- {x: int, y: int};
+
+fn run(n: int, passes: int): int {
+    var ps: [P] <- [];
+    var i <- 0;
+    while (i < n) { push(ps, {x: i, y: 0}); i <- i + 1; }
+    var pass <- 0;
+    while (pass < passes) {
+        var j <- 0;
+        while (j < len(ps)) {
+            var p <- ps[j];
+            p.y <- p.y + p.x;
+            j <- j + 1;
+        }
+        pass <- pass + 1;
+    }
+    var total <- 0;
+    var k <- 0;
+    while (k < len(ps)) { total <- total + ps[k].y; k <- k + 1; }
+    return total;
+}
+print(run(1000000, 20));

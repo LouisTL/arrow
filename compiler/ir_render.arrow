@@ -67,19 +67,15 @@ fn ir_str_bytes(id: str): str {
 
 // ── LLVM rendering ──────────────────────────────────
 //
-// render_llvm(module) returns a string of LLVM IR equivalent to what the
-// existing string emitter produces. Type-to-LLVM translation is centralized
-// in ir_llvm_type(t): every Arrow Type becomes i64 (ints, pointers as
-// integers) or ptr (when we need ptr specifically, e.g. string constants).
-// The current runtime is i64-everywhere with inttoptr/ptrtoint as needed —
-// the renderer keeps that discipline.
+// ir_render_inst(inst) gives the LLVM IR text of one instruction, and
+// compiler.arrow writes a module with it, line by line. Every Arrow value
+// is an i64 (an int, or an address held as an integer), with inttoptr and
+// ptrtoint where LLVM wants a ptr; ir_llvm_type(t) is where that is said.
 
 fn ir_llvm_type(t): str {
     // For now: nearly everything is i64. The exceptions are rendered inline
     // (alloca uses ptr types; string constants use [N x i8] arrays).
     if (t.kind = "") { return "void"; }
-    if (t.kind = "ptr")  { return "ptr"; }
-    if (t.kind = "i32")  { return "i32"; }
     return "i64";
 }
 
@@ -92,7 +88,6 @@ fn ir_render_operand(v): str {
     if (v.kind = "const_str")   { return ir_str_bytes(v.id); }
     if (v.kind = "const_sym")   { return "@" + v.id; }
     if (v.kind = "label")       { return "label %" + v.name; }
-    if (v.kind = "global")      { return "@g_" + v.name; }
     return "<?>";
 }
 
@@ -105,7 +100,8 @@ fn ir_render_typed_operand(v): str {
 }
 
 // Render one instruction as a single LLVM IR line (no leading indent; caller
-// handles that). Terminators are rendered separately by ir_render_block.
+// handles that). ir_render_block_to_lines (compiler.arrow) renders a
+// block's terminator after its instructions.
 fn ir_render_inst(inst): str {
     var op <- inst.op;
     // Arithmetic: dst = <op> i64 %a, %b
@@ -144,12 +140,6 @@ fn ir_render_inst(inst): str {
     }
     if (op = "sitofp") {
         return inst.dst + " = sitofp i64 " + ir_render_operand(inst.operands[0]) + " to double";
-    }
-    if (op = "fptosi") {
-        return inst.dst + " = fptosi double " + ir_render_operand(inst.operands[0]) + " to i64";
-    }
-    if (op = "zext_i1") {
-        return inst.dst + " = zext i1 " + ir_render_operand(inst.operands[0]) + " to i64";
     }
     if (op = "icmp") {
         var tmp <- inst.dst + ".cmp";
@@ -217,12 +207,6 @@ fn ir_render_inst(inst): str {
     }
     if (op = "int_to_str") {
         return inst.dst + " = call i64 @arrow_itoa(i64 " + ir_render_operand(inst.operands[0]) + ")";
-    }
-    if (op = "print") {
-        // Lowering placeholder: actual print has type-dependent code paths.
-        // The translator routes user prints through print_int / print_str
-        // directly; this op exists for backends that prefer a single hook.
-        return "call void @arrow_print(" + ir_render_typed_operand(inst.operands[0]) + ")";
     }
     if (op = "print_int") {
         // printf("%lld\n", val) followed by fflush(NULL)
@@ -295,25 +279,8 @@ fn ir_render_inst(inst): str {
     if (op = "ret") {
         return "ret i64 " + ir_render_operand(inst.operands[0]);
     }
-    if (op = "ret_void") {
-        return "ret void";
-    }
-    if (op = "unreachable") {
-        return "unreachable";
-    }
     if (op = "ptrtoint") {
         return inst.dst + " = ptrtoint ptr " + ir_render_operand(inst.operands[0]) + " to i64";
-    }
-    if (op = "inttoptr") {
-        return inst.dst + " = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr";
-    }
-    if (op = "gep_i64") {
-        // operands = [base_i64, index]; computes base+index*8 as i64.
-        // Used by closure capture loading where we need GEP into an env array.
-        var s <- inst.dst + ".bp = inttoptr i64 " + ir_render_operand(inst.operands[0]) + " to ptr\n";
-        s <- s + "  " + inst.dst + ".ep = getelementptr i64, ptr " + inst.dst + ".bp, i64 " + ir_render_operand(inst.operands[1]) + "\n";
-        s <- s + "  " + inst.dst + " = ptrtoint ptr " + inst.dst + ".ep to i64";
-        return s;
     }
     if (op = "closure_load_cap") {
         // operands = [env_i64, index]; loads the i64 at env_ptr + index*8.
@@ -587,79 +554,4 @@ fn ir_render_inst(inst): str {
     }
 
     return "; UNHANDLED OP: " + op;
-}
-
-fn ir_render_block(bb): str {
-    var s <- bb.label + ":\n";
-    var i <- 0;
-    while (i < len(bb.insts)) {
-        s <- s + "  " + ir_render_inst(bb.insts[i]) + "\n";
-        i <- i + 1;
-    }
-    if (bb.terminator != false) {
-        s <- s + "  " + ir_render_inst(bb.terminator) + "\n";
-    }
-    return s;
-}
-
-fn ir_render_function(f): str {
-    // Signature
-    var params_s <- "";
-    var i <- 0;
-    while (i < len(f.params)) {
-        if (i > 0) { params_s <- params_s + ", "; }
-        params_s <- params_s + "i64 %" + f.params[i].name + ".arg";
-        i <- i + 1;
-    }
-    var s <- "define " + ir_llvm_type(f.ret_type) + " @" + f.name + "(" + params_s + ") {\n";
-    i <- 0;
-    while (i < len(f.blocks)) {
-        s <- s + ir_render_block(f.blocks[i]);
-        i <- i + 1;
-    }
-    s <- s + "}\n";
-    return s;
-}
-
-fn ir_render_module(m): str {
-    var s <- "";
-    // Externs
-    var i <- 0;
-    while (i < len(m.externs)) {
-        var ex <- m.externs[i];
-        ps <- "";
-        var j <- 0;
-        while (j < len(ex.params)) {
-            if (j > 0) { ps <- ps + ", "; }
-            ps <- ps + ir_llvm_type(ex.params[j]);
-            j <- j + 1;
-        }
-        if (ex.is_variadic = 1) {
-            if (len(ex.params) > 0) { ps <- ps + ", "; }
-            ps <- ps + "...";
-        }
-        s <- s + "declare " + ir_llvm_type(ex.ret_type) + " @" + ex.name + "(" + ps + ")\n";
-        i <- i + 1;
-    }
-    // String table
-    i <- 0;
-    while (i < len(m.str_table)) {
-        var ste <- m.str_table[i];
-        s <- s + ir_str_constant(ste) + "\n";
-        i <- i + 1;
-    }
-    // Globals
-    i <- 0;
-    while (i < len(m.globals)) {
-        s <- s + "@g_" + m.globals[i].name + " = global i64 0\n";
-        i <- i + 1;
-    }
-    if (len(m.externs) + len(m.str_table) + len(m.globals) > 0) { s <- s + "\n"; }
-    // Functions
-    i <- 0;
-    while (i < len(m.functions)) {
-        s <- s + ir_render_function(m.functions[i]) + "\n";
-        i <- i + 1;
-    }
-    return s;
 }

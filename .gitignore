@@ -217,3 +217,9 @@ __marimo__/
 
 target.ll
 target.exe
+
+# Arrow: compilers built by tools/chain.py, and files that the tests write
+/arrow[0-9]
+/arrow[0-9].exe
+/test_output.txt
+/test_nums.txt
