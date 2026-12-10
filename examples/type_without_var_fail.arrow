@@ -1,0 +1,23 @@
+// EXPECT: check_fail
+//ERR: cannot give a type to 'x' without 'var' (to declare: var x: ... <- ...; to assign: x <- ...)
+//ERR: cannot give a type to 'count' without 'var'
+//ERR: cannot give a type to 'local' without 'var'
+//ERR: cannot give a type to 'xs' without 'var'
+//ERR: cannot give a type to 'handler' without 'var'
+//ERR: 5 parse error(s)
+
+// A type is written where a variable is declared: `var x: int <- 1;`.
+// The same statement without `var` is refused, whether or not the name
+// is declared, at the top level and in a function.
+x: int <- 1;
+
+var count <- 1;
+count: int <- 2;
+
+fn f() {
+    local: str <- "s";
+}
+
+xs: [int] <- [];
+
+handler: (int) => int <- (n) => n;

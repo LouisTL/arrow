@@ -635,11 +635,8 @@ class Parser:
         if tok.type == TokenType.IDENT:
             if self._peek_type(1) == TokenType.ARROW:
                 return self._assignment()
-            # Typed assignment: ident : type <- expr;  (type parsed and ignored)
-            # Type can start with IDENT (int, str, ...), LBRACKET ([int]), or LBRACE ({x:int})
-            if (self._peek_type(1) == TokenType.COLON and
-                    self._peek_type(2) in (TokenType.IDENT, TokenType.LBRACKET, TokenType.LBRACE)):
-                return self._assignment(typed=True)
+            if self._peek_type(1) == TokenType.COLON:
+                return self._type_without_var()
             # index/dot assignment: ident[...] <- ... OR ident.field <- ...
             if self._peek_type(1) in (TokenType.LBRACKET, TokenType.DOT):
                 return self._try_postfix_assignment()
@@ -753,21 +750,29 @@ class Parser:
             return ""
         return kind
 
-    def _assignment(self, typed: bool = False) -> Assignment:
+    def _assignment(self) -> Assignment:
         ident_tok = self._eat_name("variable")
-        name = ident_tok.value
-        tkind = ""
-        tspec = None
-        if typed:
-            # ': type' on a reassignment — kind head retained for the runtime check.
-            self._eat(TokenType.COLON)
-            tkind = self._type_ann_kind()
-            tspec = self._ann_spec
         self._eat(TokenType.ARROW)
         expr = self._expression()
         self._eat(TokenType.SEMI)
-        return Assignment(name, expr, is_decl=False, line=ident_tok.line, col=ident_tok.col,
-                          type_kind=tkind, type_spec=tspec)
+        return Assignment(ident_tok.value, expr, is_decl=False, line=ident_tok.line, col=ident_tok.col)
+
+    def _type_without_var(self) -> Assignment:
+        """`x: T <- e;` is refused: a type is written where a variable is
+        declared. The statement is parsed to its end, so that it records one
+        error."""
+        ident_tok = self._eat_name("variable")
+        name = ident_tok.value
+        self._record_error(
+            f"cannot give a type to '{name}' without 'var' "
+            f"(to declare: var {name}: ... <- ...; to assign: {name} <- ...)",
+            ident_tok.line, ident_tok.col)
+        self._eat(TokenType.COLON)
+        self._type_ann_kind()
+        self._eat(TokenType.ARROW)
+        expr = self._expression()
+        self._eat(TokenType.SEMI)
+        return Assignment(name, expr, is_decl=False, line=ident_tok.line, col=ident_tok.col)
 
     def _var_decl(self) -> Assignment:
         var_tok = self._eat(TokenType.VAR)
@@ -1810,14 +1815,8 @@ class Interpreter:
                     # bodies can write to globals via the topmost env. The
                     # only failure case is a name that doesn't exist
                     # anywhere — that's the typo case the user wanted
-                    # caught.
-                    # A typed reassignment (`x: str <- e;`) checks its
-                    # own annotation; assign() then re-checks the kind
-                    # recorded at declaration, whichever scope owns it.
-                    if node.type_kind != "":
-                        _any_check(val, node.type_kind)
-                    if node.type_tests is not None:
-                        _union_check(val, node.type_tests)
+                    # caught. assign() checks the kind recorded at the
+                    # declaration, whichever scope owns it.
                     if not self.env.assign(name, val):
                         shown = _user_name(name)
                         raise RuntimeError_(

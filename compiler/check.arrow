@@ -533,9 +533,7 @@ fn infer_body(stmts) {
             // Use explicit type annotation if present (already a Type), otherwise infer
             if (s.type_ann.kind != "") {
                 set_var_type(s.name, s.type_ann);
-                if (s.is_decl) {
-                    set_decl_type(s.name, s.type_ann);
-                }
+                set_decl_type(s.name, s.type_ann);
             } else {
                 // A reassignment (no annotation) must not downgrade a variable
                 // whose declared type carries a union — a top-level union or a

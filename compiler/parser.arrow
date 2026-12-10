@@ -189,7 +189,14 @@ fn ptparams(): [str]{var ps:[str]<-[];if(ci("LT")){eat("LT");push(ps,pname("type
 // elided from the AST (handled in pp), so no later pass sees a new node.
 fn ptype_decl(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var kw<-ev("IDENT");var name<-pname("type");var tps<-ptparams();eat("ARROW");var ty<-pty();eat("SEMI");return{node:"TypeDecl",name:name,tparams:tps,atype:ty,line:ln,col:cl};}
 fn pas(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var n<-pname("variable");eat("ARROW");var e<-pe();eat("SEMI");return{node:"Assignment",name:n,expr:e,type_ann:{kind:""},is_decl:false,line:ln,col:cl};}
-fn ptd(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var n<-pname("variable");eat("COLON");var ta<-pty();eat("ARROW");var e<-pe();eat("SEMI");return{node:"Assignment",name:n,expr:e,type_ann:ta,is_decl:false,line:ln,col:cl};}
+// `x: T <- e;` is refused: a type is written where a variable is declared.
+// The statement is parsed to its end, so that it records one error.
+fn ptd(){
+    var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var n<-pname("variable");
+    parse_error(ln, cl, "cannot give a type to '" + n + "' without 'var' (to declare: var " + n + ": ... <- ...; to assign: " + n + " <- ...)");
+    eat("COLON");pty();eat("ARROW");var e<-pe();eat("SEMI");
+    return{node:"Assignment",name:n,expr:e,type_ann:{kind:""},is_decl:false,line:ln,col:cl};
+}
 // var x [: type] <- expr;  — declaration; carries is_decl:true so the
 // scope checker can enforce same-scope no-redeclaration and reject bare
 // reassignments to names that were never declared (strict mode).
