@@ -16,6 +16,20 @@
 //OUT: 15
 //OUT: [1, 2, 3, 4, 5, 6, 7, 8, 9]
 //OUT: [0, 1, 4, 9, 16, 25]
+//OUT: ["hello", "world", "!"]
+//OUT: 3
+//OUT: !
+//OUT: ["hello", "world"]
+//OUT: [1, 2, 3, 4, 5, 6]
+//OUT: h
+//OUT: o
+//OUT: 5
+//OUT: [1, 2, 3]
+//OUT: 6
+//OUT: Hello, Alice!
+//OUT: Hello, Bob!
+//OUT: Hello, Charlie!
+//OUT: [1, 2, 3, 4, 5, 6, 7, 8, 9]
 //OUT: Done!
 
 // Arrow Lang v0.3 — Arrays (compiler test)
@@ -100,5 +114,45 @@ while (k < 6) {
     k <- k + 1;
 }
 print(squares);
+
+// Push and pop, with strings
+var words <- [];
+push(words, "hello");
+push(words, "world");
+push(words, "!");
+print(words);
+print(len(words));
+var last_word <- pop(words);
+print(last_word);
+print(words);
+
+// Array concatenation with +
+var a <- [1, 2, 3];
+var b <- [4, 5, 6];
+var c <- a + b;
+print(c);
+
+// String indexing
+var s <- "hello";
+print(s[0]);
+print(s[4]);
+print(len(s));
+
+// Nested arrays
+var matrix <- [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+print(matrix[0]);
+print(matrix[1][2]);
+
+// Loop over an array of strings
+var names <- ["Alice", "Bob", "Charlie"];
+i <- 0;
+while (i < len(names)) {
+    print("Hello, " + names[i] + "!");
+    i <- i + 1;
+}
+
+// sort returns the array that it sorted
+var sorted <- sort(unsorted);
+print(sorted);
 
 print("Done!");

@@ -1,4 +1,5 @@
 // EXPECT: ok
+
 //OUT: 42
 //OUT: after
 //OUT: 8
@@ -69,4 +70,38 @@ match (parse(5)) {
 match (parse(0 - 1)) {
     m: int => { print(m + 1); },
     s: str => { print(s); },       // neg
+}
+
+//OUT: 6
+//OUT: hi
+//OUT: true
+//OUT: caught
+//OUT: 42
+
+// Wildcard arm `_` matches any union member not covered by a typed arm. It
+// satisfies exhaustiveness, must be last, and binds nothing — so the
+// scrutinee keeps its full union type inside the arm.
+
+// _ catches the members with no typed arm.
+fn show_rest(v: int | str | bool) {
+    match (v) {
+        int => { print(v + 1); },
+        _ => { print(v); },          // str + bool land here; v is still the union
+    }
+}
+show_rest(5);        // 6
+show_rest("hi");     // hi
+show_rest(true);     // true
+
+// A wildcard-only match accepts anything.
+var w: int | str <- 99;
+match (w) {
+    _ => { print("caught"); },
+}
+
+// _ after a partial set of typed arms; the int value falls through to it.
+var num: int | str <- 42;
+match (num) {
+    str => { print(num); },
+    _ => { print(num); },              // int lands here → 42 (union print)
 }

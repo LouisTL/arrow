@@ -1,0 +1,54 @@
+// EXPECT: type_fail
+//ERR: 13 type error(s)
+
+//ERR: return type mismatch in 'g': declared int but returning none
+//ERR: 'x' annotated as int but assigned none
+//ERR: argument 1 expected int but got none
+//ERR: none cannot be used with '+'; only = and != test none
+//ERR: none cannot be used with '<'; only = and != test none
+
+// none unifies only with none and T | none. Misuse of
+// none at concrete edges and in arithmetic/ordering is an ordinary
+// type error.
+
+fn wants(p: int): int { return p; }
+fn g(): int { return none; }
+var x: int <- none;
+print(wants(none));
+print(none + 1);
+print(none < 1);
+
+//ERR: 'y' annotated as int but assigned none
+//ERR: argument 1 expected int but got none
+//ERR: none cannot be used with '+'; only = and != test none
+
+// A fn that never returns a value returns
+// none; its result unifies only with none and T | none. Misuse at
+// concrete edges and in arithmetic is an ordinary type error.
+
+fn quiet(s: str) { print(s); }
+fn needs(p: int): int { return p; }
+var y: int <- quiet("a");
+print(needs(quiet("b")));
+print(quiet("c") + 1);
+
+//ERR: 'bad' returns a value on some paths but none on others; annotate ': T | none' or return on every path
+fn bad(a: bool) {
+    if (a) {
+        return "a";
+    }
+}
+print(bad(true));
+
+//ERR: cannot use union value of type str | none as an argument to 'str_len'; narrow it to a single type first
+//ERR: type mismatch: 's' annotated as str but assigned str | none
+//ERR: type mismatch: 'k' annotated as int but assigned bool
+//ERR: cannot use union value of type str | none in arithmetic or comparison; narrow it to a single type first
+
+// read_file gives str | none and write_file a bool: a use that needs the
+// text takes it from a match.
+
+var n <- str_len(read_file("a.txt"));
+var s: str <- read_file("a.txt");
+var k: int <- write_file("a.txt", "x");
+print(read_file("a.txt") + "!");

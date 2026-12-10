@@ -1,4 +1,5 @@
 // EXPECT: ok
+
 //OUT: 42
 //OUT: 7
 //OUT: true
@@ -45,3 +46,87 @@ show(7);                   // 7
 show("hi");                // hi
 
 print("done");
+
+// Regression for the type_eq fix: unions compare member-wise and
+// order-insensitively (a past bug accepted ANY two unions as equal).
+// Observed at the language level: reordered spellings of the same union
+// interchange at a decl edge, a param edge, and a reassignment, and a
+// union value widens into a superset union. union_fail.arrow pins
+// the rejection side (differing member, narrowing).
+type AB <- int | str;
+type BA <- str | int;
+
+var a: AB <- 5;
+var b: BA <- a;
+match (b) {
+    int => { print("int"); },
+    str => { print("s"); },
+}
+//OUT: int
+
+fn takes_ba(u: BA): int {
+    match (u) { int => { return 1; }, str => { return 2; } }
+    return 0;
+}
+var c: int | str <- "x";
+print(takes_ba(c));
+//OUT: 2
+
+var d: str | int <- 7;
+d <- a;
+match (d) { int => { print("d-int"); }, str => { print("d-s"); } }
+//OUT: d-int
+
+var wv: int | str | bool <- a;
+match (wv) {
+    int => { print("w-int"); },
+    str => { print("w-s"); },
+    bool => { print("w-b"); },
+}
+//OUT: w-int
+
+//OUT: ["40", "a"]
+//OUT: ["40", 7]
+//OUT: int elem
+//OUT: [{v: "s"}]
+//OUT: done
+
+// Element stores into union-element arrays must produce real {tag,payload}
+// cells, exactly as push and match arms do. A raw word in a cell slot made
+// print show an empty array and corrupted match dispatch. The nested case
+// exercises the recursive wrap: a struct value stored by index has its own
+// union field wrapped on the way in.
+var x: [int | str] <- [30, "a"];
+x[0] <- "40";
+print(x);
+x[1] <- 7;
+print(x);
+match (x[1]) {
+    n: int => { print("int elem"); }
+    n: str => { print("str elem"); }
+}
+var g: [{v: int | str}] <- [{v: 1}];
+g[0] <- {v: "s"};
+print(g);
+print("done");
+
+//OUT: 42
+//OUT: 7
+//OUT: 4
+
+// Pushing a struct-with-union-field into a [union] array. Each pushed
+// value's inner union field (tag: int | str) must be stored as a real cell so
+// it can be re-matched after being read back out of the array.
+var arr: [{tag: int | str} | {flag: int}] <- [];
+push(arr, {tag: 42});
+push(arr, {flag: 7});
+push(arr, {tag: "abcd"});
+var i <- 0;
+while (i < len(arr)) {
+    var el <- arr[i];
+    match (el) {
+        {tag: int | str} => { match (tag) { n: int => { print(n); } s: str => { print(str_len(s)); } } }
+        {flag: int} => { print(flag); }
+    }
+    i <- i + 1;
+}

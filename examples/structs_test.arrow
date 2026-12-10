@@ -19,6 +19,23 @@
 //OUT: {}
 //OUT: 30
 //OUT: 5
+//OUT: true
+//OUT: app
+//OUT: 3
+//OUT: NUMBER
+//OUT: +
+//OUT: 8
+//OUT: Alice is 31 years old
+//OUT: ["name", "age"]
+//OUT: 0
+//OUT: 3
+//OUT: DIGIT:1
+//OUT: DIGIT:2
+//OUT: PLUS:+
+//OUT: DIGIT:3
+//OUT: DIGIT:4
+//OUT: MINUS:-
+//OUT: DIGIT:5
 //OUT: Done!
 
 // Arrow Lang v0.4 — Structs (compiler test)
@@ -96,5 +113,78 @@ while (i < 5) {
     i <- i + 1;
 }
 print(counter.count);
+
+// Struct with a bool, an int and a str
+var settings <- {
+    debug: true,
+    max_retries: 3,
+    name: "app"
+};
+print(settings.debug);
+print(settings.name);
+
+// Structs in an array
+var tokens <- [
+    {type: "NUMBER", value: 42},
+    {type: "PLUS", value: "+"},
+    {type: "NUMBER", value: 8}
+];
+print(len(tokens));
+print(tokens[0].type);
+print(tokens[1].value);
+print(tokens[2].value);
+
+// Fields in a string
+fn describe(p) {
+    return p.name + " is " + p.age + " years old";
+}
+print(describe(person));
+
+// Keys builtin
+print(keys(person));
+
+// A function that builds a struct, then field updates
+fn make_counter(start) {
+    return {
+        count: start,
+        value: start
+    };
+}
+var tally <- make_counter(0);
+print(tally.count);
+tally.count <- tally.count + 1;
+tally.count <- tally.count + 1;
+tally.count <- tally.count + 1;
+print(tally.count);
+
+// Tokenizer example
+fn make_token(type, val) {
+    return {type: type, value: val};
+}
+
+fn tokenize_digits(s) {
+    var result <- [];
+    var i <- 0;
+    while (i < len(s)) {
+        var ch <- s[i];
+        if (ch = "1" || ch = "2" || ch = "3" || ch = "4" || ch = "5" ||
+            ch = "6" || ch = "7" || ch = "8" || ch = "9" || ch = "0") {
+            push(result, make_token("DIGIT", ch));
+        } else if (ch = "+") {
+            push(result, make_token("PLUS", ch));
+        } else if (ch = "-") {
+            push(result, make_token("MINUS", ch));
+        }
+        i <- i + 1;
+    }
+    return result;
+}
+
+var toks <- tokenize_digits("12+34-5");
+var t <- 0;
+while (t < len(toks)) {
+    print(toks[t].type + ":" + toks[t].value);
+    t <- t + 1;
+}
 
 print("Done!");

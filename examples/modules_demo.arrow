@@ -10,13 +10,13 @@
 
 // Arrow Lang — Module demo
 //
-// `import "mathlib";` loads ./mathlib.arrow under the namespace `mathlib`.
-// Every top-level fn and global from that file becomes accessible via
-// `mathlib.<name>`. The resolver mangles those names internally so a
-// program importing two modules with the same symbol name can keep them
-// disambiguated.
+// `import "modules/mathlib";` loads modules/mathlib.arrow under the
+// namespace `mathlib`. Every top-level fn and global from that file
+// becomes accessible via `mathlib.<name>`. The resolver mangles those
+// names internally so a program importing two modules with the same
+// symbol name can keep them disambiguated.
 
-import "mathlib";
+import "modules/mathlib";
 
 // Use the imported namespace.
 print(mathlib.square(7));        // 49

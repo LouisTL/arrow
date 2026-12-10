@@ -28,6 +28,13 @@
 //OUT: 13
 //OUT: 14
 //OUT: FizzBuzz
+//OUT: Hello, world!
+//OUT: 30
+//OUT: 6
+//OUT: 25
+//OUT: iteration 0
+//OUT: iteration 1
+//OUT: iteration 2
 //OUT: Done!
 
 // Arrow Lang v0.2 — Functions (compiler test)
@@ -66,7 +73,7 @@ fn fib(n) {
 print(fib(10));
 print(fib(20));
 
-// Recursive arrow function
+// Recursive function with two parameters
 fn gcd(a, b) {
     if (b = 0) { return a; }
     return gcd(b, a % b);
@@ -116,5 +123,35 @@ fn fizzbuzz(n) {
     }
 }
 fizzbuzz(15);
+
+// A function that returns a string
+fn greet(name) {
+    return "Hello, " + name + "!";
+}
+print(greet("world"));
+
+// A named function held in a variable
+var op <- add;
+print(op(10, 20));
+
+// Recursive arrow function
+var gcd_arrow <- (a, b) => {
+    if (b = 0) { return a; }
+    return gcd_arrow(b, a % b);
+};
+print(gcd_arrow(48, 18));
+print(gcd_arrow(100, 75));
+
+// An arrow function with a block body as an argument
+fn repeat(f, n) {
+    var i <- 0;
+    while (i < n) {
+        f(i);
+        i <- i + 1;
+    }
+}
+repeat((i) => {
+    print("iteration " + i);
+}, 3);
 
 print("Done!");

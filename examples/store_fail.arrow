@@ -1,0 +1,88 @@
+// EXPECT: type_fail
+//ERR: 11 type error(s)
+
+//ERR: cannot assign str to 'x'
+
+// Fixed-type rule (3b): a variable's type is fixed at its declaration. A bare
+// reassignment must FIT that type; retyping an int variable to str is a
+// conformance error, not a silent widen. (Use an explicit `: any` or a union
+// annotation if a variable genuinely needs to hold more than one type.)
+var x <- 1;
+x <- "two";
+print(x);
+
+//ERR: cannot assign str to 'n' of type int
+
+// A for-loop variable is a declaration at the element type of its
+// iterable, so reassigning it to another type is the fixed-type error.
+var ints: [int] <- [1, 2];
+for (n in ints) { n <- "s"; print(n); }
+
+//ERR: array element is str but assigned int
+//ERR: array element is int but assigned str
+
+// Element stores must fit the array's declared element type; the compiler
+// formats and coerces by that type, so an unchecked store produces typed
+// garbage (or a native crash) at every read site. Both directions fail:
+// an int into a [str] slot and a str into an [int] slot.
+var a <- ["10"];
+a[0] <- 20;
+print(a);
+
+var b <- [30];
+b[0] <- "40";
+print(b);
+
+//ERR: field 'n' is int but assigned str
+
+// A field store must fit the field's declared type. Union-typed fields
+// already wrapped their values at codegen; this closes the other half --
+// a plain int field silently accepting a string pointer.
+var p <- {n: 1};
+p.n <- "s";
+print(p);
+
+//ERR: pushed str to array of int
+
+// push must conform to the declared element type. Previously a mismatched
+// push silently degraded the element type to `any` -- even overriding an
+// explicit annotation like this one. Mixed-type arrays are opt-in:
+// annotate [int | str] (sound, tagged) or [any] (unchecked escape hatch).
+var nums: [int] <- [30];
+push(nums, "s");
+print(nums);
+
+//ERR: pushed str to array of int
+//ERR: 'zs' annotated as [int] but assigned [any]
+//ERR: argument 1 expected [int] but got [any]
+//ERR: return type mismatch in 'bad': declared [str] but returning [any]
+//ERR: 'n' annotated as int but assigned [any]
+
+// Misuse twin of arr_default_test. The empty literal is [any]; at
+// annotated array edges it adopts the expected type -- and that
+// adoption is a real lock: a later wrong-kind push is rejected
+// (mechanism sibling: the push above, where the lock comes from a
+// populated literal instead). A POPULATED [any] never crosses a
+// concrete-element edge -- decl, argument, and return edges all
+// reject; the remedy is a truthful annotation. At a non-array edge
+// there is no adoption: the literal stays [any] and the diagnostic
+// names it.
+
+// adoption is a lock
+var ys: [int] <- [];
+push(ys, "two");
+
+// populated [any] vs concrete element edges: decl, argument, return
+var xs <- [];
+push(xs, 1);
+var zs: [int] <- xs;
+fn takes(ws: [int]): int { return len(ws); }
+print(takes(xs));
+fn bad(): [str] {
+    var e <- [];
+    push(e, 1);
+    return e;
+}
+
+// no adoption at a non-array edge; [] stays [any]
+var n: int <- [];

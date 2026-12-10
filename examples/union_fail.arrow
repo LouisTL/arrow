@@ -1,0 +1,110 @@
+// EXPECT: type_fail
+//ERR: 16 type error(s)
+
+//ERR: cannot use union value
+//ERR: narrow it to a single type first
+
+// A union may be stored, passed, returned, or printed, but not operated on
+// until it's narrowed to a single member. Arithmetic on a union must be a
+// compile-time error rather than silently computing on the cell pointer.
+var id: int | str <- "42";
+print(id + 1);
+
+//ERR: 'b' annotated as int | bool but assigned int | str
+//ERR: 'y' annotated as int | str but assigned int | bool | str
+
+// The rejection side of member-wise union equality: a differing member
+// is a mismatch, and narrowing (superset value into subset slot) is a
+// mismatch. Widening is allowed — see union_test.arrow.
+var a: int | str <- 5;
+var b: int | bool <- a;
+print("one");
+var x: int | str | bool <- 5;
+var y: int | str <- x;
+print("two");
+
+//ERR: type mismatch: pushed A | C to array of A | B
+//ERR: type mismatch: array element is A | B but assigned A | C
+//ERR: array element A | C does not fit A | B
+//ERR: type mismatch: pushed int | str to array of int
+
+// A union value is stored only where every member it can hold is taken.
+
+type A <- {a: int};
+type B <- {b: str};
+type C <- {c: bool};
+var ac: A | C <- {a: 1};
+var ab: [A | B] <- [{a: 1}];
+push(ab, ac);
+ab[0] <- ac;
+var lit: [A | B] <- [ac];
+var ints: [int] <- [1];
+var u: int | str <- 5;
+push(ints, u);
+
+//ERR: annotated as {tag: int | str}
+//ERR: reassigned {tag: bool}
+//ERR: field 'tag' is int | str
+
+// Three ways a union-typed struct field rejects a non-member value (bool is not
+// a member of int|str): at declaration, at whole-struct reassignment, and at
+// direct field mutation.
+
+// declaration with a non-member field value
+var r1: {tag: int | str} <- {tag: true};
+print(r1);
+
+// whole-struct reassignment with a non-member field value
+var r2: {tag: int | str} <- {tag: 1};
+r2 <- {tag: true};
+print(r2);
+
+// direct field mutation with a non-member value
+var p1: {tag: int | str} <- {tag: 1};
+p1.tag <- true;
+print(p1);
+
+//ERR: exactly matching [union] argument
+//ERR: array element int | bool does not fit int | str
+//ERR: bool is not a member of int | str
+//ERR: is not a member of the array element type
+//ERR: exactly matching [union] source
+
+// All the ways a [union] array rejects unsound values: no implicit widening of
+// a [int] argument, an element that is a union value must fit the element
+// type, literal/push elements must be members, and reassignment requires an
+// exactly matching [union] source.
+
+// (1) passing a [int] array where [int | str] is expected — no implicit widening
+fn f1(items: [int | str]): int { return 0; }
+var zs1: [int] <- [1, 2];
+print(f1(zs1));
+
+// (2) an element that is a union value with a member the array does not take
+var u1: int | bool <- 5;
+var xs1: [int | str] <- [u1, 1];
+print(len(xs1));
+
+// (3) a literal element that isn't a member of the union
+var xs2: [int | str] <- [1, true];
+print(len(xs2));
+
+// (4) pushing a non-member into a [union] array
+var xs3: [int | str] <- [1];
+push(xs3, true);
+print(len(xs3));
+
+// (5) reassigning from a [int] array — would store raw, untagged cells
+var ys1: [int | str] <- [1, "a"];
+var zs2: [int] <- [1, 2];
+ys1 <- zs2;
+print(len(ys1));
+
+//ERR: is not a member of the array element type
+
+// Pushing a value that matches no member of the array element union must be a
+// clean type error, not a native crash (the codegen gate skips ill-typed
+// bodies). flag is declared int, so {flag: "7"} matches neither member.
+var arr: [{tag: int | str} | {flag: int}] <- [];
+push(arr, {flag: "7"});
+print(arr);

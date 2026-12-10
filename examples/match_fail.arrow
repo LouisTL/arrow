@@ -1,0 +1,189 @@
+// EXPECT: type_fail
+//ERR: 24 type error(s)
+
+//ERR: non-exhaustive match
+// Every union member needs a type arm (the wildcard arrives in a later phase).
+var m1: int | str <- 5;
+match (m1) {
+    int => { print(m1); },
+}
+
+//ERR: is not a member
+// An arm type that isn't part of the union is a compile error.
+var m2: int | str <- 5;
+match (m2) {
+    int => { print(m2); },
+    str => { print(m2); },
+    float => { print(m2); },
+}
+
+//ERR: non-exhaustive match
+// A match-expression must be exhaustive — it must always produce a value.
+var m3: int | str <- 5;
+var r3 <- match (m3) {
+    n: int => n + 1,
+};
+print(r3);
+
+//ERR: cannot itself yield a union
+// v1 restriction: each match-expression arm must yield a concrete (non-union)
+// type, so the result union is built from concrete members. An arm whose value
+// is itself a union is rejected.
+var u: int | str <- 5;
+var m4: int | str <- 7;
+var r4 <- match (m4) {
+    n: int => u,        // u is int | str — arm value is itself a union
+    s: str => "x",
+};
+print(r4);
+
+//ERR: cannot assign str to 'n' of type int
+//ERR: cannot assign str to 'm5' of type int
+//ERR: cannot assign int to 'w' of type none
+
+// The name an arm binds is a variable of the arm's type: its binder, or
+// the matched variable itself when the arm has no binder.
+
+var m5: int | str <- 3;
+match (m5) {
+    n: int => { n <- "s"; print(n); }
+    s: str => { print(s); }
+}
+match (m5) {
+    int => { m5 <- "s"; print(m5); }
+    str => { print(m5); }
+}
+fn f(w: str | none) {
+    match (w) {
+        none => { w <- 1; }
+        str => { print(w); }
+    }
+}
+f(none);
+
+//ERR: requires a binding name
+// A non-variable scrutinee has nothing to shadow, so a bare pattern is an
+// error — the arm must name the unwrapped value with `name: type`.
+fn parse(k: int): int | str { if (k > 0) { return k; } return "neg"; }
+match (parse(5)) {
+    int => { print(1); },
+    str => { print(2); },
+}
+
+//ERR: duplicate match arm for int
+//ERR: an arm of a match on an any value names one type, got IntOrStr
+//ERR: matching an expression requires a binding name (use 'name: int')
+//ERR: unreachable literal pattern: int is already fully covered by an earlier arm
+//ERR: match requires a union value, got int
+
+// The arms of a match on a value of unknown type: one type each, no type
+// twice, a name when an expression is matched.
+
+type IntOrStr <- int | str;
+
+fn id(v) { return v; }
+match (id(1)) { n: int => { print(1); } m: int => { print(2); } }
+match (id(1)) { n: IntOrStr => { print(1); } }
+match (id(1)) { int => { print(1); } }
+match (id(1)) { n: int => { print(1); } 0 => { print(2); } }
+match (5) { n: int => { print(n); } }
+
+//ERR: missing arm for bool
+//ERR: duplicate literal
+//ERR: missing arm for int
+//ERR: literal pattern of type bool is not a member
+//ERR: unreachable literal pattern
+
+// All the ways a literal-pattern match fails: a partial bool cover, a duplicate
+// literal, a literal that doesn't satisfy exhaustiveness, a literal whose type
+// isn't a union member, and a literal of an already-covered member.
+
+// (1) one bool literal leaves false uncovered → non-exhaustive
+var x1: bool | int <- 5;
+match (x1) {
+    true => { print(x1); }
+    int => { print(x1); }
+}
+
+// (2) the same literal value twice → duplicate
+var x2: int | str <- 5;
+match (x2) {
+    42 => { print(x2); }
+    42 => { print(x2); }
+    int => { print(x2); }
+    str => { print(x2); }
+}
+
+// (3) a literal int arm without a typed int arm leaves int unsatisfied
+var x3: int | str <- 5;
+match (x3) {
+    42 => { print(x3); }
+    str => { print(x3); }
+}
+
+// (4) a literal whose type isn't a union member
+var x4: int | str <- 5;
+match (x4) {
+    true => { print(x4); }
+    int => { print(x4); }
+    str => { print(x4); }
+}
+
+// (5) a literal of a member already covered by a typed arm → unreachable
+var x5: int | str <- 5;
+match (x5) {
+    int => { print(x5); }
+    42 => { print(x5); }
+    str => { print(x5); }
+}
+
+//ERR: missing arm for {b: int}
+//ERR: duplicate match arm
+//ERR: {c: int} is not a member
+
+// Three ways a struct-shape match fails: an uncovered shape (non-exhaustive),
+// two arms for the same shape (duplicate), and an arm naming a shape outside
+// the union (non-member).
+
+// uncovered struct member, no wildcard
+var s1: {a: int} | {b: int} <- {a: 1};
+match (s1) {
+    {a: int} => { print(s1.a); }
+}
+
+// two arms for the same struct shape
+var s2: {a: int} | {b: int} <- {a: 1};
+match (s2) {
+    {a: int} => { print(s2.a); }
+    {a: int} => { print(s2.a); }
+    {b: int} => { print(s2.b); }
+}
+
+// an arm naming a shape not in the union
+var s3: {a: int} | {b: int} <- {a: 1};
+match (s3) {
+    {a: int} => { print(s3.a); }
+    {b: int} => { print(s3.b); }
+    {c: int} => { print(0); }
+}
+
+//ERR: must be the last arm
+//ERR: unreachable wildcard arm
+
+// A wildcard must be the last arm, and is rejected when every member already
+// has a typed arm (it could never run).
+
+// wildcard not last → the following arm is unreachable
+var v1: int | str <- 5;
+match (v1) {
+    _ => { print(1); },
+    int => { print(2); },
+}
+
+// wildcard with all members already covered → unreachable
+var v2: int | str <- 5;
+match (v2) {
+    int => { print(1); },
+    str => { print(2); },
+    _ => { print(3); },
+}

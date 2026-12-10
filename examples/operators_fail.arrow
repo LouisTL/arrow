@@ -1,4 +1,6 @@
 // EXPECT: type_fail
+//ERR: 31 type error(s)
+
 //ERR: type mismatch: 'a' annotated as float but assigned int
 //ERR: type mismatch: 'b' annotated as int but assigned float
 //ERR: type mismatch: 'c' annotated as bool but assigned int
@@ -21,7 +23,6 @@
 //ERR: call to 'substring': argument 2 expected int but got float
 //ERR: call to 'int': argument 1 expected float but got int
 //ERR: call to 'float': argument 1 expected int but got float
-//ERR: 22 type error(s)
 
 // int, float and bool never stand in for each other: every mix is a
 // type error, and int(x) / float(x) are the way across.
@@ -64,3 +65,30 @@ print(char_at("xy", true));
 print(substring("abcdef", 0.5, 2));
 print(int(3));
 print(float(2.5));
+
+//ERR: 'if' condition expected bool but got int
+//ERR: 'if' condition expected bool but got str
+//ERR: 'if' condition expected bool but got [int]
+//ERR: 'if' condition expected bool but got str | none
+//ERR: 'if' condition expected bool but got none
+//ERR: 'while' condition expected bool but got int
+//ERR: operand of '!' expected bool but got int
+//ERR: left operand of '&&' expected bool but got int
+//ERR: right operand of '||' expected bool but got str
+
+// Only a bool is a condition: no number, string, array or none counts
+// as true or false.
+
+var count <- 3;
+var s <- "abc";
+var items: [int] <- [1];
+var opt: str | none <- none;
+if (count) { print("n"); }
+if (s) { print("s"); }
+if (items) { print("xs"); }
+if (opt) { print("opt"); }
+if (none) { print("none"); }
+while (count) { count <- count - 1; }
+print(!count);
+print(count && true);
+print(true || s);

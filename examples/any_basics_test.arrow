@@ -1,4 +1,5 @@
 // EXPECT: ok
+
 // Tagged-any basics, merged from the original small probes:
 // prints of each scalar payload kind, any -> concrete unwraps, string
 // concat with any payloads, equality between cells, and a [any] array
@@ -57,3 +58,83 @@ print(xs[2]);
 //OUT: 1
 //OUT: two
 //OUT: 3.5
+
+//OUT: [1, 2]
+//OUT: 2
+//OUT: [1, "s"]
+//OUT: done
+
+// The escape hatches stay open. An empty literal types as [any] and the
+// first push narrows it (the `items <- []` idiom keeps its precise
+// formatting); an explicitly annotated [any] array accepts mixed pushes,
+// with printing falling back to the runtime heuristic. Conformance checks
+// are anchored to the *declared* type, so the narrowed tracked type never
+// causes a false error here.
+var flex <- [];
+push(flex, 1);
+push(flex, 2);
+print(flex);
+print(flex[0] + 1);
+
+var ys: [any] <- [];
+push(ys, 1);
+push(ys, "s");
+print(ys);
+print("done");
+
+//OUT: hello
+//OUT: int
+
+// Cross-scope pushes into []-inferred arrays: a struct pushed inside a
+// callee lands in the caller's array, and a call-produced struct pushed
+// at top level reads back through a nested field. (A local helper
+// stands in for the compiler-internals import this test once used.)
+
+fn fill(wp) {
+    push(wp, {path: "hello", name: "n"});
+}
+var work <- [];
+fill(work);
+var item <- work[len(work) - 1];
+print(item.path);
+
+fn mk_kind() {
+    return {kind: "int"};
+}
+fn show(p) {
+    print(p.type.kind);
+}
+var params <- [];
+push(params, {name: "x", type: mk_kind()});
+show(params[0]);
+
+//OUT: 1
+//OUT: 2
+//OUT: 2.5
+//OUT: ok
+//OUT: n!
+//OUT: 8
+//OUT: 1
+//OUT: s
+//OUT: 2.5
+
+// A field of a struct held by an any variable is read at the kind of the
+// value it holds, whatever struct the variable holds before or after.
+
+var p: any <- {items: [1, 2], ratio: 1.5, ok: true, name: "n"};
+print(p.items[0]);
+print(len(p.items));
+print(p.ratio + 1.0);
+if (p.ok) { print("ok"); }
+print(p.name + "!");
+
+var q: any <- {inner: {v: 7}};
+print(q.inner.v + 1);
+
+var r: any <- {x: 1};
+print(r.x);
+r <- {x: "s"};
+print(r.x);
+
+fn last(o) { var t <- o; t <- {x: 2.5}; return t.x; }
+print(last({x: 1}));

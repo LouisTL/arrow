@@ -1,0 +1,130 @@
+// EXPECT: ok
+
+//OUT: 1
+//OUT: 2
+//OUT: 3
+//OUT: 1
+//OUT: 4
+
+// Closures capture by reference. A bare `<-` to a captured outer
+// local mutates the actual cell, so successive calls observe each other's
+// writes — the classic counter pattern.
+//
+// Snapshot semantics is still available via the explicit shadow:
+// `var n <- n + 1;` inside the closure creates a fresh local each call
+// (see closures_test.arrow for that pattern).
+fn make_counter() {
+    var n <- 0;
+    return () => {
+        n <- n + 1;
+        return n;
+    };
+}
+
+var c1 <- make_counter();
+print(c1());                 // 1
+print(c1());                 // 2
+print(c1());                 // 3
+
+// Counters from separate make_counter() calls have separate cells.
+var c2 <- make_counter();
+print(c2());                 // 1
+print(c1());                 // 4 (c1's cell unaffected)
+
+//OUT: 100
+//OUT: 101
+//OUT: 102
+//OUT: 102
+
+// Multiple closures created in the same scope share the same
+// captured cell. `inc` mutates `n`; `get` sees the mutation.
+fn make_pair() {
+    var n <- 100;
+    var inc <- () => { n <- n + 1; return n; };
+    var get <- () => { return n; };
+    return [inc, get];
+}
+
+var p <- make_pair();
+print(p[1]());               // 100 (get, before any mutation)
+print(p[0]());               // 101 (inc bumps shared n)
+print(p[0]());               // 102 (inc bumps again)
+print(p[1]());               // 102 (get sees the shared cell)
+
+//OUT: 1
+//OUT: 1
+//OUT: 1
+//OUT: 5
+
+// Snapshot semantics still works semantics — `var n <- n + 1;` in the
+// closure body still introduces a fresh local each call, leaving the
+// captured `n` untouched. This is how the user opts back into snapshot
+// behavior after by-reference became the default.
+fn make_snapshot_counter() {
+    var n <- 0;
+    return () => {
+        var n <- n + 1;
+        return n;
+    };
+}
+
+var c <- make_snapshot_counter();
+print(c());                  // 1 (each call snapshots n=0, returns 1)
+print(c());                  // 1
+print(c());                  // 1
+
+// Sanity: a separate counter using by-reference still works.
+fn make_byref_counter() {
+    var n <- 0;
+    return () => {
+        n <- n + 1;
+        return n;
+    };
+}
+var b <- make_byref_counter();
+b(); b(); b(); b();
+print(b());                  // 5
+
+//OUT: 1
+//OUT: 10
+//OUT: 2
+//OUT: 15
+//OUT: 7
+//OUT: 14
+
+// A closure variable keeps the fn type of its first arrow fn: it may be
+// reassigned another closure of the same signature, or one that arrives
+// as any (checked at runtime).
+fn make(n: int) { return (x) => x + n; }
+fn f() {
+    var k <- (x) => x;
+    print(k(1));
+    k <- (x) => x * 10;
+    print(k(1));
+    var m <- (a: int) => a + 1;
+    print(m(1));
+    m <- make(10);
+    print(m(5));
+}
+f();
+var g <- (x) => x;
+print(g(7));
+if (true) { g <- (x) => x * 2; }
+print(g(7));
+
+//OUT: 1
+//OUT: 3
+//OUT: 3
+//OUT: 5
+
+// A closure variable is checked against the arrow fn assigned to it in
+// its own function: two functions may use the same name at different
+// arities, and a local closure shadows a global one of the same name.
+fn first() { var k <- (x) => x; print(k(1)); }
+fn second() { var k <- (x, y) => x + y; print(k(1, 2)); }
+first();
+second();
+var echo <- (v) => v;
+fn runs() { var echo <- (v, w) => v + w; print(echo(1, 2)); }
+runs();
+print(echo(5));

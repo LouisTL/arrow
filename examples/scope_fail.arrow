@@ -1,0 +1,31 @@
+// EXPECT: scope_fail
+//ERR: 3 scope error(s)
+
+//ERR: cannot reassign undeclared variable 'conter'
+
+// Bare `<-` to a name that was never declared anywhere is a typo —
+// the classic "first write silently created a new binding" footgun.
+// Strict mode catches it at compile time.
+var counter <- 0;
+
+fn bump() {
+    conter <- counter + 1;
+}
+
+bump();
+
+//ERR: redeclaration of 'dup' in the same scope
+
+// Declaring the same name twice in the same scope is a hard error.
+// (Shadowing across nested scopes is allowed — that's a separate test.)
+var dup <- 1;
+var dup <- 2;
+
+//ERR: undefined variable 'x'
+
+// `var` declares in the *innermost* block scope. Once that block exits,
+// the binding is gone — reading it from an outer scope is an error.
+if (true) {
+    var x <- 42;
+}
+print(x);

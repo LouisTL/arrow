@@ -28,8 +28,8 @@ A test "reaches nothing of its own" when another test reaches every
 statement and every line that it reaches. That says nothing of the values
 that it checks: two tests can run the same code with different values.
 
-Like the runner, a measure writes the files that the tests write
-(test_output.txt, test_nums.txt). Run from the repository root.
+Like the runner, a measure writes the file that a test writes
+(test_output.txt). Run from the repository root.
 
 Exit status: 0; 1 when a measure did not end.
 """
