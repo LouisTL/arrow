@@ -1,187 +1,301 @@
-# Langage Arrow
+# The Arrow language
 
-Arrow est un petit langage de programmation créé pour le fun. Le premier interpréteur et compilateur du langage sont écrits en Python et le langage a aussi un compilateur écrit dans le langage lui-même. Exemple de code : 
-```
+Arrow is a small programming language made for fun. It has an interpreter written in Python and a compiler written in Arrow itself, which makes native programs through LLVM. A sample:
+```arrow
 fn fib(n: int): int {
     if (n <= 0) {
         return 0;
-    } else if (n = 1){
+    } else if (n = 1) {
         return 1;
     }
 
-    var nums <- [0,1];
+    var nums <- [0, 1];
     var i <- 2;
-    while (i <= n){
-        push(nums, nums[i-1] + nums[i-2]);
+    while (i <= n) {
+        push(nums, nums[i - 1] + nums[i - 2]);
         i <- i + 1;
     }
     return nums[n];
 }
 
 var x: int <- fib(6);
-print(x);
+print(x);                               // 8
 ```
-Comme vous pouvez voir dans l'exemple, <- est utilisé pour assigner à des variables et c'est de là que vient le nom du langage.
+`<-` assigns to a variable, and that is where the name of the language comes from.
 
-## Fonctionnement général
-Pour le moment, Arrow possède trois manières d'exécuter des programmes. 
-1. La première est d'utiliser un interpréteur écrit en Python dans lang.py. En ligne de commande, on peut exécuter ceci pour rouler un programme Arrow :
-    ```
-    python lang.py fichier.arrow
-    ```
-2. La deuxième manière est d'utiliser compiler.py. Ce fichier Python est un compilateur qui transforme le code Arrow en LLVM IR à l'aide de llvmlite. Ce compilateur était un peu pour tester le compilateur écrit en Arrow et il n'est plus beaucoup utilisé. Voici quand même comment l'utiliser en ligne de commande :
-    ```
-    python compiler.py fichier.arrow -o test.exe
-    .\test.exe
-    ```
-    ou encore, en utilisant la Just-In-Time compilation de LLVM :
-    ```
-    python compiler.py fichier.arrow
-    ```
-3. La dernière façon et celle à privilégier, c'est d'utiliser le compilateur écrit en Arrow. C'est possible de l'invoquer avec Python comme ceci : 
-    ```
-    python lang.py compiler.arrow fichier.arrow -o test.exe
-    .\test.exe
-    ```
-    Ce qui est intéressant, c'est qu'on peut compiler le compilateur lui-même en faisant comme ceci : 
-    ```
-    python lang.py compiler.arrow compiler.arrow -o arrow.exe
-    ```
-    C'est exactement comme ça que l'exécutable arrow.exe à la racine du repo a été généré. Vous pouvez réutiliser l'exécutable Windows (arrow.exe) ou l'exécutable Linux (arrow) ou bien recompiler le compilateur vous-mêmes. Une fois que vous avez l'exécutable, vous pouvez exécuter des programmes Arrow comme ceci :
-    ```
-    arrow.exe fichier.arrow
-    .\fichier.exe
-    ```
-    Comme compiler.py, compiler.arrow transforme aussi le code Arrow en LLVM IR. Ce qui diffère par contre, c'est que pour le moment compiler.arrow génère un fichier .ll temporaire avec le IR de LLVM écrit en texte. Ensuite, une commande shell est exécutée pour appeler clang qui va optimiser le code IR et le compiler en langage machine. Le fichier .ll est supprimé automatiquement après que notre backend, c'est-à-dire clang, complète la compilation (on peut le conserver avec le flag `--keep-ll`).
-    
-    Fait intéressant à noter : le langage a la "fixed-point compilation". Cela veut dire qu'on peut recompiler le compilateur autant de fois qu'on veut et que le fichier .ll généré sera identique. On peut générer un deuxième compilateur natif à partir du premier en exécutant ceci : 
-    ```
-    arrow.exe compiler.arrow -o arrow2.exe
-    ```
+## Running a program
+There are three ways.
 
-Pour vérifier que tout fonctionne, vous pouvez lancer `python run_tests.py` pour exécuter tous les exemples avec l'interpréteur et le compilateur natif et comparer les sorties. Présentement, tous les exemples passent.
- ## Dépendances
+1. **The interpreter**, `lang.py`, written in Python. It is the reference: a compiled program must print what the interpreter prints.
+    ```
+    python lang.py program.arrow
+    ```
+2. **The compiler written in Arrow**: `compiler.arrow` and the files of `compiler/`. This is the one to use. It writes LLVM IR as text in a `.ll` file and calls clang, which optimizes the IR and makes the executable. The `.ll` file is deleted afterwards; `--keep-ll` keeps it.
+
+    The interpreter can run the compiler:
+    ```
+    python lang.py compiler.arrow program.arrow
+    ./program
+    ```
+    The executable is written next to the source, under its name without `.arrow`; `-o NAME` gives it another name.
+
+    The compiler can also compile itself, and that is how to get a native compiler:
+    ```
+    python lang.py compiler.arrow compiler.arrow -o arrow1
+    ./arrow1 compiler.arrow -o arrow2
+    ./arrow2 program.arrow
+    ./program
+    ```
+    `python tools/chain.py` does the same and checks it: the interpreter builds a first compiler, the first builds a second, and the second builds a third. The second and the third must be the same file, byte for byte: the compiler is a fixed point, compiling it once more changes nothing. That one is left in `arrow2`. It takes a few minutes, nearly all of them for the first compiler. With a compiler already built, `python tools/chain.py --seed ./arrow2` takes about a minute.
+
+    On Windows the executables end in `.exe`: `-o arrow1.exe`, `.\arrow1.exe`, `program.exe`.
+
+    `arrow` (Linux) and `arrow.exe` (Windows) at the root of the repository are builds of the compiler. They can be older than the sources; as long as one of them is recent enough to compile the sources, `python tools/chain.py --seed ./arrow` builds a current compiler from it.
+3. **The first compiler**, `compiler.py`, written in Python with llvmlite. It served to test the compiler written in Arrow and is no longer kept up: it stopped at an early version of the language and knows nothing of `match`, type declarations, `none` or imports.
+    ```
+    python compiler.py program.arrow -o program
+    python compiler.py program.arrow
+    ```
+    The second command runs the program with LLVM's just-in-time compiler.
+
+## Dependencies
 - Python 3.10+
 - Clang 15+
-## Fonctionnalités
-Le langage a un nombre limité de fonctionnalités pour le moment, mais ce nombre risque d'augmenter dans le futur.
-### types
-Arrow supporte les types suivants :
-int, float, str, bool, struct, array, union et function (plus `any`, une échappatoire au typage). Voici un exemple de définition pour quelques-uns :
-```
-var num <- 42;
-var hello <- "world";
-var token <- {type: "struct", nom: "token"};
-var liste <- [1,2,3];
-var fleche <- (x) => {return x+1;};
-```
-Il y a certaines règles de typage qui existent. Par exemple, la compilation va échouer si on tente de passer un int à une fn explicitement typée pour accepter un str. Cela étant dit, les règles de typage ne sont pas très strictes à ce moment-ci et les annotations de type ne sont pas obligatoires.
+- llvmlite, for `compiler.py` only
 
-Le système de types supporte aussi les types structurés comme ceux-ci :
+## Tests
+Every file of `examples/` is a test: it runs on the interpreter and as a compiled program, and both must print the same. A comment at the top of a test says what is expected of it (`// EXPECT: ok`, `runtime_fail`, `type_fail`, ...), `//OUT:` lines pin what it prints and `//ERR:` lines a message. `examples/modules/` holds the files that the tests import.
 ```
-var liste: [str] <- ["alpha", "bravo", "charlie"];
-var point: {x: int, y: int} <- {x: 3, y: 4};
+python run_tests.py                              # every test, compiled by the compiler that the interpreter runs
+python run_tests.py --compiler ./arrow2          # compiled by the native compiler: much faster
+python run_tests.py --native-compiler ./arrow2   # compiled by both, which must agree
+python run_tests.py closure                      # the tests with "closure" in their name
 ```
-### instructions
-Quelques instructions de base sont supportées, comme celles-ci : 
-```
-if (val = autre){
-    print("Les valeurs sont égales");
-} else {
-    print("Les valeurs ne sont pas égales");
-}
+At present all the tests pass.
 
-while (x < y){
-    print("boucle while");
-}
+## The language
+The language has few features for now, and more will come.
+### Variables and types
+`var` declares a variable. Its type is the type of its first value, or the type written after its name, and it stays the same for the life of the variable. An assignment has no `var` and no type.
+```arrow
+var count <- 42;                        // int
+var price <- 9.5;                       // float
+var name <- "arrow";                    // str
+var ready <- true;                      // bool
+var point <- {x: 3, y: 4};              // struct
+var primes <- [2, 3, 5];                // array
+var next <- (n: int) => n + 1;          // function
 
-for (char in "string") {
-    print(char);
-}
+var total: int <- 0;
+var words: [str] <- ["alpha", "bravo"];
+var origin: {x: int, y: int} <- {x: 0, y: 0};
 
-for (char in [1,2,3]) {
-    print(char);
+count <- count + 1;
+print(count);                           // 43
+print(next(count));                     // 44
+// count <- "many";                     // type error: cannot assign str to 'count' of type int
+```
+The types are `int`, `float`, `bool`, `str`, arrays (`[int]`), structs (`{x: int}`), functions (`(int) => int`), unions (`int | str`), `none` and `any`. Annotations are optional. A parameter without a type is `any`: it takes every value, and what is done with it is checked when the program runs.
+```arrow
+fn size(x) {
+    return len(x);
 }
+print(size("ab"));                      // 2
+print(size([1, 2, 3]));                 // 3
+// print(size(5));                      // Error: expected array in any, got int
 ```
-Une condition est toujours un `bool` : on écrit `if (n != 0)` ou `if (len(liste) > 0)`, pas `if (n)`.
-### fonctions de base
-Des fonctions de base existent dépendamment des types utilisés. Voici une petite liste de ces fonctions :
-- len() peut être utilisé pour des arrays ou des strings
-- push() et pop() peuvent être utilisés pour ajouter ou retirer des éléments dans des arrays
-- char_code(), from_char_code(), substring() et char_at() existent pour les string
-- keys() peut être utilisé pour obtenir les clés de struct
-### I/O
-Le langage supporte read_file pour lire un fichier, write_file pour écrire dans un fichier, append_file pour ajouter à un fichier et input() pour lire stdin (comme input() en Python).
-### floats
-Arrow supporte les nombres à virgule flottante (`float`). Un littéral avec un point décimal est un float. Un int et un float ne se mélangent pas : il n'y a aucune conversion implicite, on convertit avec `float(n)` et `int(x)` (qui laisse tomber la partie fractionnaire).
-```
-var pi <- 3.14;
-var moitie <- 10.0 / 4.0;       // 2.5
-var n <- 10;
-print(float(n) / 3.0);          // 3.3333333333333335
-print(int(2.75) + 1);           // 3
-// print(1 + 1.5);              // erreur de type : int et float
+The compiler checks the types before the program runs: a type error stops the compilation, with the file, the line and a message. The interpreter has no such check: it finds a value of the wrong type when the statement runs. An error while the program runs (an index out of bounds, an integer division by zero, a field that is not there, a wrong value in an `any`) prints a message and ends the program with status 1, natively as on the interpreter.
 
-var xs: [float] <- [0.5, 1.5, 2.5];
-print(xs[1]);                   // 1.5
-```
-L'affichage suit le même format que le `repr` de Python : la représentation décimale la plus courte qui fait un aller-retour exact, avec un ".0" final pour les floats de valeur entière.
-### unions et pattern matching
-Un type union `A | B` accepte une valeur de l'un ou l'autre type. On inspecte une union avec `match`, qui vérifie l'exhaustivité à la compilation : chaque membre doit être couvert par un bras typé ou par le bras joker `_`.
-```
-fn describe(v: int | str | bool) {
-    match (v) {
-        42  => { print("le nombre 42"); }   // motif littéral (raffine int)
-        int => { print("un autre int"); }   // bras typé, lie v (int)
-        _   => { print(v); }                 // joker : couvre str et bool
-    }
+### Functions
+```arrow
+fn add(a: int, b: int): int {
+    return a + b;
 }
-describe(42);       // le nombre 42
-describe(7);        // un autre int
-describe("allo");   // allo
-describe(true);     // true
+var square <- (x: int) => x * x;
+fn apply(f, x) {
+    return f(x);
+}
+print(add(2, 3));                       // 5
+print(apply(square, 7));                // 49
 ```
-`match` s'utilise aussi comme expression qui retourne une valeur :
-```
-fn nom(v: int | str): str {
-    return match (v) {
-        int => "c'est un entier",
-        str => "c'est une chaine"
+An arrow function sees the variables around it, and assigns to them:
+```arrow
+fn make_counter() {
+    var n <- 0;
+    return () => {
+        n <- n + 1;
+        return n;
     };
 }
+var tick <- make_counter();
+tick();
+print(tick());                          // 2
 ```
-Un bras littéral (comme `42`) raffine un membre mais ne compte pas pour l'exhaustivité; un bras typé ou `_` doit quand même couvrir chaque membre. Le bras joker `_`, s'il est présent, doit être le dernier.
-### alias de types
-On peut nommer un type structurel avec `type Nom <- Type;`. L'alias se résout à sa structure sous-jacente (le typage demeure structurel) :
+
+### Statements
+```arrow
+var n <- 3;
+var size <- "small";
+if (n > 10) {
+    size <- "big";
+} else if (n > 2) {
+    size <- "medium";
+}
+print(size);                            // medium
+
+while (n > 0) {
+    n <- n - 1;
+}
+print(n);                               // 0
+
+var letters <- [];
+for (c in "abc") {
+    push(letters, c);
+}
+print(letters);                         // ["a", "b", "c"]
+
+var sum <- 0;
+for (v in [1, 2, 3]) {
+    sum <- sum + v;
+}
+print(sum);                             // 6
 ```
+A condition is always a `bool`: write `if (n != 0)` or `if (len(xs) > 0)`, not `if (n)`.
+
+### Arrays, strings and structs
+```arrow
+var xs <- [10, 20];
+push(xs, 30);
+print(len(xs));                         // 3
+print(pop(xs));                         // 30
+print(xs + [99]);                       // [10, 20, 99]
+
+var s <- "arrow";
+print(len(s));                          // 5
+print(s[0]);                            // a
+print(substring(s, 1, 3));              // rr
+print(char_code("a"));                  // 97
+print(from_char_code(98));              // b
+print("n = " + 5);                      // n = 5
+
+var p <- {x: 1, y: 2};
+p.x <- 10;
+print(p);                               // {x: 10, y: 2}
+print(keys(p));                         // ["x", "y"]
+```
+The other builtin functions are `char_at`, `str_len`, `int`, `float`, `read_file`, `write_file`, `append_file`, `file_exists`, `input`, `args`, `exec_cmd` and `exit`.
+
+### Floats
+A literal with a decimal point is a `float`. An `int` and a `float` do not mix, and nothing converts by itself: `float(n)` and `int(x)` convert, and `int(x)` drops the fraction.
+```arrow
+var half <- 10.0 / 4.0;
+var n <- 10;
+print(half);                            // 2.5
+print(float(n) / 3.0);                  // 3.3333333333333335
+print(int(2.75) + 1);                   // 3
+print(7 / 2);                           // 3
+// print(1 + 1.5);                      // type error: int and float
+
+var fs: [float] <- [0.5, 1.5, 2.5];
+print(fs[1]);                           // 1.5
+```
+A float prints like Python's `repr`: the shortest decimal that reads back to the same value, with `.0` at the end of a whole one.
+
+### Unions, `match` and `none`
+A union type `A | B` takes a value of either type. `match` tells them apart, and the compiler checks that every member is covered, by an arm with its type or by the arm `_`, which comes last. An arm with a literal such as `42` does not count for that.
+```arrow
+fn describe(v: int | str | bool) {
+    match (v) {
+        42  => { print("the number 42"); }
+        int => { print("another int"); }
+        _   => { print(v); }
+    }
+}
+describe(42);                           // the number 42
+describe(7);                            // another int
+describe("hello");                      // hello
+describe(true);                         // true
+```
+`match` is also an expression, and an arm can name the value that it takes:
+```arrow
+fn find(xs: [str], wanted: str): int | none {
+    var i <- 0;
+    while (i < len(xs)) {
+        if (xs[i] = wanted) { return i; }
+        i <- i + 1;
+    }
+    return none;
+}
+fn show(found: int | none): str {
+    return match (found) {
+        i: int => "at " + i,
+        none => "not there"
+    };
+}
+print(show(find(["a", "b"], "b")));     // at 1
+print(show(find(["a", "b"], "z")));     // not there
+```
+Nothing is `none` unless its type says so, as `int | none` does here.
+
+### Type aliases and generics
+`type Name <- Type;` names a type. Types are compared by what they are made of, so an alias and the type it names are the same type. A `type` and a `fn` can take type parameters.
+```arrow
 type Point <- {x: int, y: int};
 type Shape <- {radius: int} | {side: int};
-type IntList <- [int];
+type Pair<A, B> <- {first: A, second: B};
+
+fn first<T>(xs: [T]): T {
+    return xs[0];
+}
 
 var p: Point <- {x: 1, y: 2};
-print(p.x);                     // 1
+var pair: Pair<int, str> <- {first: 1, second: "one"};
+print(p.x);                             // 1
+print(pair.second);                     // one
+print(first(["a", "b"]));               // a
 ```
-Un nom de type inconnu est une erreur de compilation
-### modules et imports
-Un fichier peut en importer un autre avec `import "chemin";`. Chaque fonction et variable globale du fichier importé devient accessible via `chemin.<nom>`, où l'espace de noms est le nom de base du fichier (renommable avec `as`).
-```
-import "mathlib" as m;         // charge ./mathlib.arrow
+A type name that is not declared is an error before the program starts, on the interpreter too.
 
-print(m.square(7));            // 49
-print(m.cube(3));              // 27
-```
-Le résolveur cherche d'abord le fichier relativement à celui qui l'importe, puis dans le répertoire de l'exécutable arrow (où se trouve `std/`). C'est ce qui permet à `import "std/math"` de fonctionner de n'importe où (voir la librairie standard ci-dessous).
-### librairie standard
-La librairie standard ne fait que commencer, avec le module `std/math` (`abs`, `min`, `max`) :
-```
-import "std/math";
+### Modules and imports
+A file imports another with `import "path";`, without the `.arrow`. The functions, variables and types at the top level of the imported file are then reached through a namespace, which is the name of the file unless `as` gives another. An import can also list the names it wants.
+```arrow
+import "examples/modules/mathlib" as m;
+import "std/math" {abs, max};
 
-print(math.abs(-5));           // 5
-print(math.min(3, 8));         // 3
-print(math.max(3, 8));         // 8
+print(m.square(7));                     // 49
+print(m.cube(3));                       // 27
+print(abs(-5));                         // 5
+print(max(3, 8));                       // 8
 ```
-Elle grandira à mesure que le langage gagnera en fonctionnalités.
-### examples
-Il y a beaucoup d'exemples de code dans le répertoire examples du repo. Vous pouvez les consulter pour plus vous familiariser avec Arrow.
-### fonctionnalités manquantes
-Plusieurs fonctionnalités restent à ajouter. Il n'y a pas encore de OOP (pas certain que je vais l'ajouter par contre), de généricité, de dates, ni de structures de données comme des dictionnaires, etc.
+A path is looked up next to the file that imports, then next to the compiler, which is where `std/` is: that is why `import "std/math"` works from anywhere.
+
+### Standard library
+The standard library is written in Arrow, in `std/`: `std/math` (`abs`, `min`, `max`), `std/result` (the type `Result<T>`, which is `Ok<T> | Err`, with `is_ok`, `unwrap_or`, `map` and `and_then`) and `std/fs` (`read`, `write` and `append`, which give a `Result`).
+```arrow
+import "std/fs" as fs;
+import "std/result" {is_ok, unwrap_or};
+
+print(is_ok(fs.write("note.txt", "hello")));                // true
+print(unwrap_or(fs.read("note.txt"), "nothing"));           // hello
+print(unwrap_or(fs.read("no_such_file.txt"), "nothing"));   // nothing
+```
+The builtin `read_file` gives a `str | none`, and `write_file` and `append_file` a `bool`. `input()` reads a line of the standard input, and `input("> ")` writes a prompt first, as in Python.
+
+### Examples
+The tests of `examples/` are also the largest set of examples of the language.
+
+### What is missing
+Several features are still to add: there are no dictionaries, no dates and no objects yet (not sure that I will add objects). Pointers and calls to C are what I plan next.
+
+## In the repository
+| | |
+|---|---|
+| `lang.py` | the interpreter |
+| `compiler.arrow`, `compiler/` | the compiler written in Arrow: the main file and its 15 modules |
+| `std/` | the standard library |
+| `examples/` | the tests, and in `examples/modules/` the files that they import |
+| `run_tests.py` | runs the tests |
+| `tools/` | `chain.py` builds the native compiler, `readme_examples.py` runs the examples of this file, and the others serve the work on the compiler: each says what it does at its top |
+| `bench/` | five small programs, each in Arrow, C and Python, for `tools/bench.py` |
+| `compiler.py` | the first compiler |
+| `arrow`, `arrow.exe` | builds of the compiler for Linux and Windows |
