@@ -1579,11 +1579,7 @@ fn ir_emit_expr_node(b, nd) {
                 ret_type_inferred <- T.mk_any();
             }
         } else {
-            i <- 0;
-            while (i < len(nd.body)) {
-                ir_emit_stmt(sub, nd.body[i]);
-                i <- i + 1;
-            }
+            ir_emit_stmts(sub, nd.body);
             if (sub.cur_block.terminator = false) {
                 ir_set_terminator(sub.cur_block, ii_ret(ir_new_cell(sub, ir_const_int(0), {kind: "none"})));
             }
@@ -2646,14 +2642,21 @@ fn ir_scope_end(b, first: int): int {
     while (len(b.scope) > first) { pop(b.scope); }
     return 0;
 }
-fn ir_emit_block(b, stmts): int {
-    var first <- len(b.scope);
-    b.block_depth <- b.block_depth + 1;
+// A list of statements ends at its `return`: what follows never runs, and
+// an instruction added to a block that has its terminator would run
+// before it.
+fn ir_emit_stmts(b, stmts): int {
     var i <- 0;
-    while (i < len(stmts)) {
+    while (i < len(stmts) && b.cur_block.terminator = false) {
         ir_emit_stmt(b, stmts[i]);
         i <- i + 1;
     }
+    return 0;
+}
+fn ir_emit_block(b, stmts): int {
+    var first <- len(b.scope);
+    b.block_depth <- b.block_depth + 1;
+    ir_emit_stmts(b, stmts);
     b.block_depth <- b.block_depth - 1;
     return ir_scope_end(b, first);
 }
@@ -3836,12 +3839,7 @@ fn emit_function_via_ir(nd, mod) {
         }
     }
 
-    // Body
-    i <- 0;
-    while (i < len(nd.body)) {
-        ir_emit_stmt(b, nd.body[i]);
-        i <- i + 1;
-    }
+    ir_emit_stmts(b, nd.body);
 
     // If the source function fell off the end without an explicit return,
     // close the final block. A `| none`-returning fn yields the none

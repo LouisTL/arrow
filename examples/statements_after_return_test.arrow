@@ -1,0 +1,119 @@
+// EXPECT: ok
+
+//OUT: a
+//OUT: 1
+//OUT: 2
+//OUT: pos
+//OUT: not pos
+//OUT: 0
+//OUT: 7
+//OUT: int 1
+//OUT: abab
+//OUT: 1
+//OUT: 2
+//OUT: [1, 2]
+//OUT: 1
+//OUT: p0p1.
+//OUT: p0p1p2
+//OUT: 11
+//OUT: 13
+//OUT: 1
+
+// A statement after a `return` of its block never runs.
+
+fn in_fn(): int { print("a"); return 1; print("after"); return 2; }
+print(in_fn());
+
+var in_arrow <- (n: int) => { return n + 1; print("after"); return 0; };
+print(in_arrow(1));
+
+fn in_if(n: int): str {
+    if (n > 0) { return "pos"; print("after"); }
+    return "not pos";
+    print("after");
+}
+print(in_if(1));
+print(in_if(0));
+
+fn in_while(n: int): int {
+    var i <- 0;
+    while (i < n) { return i; i <- i + 1; print("after"); }
+    return -1;
+}
+print(in_while(3));
+
+fn in_for(xs: [int]): int {
+    for (x in xs) { return x; print("after"); }
+    return -1;
+}
+print(in_for([7, 8]));
+
+fn in_arm(v: int | str): str {
+    match (v) {
+        i: int => { return "int " + i; print("after " + i); }
+        s: str => { var t <- s + s; return t; t <- t + "!"; print(t); }
+    }
+    return "?";
+}
+print(in_arm(1));
+print(in_arm("ab"));
+
+fn in_block(): int { { return 1; } print("after"); return 2; }
+print(in_block());
+
+// The statements that hold other statements, after a return.
+fn before_others(n: int): int {
+    var u: int | str <- n;
+    return n;
+    if (n > 0) { print("if"); }
+    while (n > 0) { print("while"); n <- n - 1; }
+    for (c in "ab") { print(c); }
+    match (u) { int => { print("match"); } str => { print("match"); } }
+    { print("block"); }
+    return 99;
+}
+print(before_others(2));
+
+// The caller gets the value of the first return, as it was at the return.
+fn array_then_push(n: int): [int] { var xs <- [n, n + 1]; return xs; push(xs, 9); print(xs); }
+print(array_then_push(1));
+
+fn first_type() { return 1; return 2.5; }
+print(first_type());
+
+fn text_in_loop(n: int): str {
+    var acc <- "";
+    var i <- 0;
+    while (i < n) {
+        acc <- acc + "p" + i;
+        if (i = 2) { return acc; acc <- acc + "!"; print(acc); }
+        i <- i + 1;
+    }
+    return acc + ".";
+    acc <- "never";
+}
+print(text_in_loop(2));
+print(text_in_loop(5));
+
+fn counter(start: int) {
+    var total <- start;
+    return (k: int) => {
+        total <- total + k;
+        return total;
+        total <- 0;
+    };
+    total <- -1;
+}
+var add <- counter(10);
+print(add(1));
+print(add(2));
+
+// A variable and an arrow fn declared after the return.
+fn declared_after(): int {
+    return 1;
+    var x <- 5;
+    var plus <- (n: int) => n + x;
+    print(plus(2));
+    return 2;
+}
+print(declared_after());
