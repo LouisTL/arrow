@@ -26,8 +26,8 @@ import "compiler/parser" {parse_errors, parse_file};
 import "compiler/ast" {name_in, find_rec, tlist_find};
 import "compiler/diag" {type_errors, src_filename, report_error, scope_errors, print_type_errors};
 import "compiler/imports" {
-    dirname, import_errors, validate_module, canonical_for, emit_post_order, rename_module,
-    extract_imports, main_rewrite_stmts
+    dirname, import_errors, validate_module, module_canon, file_spaces, emit_post_order,
+    rename_module, extract_imports, main_rewrite_stmts
 };
 import "compiler/resolve" {
     ie_push_at, ie_push_plain, view_types, view_edges, view_label, type_decl_of, rt_stmts,
@@ -353,10 +353,9 @@ if (args() > 0) {
     // recursion: pop a (path, name), parse, validate, collect that file's
     // imports onto the same work list, rename its decls, accumulate. Repeat
     // until the list drains.
-    var all_paths <- [];                    // dedup of files already loaded
-    var all_mod_names: [str] <- [];         // namespaces seen anywhere
+    var all_paths: [str] <- [];             // dedup of files already loaded
     var rec_paths: [str] <- [];             // per-record resolved path
-    var rec_canons: [str] <- [];            // per-record canonical namespace
+    var rec_canons: [str] <- [];            // per-record name of the module (module_canon)
     var rec_stmts <- [];                    // per-record statements (imports and type decls removed)
     var rec_types <- [];                    // per-record [{name, atype, line, col}]
     var rec_values <- [];                   // per-record exported value names
@@ -372,7 +371,7 @@ if (args() > 0) {
     var main_vbm: [str] <- [];
 
     // Seed from the main file's own imports, then filter them out.
-    main_ast <- extract_imports(main_ast, dirname(input_file), work_paths, work_dirs, all_mod_names, 0 - 1, main_edges);
+    main_ast <- extract_imports(main_ast, dirname(input_file), work_paths, work_dirs, 0 - 1, main_edges);
 
     while (len(work_paths) > 0) {
         var item <- work_paths[len(work_paths) - 1];
@@ -397,23 +396,8 @@ if (args() > 0) {
         }
 
         // Dedup by resolved path so each file loads exactly once.
-        var already <- false;
-        var existing_canonical <- "";
-        var ii <- 0;
-        while (ii < len(all_paths)) {
-            if (all_paths[ii] = resolved_path) {
-                already <- true;
-                existing_canonical <- rec_canons[ii];
-            }
-            ii <- ii + 1;
-        }
-        if (already) {
-            if (item.name != existing_canonical) {
-                push(canonical_for, {name: item.name, canonical: existing_canonical});
-            }
-        } else {
+        if (!name_in(all_paths, resolved_path)) {
             push(all_paths, resolved_path);
-            push(canonical_for, {name: item.name, canonical: item.name});
             if (len(sub_src) = 0) {
                 push(import_errors, "import: cannot read file (missing or empty): " + item.path);
             } else {
@@ -429,7 +413,7 @@ if (args() > 0) {
                     tsp <- tsp + 1;
                 }
                 push(rec_paths, resolved_path);
-                push(rec_canons, item.name);
+                push(rec_canons, module_canon(item.name, rec_canons));
                 push(rec_types, sub_types);
                 push(rec_edges, []);
                 push(rec_tbinds, []);
@@ -448,7 +432,7 @@ if (args() > 0) {
                 push(rec_values, vnames);
                 var sub_dir <- dirname(resolved_path);
                 var owner_idx <- len(rec_paths) - 1;
-                sub_stmts <- extract_imports(sub_stmts, sub_dir, work_paths, work_dirs, all_mod_names, owner_idx, rec_edges[owner_idx]);
+                sub_stmts <- extract_imports(sub_stmts, sub_dir, work_paths, work_dirs, owner_idx, rec_edges[owner_idx]);
                 push(rec_stmts, sub_stmts);
             }
         }
@@ -581,13 +565,16 @@ if (args() > 0) {
         rfid <- rfid + 1;
     }
 
-    // Mangle each module's own top-level names, then emit dependencies
+    // Mangle each module's own top-level names and rewrite, file by file,
+    // what goes through a namespace of that file; then emit dependencies
     // first (post-order over the import graph, back-edges skipped).
     var rmi <- 0;
     while (rmi < len(rec_paths)) {
         rec_stmts[rmi] <- rename_module(rec_stmts[rmi], rec_canons[rmi]);
+        main_rewrite_stmts(rec_stmts[rmi], file_spaces(rec_edges[rmi], rec_paths, rec_canons));
         rmi <- rmi + 1;
     }
+    main_rewrite_stmts(main_ast, file_spaces(main_edges, rec_paths, rec_canons));
     var visited: [int] <- [];
     var visiting: [int] <- [];
     var vzi <- 0;
@@ -604,8 +591,6 @@ if (args() > 0) {
     if (!name_in(program_files, input_file)) { push(program_files, input_file); }
     var cmi <- 0;
     while (cmi < len(main_ast)) { push(combined, main_ast[cmi]); push(combined_srcs, input_file); cmi <- cmi + 1; }
-
-    main_rewrite_stmts(combined, all_mod_names);
 
     // Run the static scope check before type-checking and codegen. Scope
     // errors are reported with their own priority — between import errors

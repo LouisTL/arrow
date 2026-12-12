@@ -1,0 +1,5 @@
+// `r` is also the name that import_names_test gives to std/result.
+import "part" as r;
+
+fn item(): r.Item { return r.make(); }
+fn text(): str { return r.show(r.make()); }

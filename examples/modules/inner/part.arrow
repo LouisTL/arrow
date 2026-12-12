@@ -1,0 +1,5 @@
+// Named like modules/part.arrow, with other types under the same names.
+type Item <- {id: int, tags: [str]};
+
+fn make(): Item { return {id: 2, tags: ["x"]}; }
+fn show(i: Item): str { return "item " + i.id + " with " + len(i.tags) + " tag"; }

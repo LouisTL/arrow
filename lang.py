@@ -2560,114 +2560,127 @@ def _rename_module(stmts: list, mod_name: str) -> list:
     return stmts
 
 
-def _main_rewrite(node, mod_names: set, canonical_for: dict):
-    """In the importing module, rewrite `mod.sym` DotExpr to a mangled
-    Identifier. `canonical_for` maps each alias to the canonical name under
-    which the module's symbols were actually renamed (identity for the common
-    one-import-per-file case). Returns the (possibly new) node."""
+def _module_canon(name: str, taken) -> str:
+    """The name under which a module's declarations are renamed: the
+    namespace name of the import that loads it first. Two modules can come
+    under one name (two files named alike, one `as` name given to two
+    files); the later one then gets `.2`, `.3`...: no name written with
+    `as` holds a dot. Mirrors module_canon in compiler/imports.arrow."""
+    if name not in taken:
+        return name
+    n = 2
+    while f"{name}.{n}" in taken:
+        n += 1
+    return f"{name}.{n}"
+
+
+def _main_rewrite(node, spaces: dict):
+    """In one file, rewrite `mod.sym` DotExpr to a mangled Identifier.
+    `spaces` maps each namespace of that file's imports to the name under
+    which its module's declarations were renamed: a namespace name means
+    something in the file that wrote it only. Returns the (possibly new) node."""
     if isinstance(node, DotExpr):
-        if isinstance(node.obj, Identifier) and node.obj.name in mod_names:
-            canon = canonical_for.get(node.obj.name, node.obj.name)
-            return Identifier(name=f"__mod_{canon}__{node.field}")
-        node.obj = _main_rewrite(node.obj, mod_names, canonical_for)
+        if isinstance(node.obj, Identifier) and node.obj.name in spaces:
+            return Identifier(name=f"__mod_{spaces[node.obj.name]}__{node.field}")
+        node.obj = _main_rewrite(node.obj, spaces)
         return node
     if isinstance(node, BinOp):
-        node.left = _main_rewrite(node.left, mod_names, canonical_for)
-        node.right = _main_rewrite(node.right, mod_names, canonical_for)
+        node.left = _main_rewrite(node.left, spaces)
+        node.right = _main_rewrite(node.right, spaces)
         return node
     if isinstance(node, UnaryOp):
-        node.operand = _main_rewrite(node.operand, mod_names, canonical_for)
+        node.operand = _main_rewrite(node.operand, spaces)
         return node
     if isinstance(node, CallExpr):
-        node.callee = _main_rewrite(node.callee, mod_names, canonical_for)
-        node.args = [_main_rewrite(a, mod_names, canonical_for) for a in node.args]
+        node.callee = _main_rewrite(node.callee, spaces)
+        node.args = [_main_rewrite(a, spaces) for a in node.args]
         return node
     if isinstance(node, IndexExpr):
-        node.obj = _main_rewrite(node.obj, mod_names, canonical_for)
-        node.index = _main_rewrite(node.index, mod_names, canonical_for)
+        node.obj = _main_rewrite(node.obj, spaces)
+        node.index = _main_rewrite(node.index, spaces)
         return node
     if isinstance(node, ArrayLit):
-        node.elements = [_main_rewrite(e, mod_names, canonical_for) for e in node.elements]
+        node.elements = [_main_rewrite(e, spaces) for e in node.elements]
         return node
     if isinstance(node, StructLit):
-        node.fields = [(k, _main_rewrite(v, mod_names, canonical_for)) for (k, v) in node.fields]
+        node.fields = [(k, _main_rewrite(v, spaces)) for (k, v) in node.fields]
         return node
     if isinstance(node, ArrowFn):
         if isinstance(node.body, list):
             for s in node.body:
-                _main_rewrite_stmt(s, mod_names, canonical_for)
+                _main_rewrite_stmt(s, spaces)
         else:
-            node.body = _main_rewrite(node.body, mod_names, canonical_for)
+            node.body = _main_rewrite(node.body, spaces)
         return node
     if isinstance(node, MatchExpr):
-        node.scrutinee = _main_rewrite(node.scrutinee, mod_names, canonical_for)
+        node.scrutinee = _main_rewrite(node.scrutinee, spaces)
         for arm in node.arms:
-            arm.value = _main_rewrite(arm.value, mod_names, canonical_for)
+            arm.value = _main_rewrite(arm.value, spaces)
         return node
     return node
 
 
-def _main_rewrite_stmt(s, mod_names: set, canonical_for: dict):
+def _main_rewrite_stmt(s, spaces: dict):
     """Walk a statement, rewriting `mod.sym` DotExpr to mangled Identifiers.
     Most cases mutate in place and return the same `s`. Bare-expression
     statements (the parser stores them as the raw expression node) need to
     return a possibly-new node, so callers must replace the slot in their
     list with the return value."""
     if isinstance(s, Assignment):
-        s.expr = _main_rewrite(s.expr, mod_names, canonical_for)
+        s.expr = _main_rewrite(s.expr, spaces)
         return s
     if isinstance(s, ReturnStmt):
         if s.expr is not None:
-            s.expr = _main_rewrite(s.expr, mod_names, canonical_for)
+            s.expr = _main_rewrite(s.expr, spaces)
         return s
     if isinstance(s, PrintStmt):
-        s.expr = _main_rewrite(s.expr, mod_names, canonical_for)
+        s.expr = _main_rewrite(s.expr, spaces)
         return s
     if isinstance(s, MatchStmt):
-        s.scrutinee = _main_rewrite(s.scrutinee, mod_names, canonical_for)
+        s.scrutinee = _main_rewrite(s.scrutinee, spaces)
         for arm in s.arms:
             for i, sub in enumerate(arm.body):
-                arm.body[i] = _main_rewrite_stmt(sub, mod_names, canonical_for)
+                arm.body[i] = _main_rewrite_stmt(sub, spaces)
         return s
     if isinstance(s, IfStmt):
-        s.condition = _main_rewrite(s.condition, mod_names, canonical_for)
+        s.condition = _main_rewrite(s.condition, spaces)
         for i, sub in enumerate(s.then_body):
-            s.then_body[i] = _main_rewrite_stmt(sub, mod_names, canonical_for)
+            s.then_body[i] = _main_rewrite_stmt(sub, spaces)
         if s.else_body:
             for i, sub in enumerate(s.else_body):
-                s.else_body[i] = _main_rewrite_stmt(sub, mod_names, canonical_for)
+                s.else_body[i] = _main_rewrite_stmt(sub, spaces)
         return s
     if isinstance(s, WhileStmt):
-        s.condition = _main_rewrite(s.condition, mod_names, canonical_for)
+        s.condition = _main_rewrite(s.condition, spaces)
         for i, sub in enumerate(s.body):
-            s.body[i] = _main_rewrite_stmt(sub, mod_names, canonical_for)
+            s.body[i] = _main_rewrite_stmt(sub, spaces)
         return s
     if isinstance(s, ForInStmt):
-        s.iterable = _main_rewrite(s.iterable, mod_names, canonical_for)
+        s.iterable = _main_rewrite(s.iterable, spaces)
         for i, sub in enumerate(s.body):
-            s.body[i] = _main_rewrite_stmt(sub, mod_names, canonical_for)
+            s.body[i] = _main_rewrite_stmt(sub, spaces)
         return s
     if isinstance(s, FnDecl):
         for i, sub in enumerate(s.body):
-            s.body[i] = _main_rewrite_stmt(sub, mod_names, canonical_for)
+            s.body[i] = _main_rewrite_stmt(sub, spaces)
         return s
     if isinstance(s, Block):
         for i, sub in enumerate(s.statements):
-            s.statements[i] = _main_rewrite_stmt(sub, mod_names, canonical_for)
+            s.statements[i] = _main_rewrite_stmt(sub, spaces)
         return s
     if isinstance(s, IndexAssign):
-        s.obj = _main_rewrite(s.obj, mod_names, canonical_for)
-        s.index = _main_rewrite(s.index, mod_names, canonical_for)
-        s.value = _main_rewrite(s.value, mod_names, canonical_for)
+        s.obj = _main_rewrite(s.obj, spaces)
+        s.index = _main_rewrite(s.index, spaces)
+        s.value = _main_rewrite(s.value, spaces)
         return s
     if isinstance(s, DotAssign):
-        s.obj = _main_rewrite(s.obj, mod_names, canonical_for)
-        s.value = _main_rewrite(s.value, mod_names, canonical_for)
+        s.obj = _main_rewrite(s.obj, spaces)
+        s.value = _main_rewrite(s.value, spaces)
         return s
     # Fallback: the parser returns bare expression statements (e.g. `foo();`,
     # `T.helper();`) as the raw expression node, not wrapped in a Stmt class.
     # Walk through _main_rewrite so DotExprs in them still get mangled.
-    return _main_rewrite(s, mod_names, canonical_for)
+    return _main_rewrite(s, spaces)
 
 
 def _dirname(path: str) -> str:
@@ -3035,9 +3048,7 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
     errors = []
     terrors = []
     all_paths = []          # dedup
-    path_canonical = {}     # path → first-seen namespace name
-    canonical_for = {}      # alias → canonical (identity entry per name)
-    mod_names = set()
+    path_canonical = {}     # path → the module's name (_module_canon)
     records = {}            # resolved path → module record
     work = []               # list of (relative_path, raw_path, name, importer_edges)
 
@@ -3057,7 +3068,6 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
             slot = [None, s.name, s.items or [], s.line, s.col]
             main_edges.append(slot)
             work.append((main_dir + s.path + ".arrow", s.path, s.name, slot))
-            mod_names.add(s.name)
         elif isinstance(s, TypeDecl):
             main_types[s.name] = s
         else:
@@ -3082,14 +3092,10 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
             continue
         slot[0] = resolved_path
         if resolved_path in all_paths:
-            # Already loaded; possibly a different alias.
-            canon = path_canonical[resolved_path]
-            if name != canon:
-                canonical_for[name] = canon
             continue
         all_paths.append(resolved_path)
+        name = _module_canon(name, path_canonical.values())
         path_canonical[resolved_path] = name
-        canonical_for[name] = name
         try:
             sub_tokens = Lexer(sub_src).tokenize()
             sub_parser = Parser(sub_tokens, src_file=resolved_path)
@@ -3113,7 +3119,6 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
                 sslot = [None, s.name, s.items or [], s.line, s.col]
                 sub_edges.append(sslot)
                 work.append((sub_dir + s.path + ".arrow", s.path, s.name, sslot))
-                mod_names.add(s.name)
             elif isinstance(s, TypeDecl):
                 sub_types[s.name] = s
             else:
@@ -3219,8 +3224,19 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
     _check_type_uses(main_uses or [], main_types, views_by_label[main_path])
 
     # ── emission: dependencies first, each module once, back-edges skipped ──
+    def rewrite_spaces(stmts_list, edges):
+        """What goes through a namespace of this file's imports."""
+        spaces = {}
+        for (rp, ns, _i, _l, _c) in edges:
+            if rp in records and ns not in spaces:
+                spaces[ns] = records[rp]["canon"]
+        for i, s in enumerate(stmts_list):
+            stmts_list[i] = _main_rewrite_stmt(s, spaces)
+
     for rp, rec in records.items():
         _rename_module(rec["stmts"], rec["canon"])
+        rewrite_spaces(rec["stmts"], rec["edges"])
+    rewrite_spaces(filtered_main, main_edges)
     accumulated = []
     emitted = set()
     visiting = set()
@@ -3241,8 +3257,6 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
         if dep is not None and dep in records:
             emit(dep)
     combined = accumulated + filtered_main
-    for i, s in enumerate(combined):
-        combined[i] = _main_rewrite_stmt(s, mod_names, canonical_for)
     return combined, errors, terrors
 
 

@@ -1,0 +1,46 @@
+// EXPECT: ok
+
+//OUT: e
+//OUT: 4
+//OUT: int 1
+//OUT: failure no
+//OUT: true
+//OUT: {ok: 4}
+//OUT: {ok: 2}
+//OUT: -1
+//OUT: {ok: 9}
+//OUT: item outer
+//OUT: item 2 with 1 tag
+//OUT: {id: 2, tags: ["x"]}
+//OUT: {name: "outer"}
+
+// A namespace name means something in the file that wrote it only, and a
+// module is one module whatever its importers call it.
+
+import "std/result" as r;
+import "modules/fields" as f;
+import "modules/part";
+import "modules/inner/user";
+
+print(f.err_of({err: "e"}));
+print(f.x_of({x: 4}));
+print(f.kind(1));
+print(f.kind({err: "no"}));
+
+fn half(n: int): r.Result<int> {
+    if (n % 2 != 0) { return {err: "odd"}; }
+    return {ok: n / 2};
+}
+var eight: r.Result<int> <- {ok: 8};
+print(r.is_ok(eight));
+print(r.and_then(eight, half));
+print(r.and_then(r.and_then(eight, half), half));
+print(r.unwrap_or(r.and_then({ok: 7}, half), -1));
+print(r.map(eight, (n) => n + 1));
+
+// Two files named part.arrow: this file's, and the one that user.arrow imports.
+var outer: part.Item <- part.make();
+print(part.show(outer));
+print(user.text());
+print(user.item());
+print(outer);

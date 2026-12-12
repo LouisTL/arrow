@@ -25,8 +25,8 @@ import "diag" {module_names};
 //      variable shadowing a top-level name are left alone for that name
 //      via scope tracking.
 //   5. Splice the renamed declarations in place of the ImportStmt.
-//   6. Record the namespace name so the main module's `mod.sym` access
-//      pattern can be rewritten to the mangled identifier.
+//   6. In each file, rewrite `ns.sym` to the mangled identifier, where
+//      `ns` is a namespace of one of that file's own imports.
 //
 //  Modules import each other lazily via the same recursion. Already-resolved
 //  files are cached (so importing utils twice doesn't duplicate symbols)
@@ -60,22 +60,38 @@ fn validate_module(stmts, path: str) {
     }
 }
 
-// Maps a namespace name (the "as" alias, or the default basename) to the
-// canonical name under which the module's symbols were actually renamed.
-// When you `import "x" as foo; import "x" as bar;`, the first import wins
-// the canonical name and the second is recorded here as bar→foo so that
-// `bar.fn()` resolves to the same `__mod_foo__fn` definition. For the common
-// case (one import per file), every alias maps to itself, and this table
-// becomes a no-op identity.
-var canonical_for <- [];
+// The name under which a module's declarations are renamed: the namespace
+// name of the import that loads it first. Two modules can come under one
+// name (two files named alike, one `as` name given to two files); the
+// later one then gets `.2`, `.3`...: no name written with `as` holds a dot.
+fn module_canon(name: str, taken: [str]): str {
+    if (!name_in(taken, name)) { return name; }
+    var n <- 2;
+    while (name_in(taken, name + "." + n)) { n <- n + 1; }
+    return name + "." + n;
+}
 
-fn canonical_of(name: str): str {
+// The namespaces of one file: the name that each of its imports gives a
+// module, with the name under which that module's declarations were
+// renamed. A namespace name means something in the file that wrote it only.
+fn file_spaces(edges, rec_paths: [str], rec_canons: [str]) {
+    var spaces <- [];
     var i <- 0;
-    while (i < len(canonical_for)) {
-        if (canonical_for[i].name = name) { return canonical_for[i].canonical; }
+    while (i < len(edges)) {
+        var r <- find_rec(rec_paths, edges[i].path);
+        if (r >= 0) { push(spaces, {ns: edges[i].ns, canon: rec_canons[r]}); }
         i <- i + 1;
     }
-    return name;
+    return spaces;
+}
+
+fn space_canon(spaces, ns: str): str {
+    var i <- 0;
+    while (i < len(spaces)) {
+        if (spaces[i].ns = ns) { return spaces[i].canon; }
+        i <- i + 1;
+    }
+    return "";
 }
 
 fn mangle_top_name(mod_name: str, name: str): str {
@@ -309,7 +325,7 @@ fn rename_module(stmts, mod_name: str) {
 // import string. If the relative resolution doesn't find the file, the
 // work-loop body retries against a search-path fallback (the directory
 // containing the arrow executable — useful for std lib lookups).
-fn extract_imports(stmts, dir: str, work_paths, work_dirs: [str], mod_names: [str], owner: int, owner_edges) {
+fn extract_imports(stmts, dir: str, work_paths, work_dirs: [str], owner: int, owner_edges) {
     var out <- [];
     var i <- 0;
     while (i < len(stmts)) {
@@ -319,7 +335,6 @@ fn extract_imports(stmts, dir: str, work_paths, work_dirs: [str], mod_names: [st
             push(owner_edges, {path: "", ns: s.name, items: s.items, line: s.line, col: s.col});
             push(work_paths, {path: target_path, raw_path: s.path, name: s.name, items: s.items, owner: owner, eidx: len(owner_edges) - 1, line: s.line, col: s.col});
             push(work_dirs, dir);
-            if (!name_in(mod_names, s.name)) { push(mod_names, s.name); }
         } else {
             push(out, s);
         }
@@ -328,14 +343,15 @@ fn extract_imports(stmts, dir: str, work_paths, work_dirs: [str], mod_names: [st
     return out;
 }
 
-// After resolution, the main module's source still has `mod.sym` DotExpr
-// nodes referring to imported namespaces. Rewrite them to direct Identifier
-// references with the mangled name, so the rest of the compiler (typeof,
-// scan_fns, IR emit) finds them via the usual lookup paths.
-fn main_rewrite_stmts(stmts, mod_names: [str]): int {
+// After resolution, a file's source still has `mod.sym` DotExpr nodes
+// referring to the namespaces of its imports (`spaces`: file_spaces).
+// Rewrite them to direct Identifier references with the mangled name, so
+// the rest of the compiler (typeof, scan_fns, IR emit) finds them via the
+// usual lookup paths.
+fn main_rewrite_stmts(stmts, spaces): int {
     var i <- 0;
     while (i < len(stmts)) {
-        stmts[i] <- main_rewrite_stmt(stmts[i], mod_names);
+        stmts[i] <- main_rewrite_stmt(stmts[i], spaces);
         i <- i + 1;
     }
     return 0;
@@ -346,102 +362,102 @@ fn main_rewrite_stmts(stmts, mod_names: [str]): int {
 // pulled it from. The fallback path covers bare expression statements
 // (e.g. `T.helper();`): the parser stores those as the raw expression
 // node, so without this walk the rewriter would miss DotExprs inside.
-fn main_rewrite_stmt(s, mod_names: [str]) {
-    if (s.node = "Assignment") { s.expr <- main_rewrite_value(s.expr, mod_names); return s; }
+fn main_rewrite_stmt(s, spaces) {
+    if (s.node = "Assignment") { s.expr <- main_rewrite_value(s.expr, spaces); return s; }
     if (s.node = "ReturnStmt") {
-        if (s.expr != false) { s.expr <- main_rewrite_value(s.expr, mod_names); }
+        if (s.expr != false) { s.expr <- main_rewrite_value(s.expr, spaces); }
         return s;
     }
-    if (s.node = "PrintStmt") { s.expr <- main_rewrite_value(s.expr, mod_names); return s; }
+    if (s.node = "PrintStmt") { s.expr <- main_rewrite_value(s.expr, spaces); return s; }
     if (s.node = "IfStmt") {
-        s.cond <- main_rewrite_value(s.cond, mod_names);
-        main_rewrite_stmts(s.then_body, mod_names);
-        main_rewrite_stmts(s.else_body, mod_names);
+        s.cond <- main_rewrite_value(s.cond, spaces);
+        main_rewrite_stmts(s.then_body, spaces);
+        main_rewrite_stmts(s.else_body, spaces);
         return s;
     }
     if (s.node = "MatchStmt") {
-        s.scrutinee <- main_rewrite_value(s.scrutinee, mod_names);
+        s.scrutinee <- main_rewrite_value(s.scrutinee, spaces);
         var mi <- 0;
-        while (mi < len(s.arms)) { main_rewrite_stmts(s.arms[mi].body, mod_names); mi <- mi + 1; }
+        while (mi < len(s.arms)) { main_rewrite_stmts(s.arms[mi].body, spaces); mi <- mi + 1; }
         return s;
     }
     if (s.node = "WhileStmt") {
-        s.cond <- main_rewrite_value(s.cond, mod_names);
-        main_rewrite_stmts(s.body, mod_names);
+        s.cond <- main_rewrite_value(s.cond, spaces);
+        main_rewrite_stmts(s.body, spaces);
         return s;
     }
     if (s.node = "ForInStmt") {
-        s.iterable <- main_rewrite_value(s.iterable, mod_names);
-        main_rewrite_stmts(s.body, mod_names);
+        s.iterable <- main_rewrite_value(s.iterable, spaces);
+        main_rewrite_stmts(s.body, spaces);
         return s;
     }
-    if (s.node = "Block") { main_rewrite_stmts(s.stmts, mod_names); return s; }
-    if (s.node = "FnDecl") { main_rewrite_stmts(s.body, mod_names); return s; }
+    if (s.node = "Block") { main_rewrite_stmts(s.stmts, spaces); return s; }
+    if (s.node = "FnDecl") { main_rewrite_stmts(s.body, spaces); return s; }
     if (s.node = "IndexAssign") {
-        s.obj <- main_rewrite_value(s.obj, mod_names);
-        s.index <- main_rewrite_value(s.index, mod_names);
-        s.value <- main_rewrite_value(s.value, mod_names);
+        s.obj <- main_rewrite_value(s.obj, spaces);
+        s.index <- main_rewrite_value(s.index, spaces);
+        s.value <- main_rewrite_value(s.value, spaces);
         return s;
     }
     if (s.node = "DotAssign") {
-        s.obj <- main_rewrite_value(s.obj, mod_names);
-        s.value <- main_rewrite_value(s.value, mod_names);
+        s.obj <- main_rewrite_value(s.obj, spaces);
+        s.value <- main_rewrite_value(s.value, spaces);
         return s;
     }
     // Bare-expression statement: walk through the value rewriter so any
     // DotExprs inside (`T.foo()`, `mod.bar`, etc.) get mangled too.
-    return main_rewrite_value(s, mod_names);
+    return main_rewrite_value(s, spaces);
 }
 
 // Recursively rewrite an expression. Returns the (possibly new) node — for
 // DotExpr-on-imported-namespace we substitute a fresh Identifier node.
-fn main_rewrite_value(e, mod_names: [str]) {
+fn main_rewrite_value(e, spaces) {
     if (e.node = "MatchExpr") {
-        e.scrutinee <- main_rewrite_value(e.scrutinee, mod_names);
+        e.scrutinee <- main_rewrite_value(e.scrutinee, spaces);
         var mxi <- 0;
-        while (mxi < len(e.arms)) { e.arms[mxi].value <- main_rewrite_value(e.arms[mxi].value, mod_names); mxi <- mxi + 1; }
+        while (mxi < len(e.arms)) { e.arms[mxi].value <- main_rewrite_value(e.arms[mxi].value, spaces); mxi <- mxi + 1; }
         return e;
     }
     if (e.node = "DotExpr") {
-        // If the base is an imported namespace, replace `mod.sym` with the
-        // mangled identifier. Otherwise recurse into the base for nested
-        // rewrites (e.g. `x.field` where x is a normal struct). The
-        // namespace name may be an alias from `import "x" as y` — look up
-        // the canonical name so all aliases pointing at the same file
-        // resolve to the same definitions.
-        if (e.obj.node = "Identifier" && name_in(mod_names, e.obj.name)) {
-            return {node: "Identifier", name: "__mod_" + canonical_of(e.obj.name) + "__" + e.field, line: e.obj.line, col: e.obj.col};
+        // If the base is a namespace of this file, replace `mod.sym` with
+        // the mangled identifier. Otherwise recurse into the base for
+        // nested rewrites (e.g. `x.field` where x is a normal struct).
+        if (e.obj.node = "Identifier") {
+            var canon <- space_canon(spaces, e.obj.name);
+            if (canon != "") {
+                return {node: "Identifier", name: "__mod_" + canon + "__" + e.field, line: e.obj.line, col: e.obj.col};
+            }
         }
-        e.obj <- main_rewrite_value(e.obj, mod_names);
+        e.obj <- main_rewrite_value(e.obj, spaces);
         return e;
     }
     if (e.node = "BinOp") {
-        e.left <- main_rewrite_value(e.left, mod_names);
-        e.right <- main_rewrite_value(e.right, mod_names);
+        e.left <- main_rewrite_value(e.left, spaces);
+        e.right <- main_rewrite_value(e.right, spaces);
         return e;
     }
     if (e.node = "UnaryOp") {
-        e.operand <- main_rewrite_value(e.operand, mod_names);
+        e.operand <- main_rewrite_value(e.operand, spaces);
         return e;
     }
     if (e.node = "CallExpr") {
-        e.callee <- main_rewrite_value(e.callee, mod_names);
+        e.callee <- main_rewrite_value(e.callee, spaces);
         var j <- 0;
         while (j < len(e.args)) {
-            e.args[j] <- main_rewrite_value(e.args[j], mod_names);
+            e.args[j] <- main_rewrite_value(e.args[j], spaces);
             j <- j + 1;
         }
         return e;
     }
     if (e.node = "IndexExpr") {
-        e.obj <- main_rewrite_value(e.obj, mod_names);
-        e.index <- main_rewrite_value(e.index, mod_names);
+        e.obj <- main_rewrite_value(e.obj, spaces);
+        e.index <- main_rewrite_value(e.index, spaces);
         return e;
     }
     if (e.node = "ArrayLit") {
         var j <- 0;
         while (j < len(e.elements)) {
-            e.elements[j] <- main_rewrite_value(e.elements[j], mod_names);
+            e.elements[j] <- main_rewrite_value(e.elements[j], spaces);
             j <- j + 1;
         }
         return e;
@@ -449,16 +465,16 @@ fn main_rewrite_value(e, mod_names: [str]) {
     if (e.node = "StructLit") {
         var j <- 0;
         while (j < len(e.fields)) {
-            e.fields[j].val <- main_rewrite_value(e.fields[j].val, mod_names);
+            e.fields[j].val <- main_rewrite_value(e.fields[j].val, spaces);
             j <- j + 1;
         }
         return e;
     }
     if (e.node = "ArrowFn") {
         if (e.is_expr) {
-            e.body <- main_rewrite_value(e.body, mod_names);
+            e.body <- main_rewrite_value(e.body, spaces);
         } else {
-            main_rewrite_stmts(e.body, mod_names);
+            main_rewrite_stmts(e.body, spaces);
         }
         return e;
     }

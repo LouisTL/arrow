@@ -1,0 +1,4 @@
+type Item <- {name: str};
+
+fn make(): Item { return {name: "outer"}; }
+fn show(i: Item): str { return "item " + i.name; }

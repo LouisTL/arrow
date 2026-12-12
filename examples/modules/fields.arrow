@@ -1,0 +1,10 @@
+// The parameters r and f have the names that import_names_test gives to
+// std/result and to this file.
+type Failure <- {err: str};
+
+fn err_of(r: {err: str}): str { return r.err; }
+fn x_of(f: {x: int}): int { return f.x; }
+fn kind(r: int | Failure): str {
+    match (r) { n: int => { return "int " + n; } Failure => { return "failure " + err; } }
+    return "?";
+}
