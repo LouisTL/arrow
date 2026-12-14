@@ -1,0 +1,16 @@
+// EXPECT: runtime_fail
+//OUT: 2
+//OUT: [2]
+//ERR: Error: expected int in any, got str
+
+// Code that does not know the type of the variable it stores into is
+// checked when it runs: the variable takes a value of its own kind.
+fn set(a, v) { *a <- v; }
+var i <- 1;
+var xs <- [1];
+set(&i, 2);
+set(&xs, [i]);
+print(i);
+print(xs);
+set(&i, "two");
+print("unreachable");

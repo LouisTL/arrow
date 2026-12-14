@@ -1,0 +1,16 @@
+// EXPECT: type_fail
+//ERR: 12:21: a union holds one pointer type at most, got ptr<int> and ptr<str>
+//ERR: 13:30: a union holds one pointer type at most, got ptr<int> and ptr<ptr<int>>
+//ERR: 14:23: a union holds one pointer type at most, got ptr<int> and ptr<float>
+//ERR: 15:11: a pointer type goes through 14 pointers at most
+//ERR: 4 type error(s)
+
+// A union holds one pointer type at most: a value that is a pointer does
+// not say which of two pointer types it was stored as. A pointer type
+// goes through fourteen pointers at most.
+var i <- 1;
+var two: ptr<int> | ptr<str> <- &i;
+var three: ptr<int> | none | ptr<ptr<int>> <- &i;
+fn pick(p: ptr<int> | ptr<float>): int { return 1; }
+var deep: ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<int>>>>>>>>>>>>>>> | none <- none;
+var fine: ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<ptr<int>>>>>>>>>>>>>> | none <- none;

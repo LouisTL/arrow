@@ -23,6 +23,8 @@ fn fn_has_sig(t): bool { return t.kind = "fn" && t.params != false; }
 fn mk_unann(): any { return {kind: ""}; }
 fn mk_array(elem): any { return {kind: "array", elem: elem, tname: ""}; }
 fn mk_struct_lit(fields): any { return {kind: "struct_lit", fields: fields, tname: ""}; }
+// ptr<T>: a pointer to a variable of type T.
+fn mk_ptr(elem): any { return {kind: "ptr", elem: elem, tname: ""}; }
 
 fn mk_union(members): any { return {kind: "union", members: members, tname: ""}; }
 
@@ -37,6 +39,7 @@ fn mk_named(t, name: str): any {
     if (t.kind = "struct_lit") { return {kind: "struct_lit", fields: t.fields, tname: name}; }
     if (t.kind = "union") { return {kind: "union", members: t.members, tname: name}; }
     if (t.kind = "fn") { return {kind: "fn", params: t.params, ret: t.ret, tname: name}; }
+    if (t.kind = "ptr") { return {kind: "ptr", elem: t.elem, tname: name}; }
     return t;
 }
 
@@ -126,7 +129,7 @@ fn union_normalize(members) {
 // admitted into `int | str` (which would then misprint). Compound members
 // fall back to structural compatibility.
 fn union_member_accepts(m, actual): bool {
-    if (m.kind = "array" || m.kind = "struct_lit") { return types_compat(m, actual); }
+    if (m.kind = "array" || m.kind = "struct_lit" || m.kind = "ptr") { return types_compat(m, actual); }
     if (m.kind = "fn" && actual.kind = "fn") { return fn_compat(m, actual); }
     return m.kind = actual.kind;
 }
@@ -185,6 +188,7 @@ fn tp_bind(pat, actual, binds): str {
         return "";
     }
     if (pat.kind = "array" && actual.kind = "array") { return tp_bind(pat.elem, actual.elem, binds); }
+    if (pat.kind = "ptr" && actual.kind = "ptr") { return tp_bind(pat.elem, actual.elem, binds); }
     if (pat.kind = "struct_lit" && actual.kind = "struct_lit") {
         var j <- 0;
         while (j < len(pat.fields)) {
@@ -218,7 +222,7 @@ fn tp_bind(pat, actual, binds): str {
 
 fn contains_tparam(t): bool {
     if (t.kind = "tparam") { return true; }
-    if (t.kind = "array") { return contains_tparam(t.elem); }
+    if (t.kind = "array" || t.kind = "ptr") { return contains_tparam(t.elem); }
     if (t.kind = "struct_lit") {
         var i <- 0;
         while (i < len(t.fields)) { if (contains_tparam(t.fields[i].type)) { return true; } i <- i + 1; }
@@ -246,6 +250,11 @@ fn tp_subst(t, binds): any {
         return mk_any();
     }
     if (t.kind = "array") { var ra <- mk_array(tp_subst(t.elem, binds)); return ra; }
+    if (t.kind = "ptr") {
+        var rp <- mk_ptr(tp_subst(t.elem, binds));
+        if (t.tname != "") { rp <- mk_named(rp, t.tname); }
+        return rp;
+    }
     if (t.kind = "struct_lit") {
         var nf <- [];
         var j <- 0;
@@ -275,9 +284,10 @@ fn tp_subst(t, binds): any {
 
 fn type_str(t): str {
     if (t.kind = "tparam") { return t.name; }
-    if (t.kind = "array" || t.kind = "struct_lit" || t.kind = "union" || fn_has_sig(t)) {
+    if (t.kind = "array" || t.kind = "struct_lit" || t.kind = "union" || t.kind = "ptr" || fn_has_sig(t)) {
         if (t.tname != "") { return t.tname; }
     }
+    if (t.kind = "ptr") { return "ptr<" + type_str(t.elem) + ">"; }
     if (fn_has_sig(t)) {
         var fs <- "(";
         var fp <- 0;
@@ -338,7 +348,7 @@ fn struct_field_type(fields, name: str): any {
 // dedupe) and by union_member_index; unions compare member-wise post-normalize.
 fn type_eq(a, b): bool {
     if (a.kind != b.kind) { return false; }
-    if (a.kind = "array") { return type_eq(a.elem, b.elem); }
+    if (a.kind = "array" || a.kind = "ptr") { return type_eq(a.elem, b.elem); }
     if (a.kind = "struct_lit") {
         if (len(a.fields) != len(b.fields)) { return false; }
         var i <- 0;
@@ -392,6 +402,10 @@ fn types_join(a, b): any {
     if (a.kind = "array") {
         return mk_array(types_join(a.elem, b.elem));
     }
+    if (a.kind = "ptr") {
+        if (ptr_compat(a, b)) { return a; }
+        return mk_any();
+    }
     if (a.kind = "struct_lit") {
         if (len(a.fields) != len(b.fields)) { return mk_any(); }
         var out_fields <- [];
@@ -431,10 +445,31 @@ fn fn_compat(annot, actual): bool {
     return fn_part_compat(annot.ret, actual.ret);
 }
 
+// A pointer type is fixed like an array's element type, and more so: the
+// two target types are the same type. A store through a pointer whose
+// target type promised less would put there a value that the variable's
+// own type does not take. A target of unknown type matches anything.
+fn ptr_compat(annot, actual): bool {
+    if (annot.elem.kind = "" || actual.elem.kind = "") { return true; }
+    return type_eq(annot.elem, actual.elem);
+}
+
+// How many pointers a pointer type goes through, and how many it may: a
+// box says in one number what its variable holds, a pointer included
+// (compiler/emit.arrow, box_kind).
+fn max_ptr_depth(): int { return 14; }
+fn ptr_depth(t): int {
+    var n <- 0;
+    var cur <- t;
+    while (cur.kind = "ptr") { n <- n + 1; cur <- cur.elem; }
+    return n;
+}
+
 // Is `actual` assignable to a slot declared with `annot`? Unknown, any
 // and struct slots accept anything; int, float and bool are three
 // distinct types; arrays/struct_lits recurse with width subtyping, fn
-// types compare signature-wise (fn_compat).
+// types compare signature-wise (fn_compat), pointer types by their target
+// (ptr_compat).
 fn types_compat(annot, actual): bool {
     if (annot.kind = "") { return true; }
     if (actual.kind = "") { return true; }
@@ -443,6 +478,7 @@ fn types_compat(annot, actual): bool {
     if (annot.kind = "struct") { return true; }
     if (actual.kind = "struct") { return true; }
     if (annot.kind = "fn" && actual.kind = "fn") { return fn_compat(annot, actual); }
+    if (annot.kind = "ptr" && actual.kind = "ptr") { return ptr_compat(annot, actual); }
     if (annot.kind = "union" && actual.kind = "union") {
         var i <- 0;
         while (i < len(actual.members)) {

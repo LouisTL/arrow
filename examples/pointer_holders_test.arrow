@@ -1,0 +1,135 @@
+// EXPECT: ok
+//OUT: label1!
+//OUT: new2
+//OUT: 3
+//OUT: ["j3"]
+//OUT: loose1?
+//OUT: [4]
+//OUT: new2x
+//OUT: ["j3"]
+//OUT: made3
+//OUT: false
+//OUT: 10
+//OUT: deep8
+//OUT: false
+//OUT: pass0!pass2
+//OUT: pass2
+//OUT: 19999900000
+//OUT: 3
+//OUT: <ptr>
+//OUT: true
+//OUT: done
+
+// A variable lives for as long as a pointer to it does, and what a
+// statement has read through a pointer stays usable while a call in the
+// same statement stores through the pointer.
+
+type Node <- {value: int, next: any};
+
+fn make(n: int): ptr<str> { var s <- "made" + n; return &s; }
+fn make_pp(n: int): ptr<ptr<str>> { var s <- "deep" + n; var p <- &s; return &p; }
+
+// A read through a pointer, then a call that assigns the variable.
+fn read_then_store(): int {
+    var label <- "label" + 1;
+    var lp <- &label;
+    var wipe <- () => { *lp <- "new" + 2; return "!"; };
+    print(*lp + wipe());
+    print(label);
+
+    var items <- ["i" + 1, "i" + 2];
+    var ip <- &items;
+    var regrow <- () => { *ip <- ["j" + 3]; return 1; };
+    print(len(*ip) + regrow());
+    print(items);
+
+    var loose: any <- "loose" + 1;
+    var ap <- &loose;
+    var retype <- () => { *ap <- [4]; return "?"; };
+    print("" + *ap + retype());
+    print(loose);
+
+    // The variable gets its own value again.
+    *lp <- *lp;
+    *lp <- *lp + "x";
+    *ip <- *ip;
+    print(label);
+    print(items);
+    return 0;
+}
+read_then_store();
+
+// Pointers that a statement makes and drops.
+*make(1) <- "dropped";
+make(2);
+print(*make(3));
+print(make(4) = make(4));
+print(len(*make(5)) + len("" + make(6)));
+**make_pp(7) <- "replaced";
+print(**make_pp(8));
+print(*make_pp(9) = *make_pp(9));
+
+// A pointer keeps its variable after the function, the block and the
+// pass of the loop that declared it have ended, and after the names
+// that led to it are gone.
+fn outlive(): [any] {
+    var out: [any] <- [];
+    var k <- 0;
+    while (k < 3) {
+        var text <- "pass" + k;
+        if (k != 1) { push(out, &text); }
+        k <- k + 1;
+    }
+    return out;
+}
+var kept <- outlive();
+*kept[0] <- *kept[0] + "!";
+print("" + *kept[0] + *kept[1]);
+var last: ptr<str> <- pop(kept);
+kept <- [];
+print(*last);
+
+// A long chain of variables that hold pointers to each other is freed
+// when its first pointer is dropped.
+fn chain(n: int): any {
+    var head: any <- none;
+    var i <- 0;
+    while (i < n) {
+        var node: Node <- {value: i, next: head};
+        head <- &node;
+        i <- i + 1;
+    }
+    return head;
+}
+fn total(head): int {
+    var sum <- 0;
+    var cur: any <- head;
+    var going <- true;
+    while (going) {
+        match (cur) {
+            p: ptr<Node> => { sum <- sum + (*p).value; cur <- (*p).next; }
+            nothing: none => { going <- false; }
+        }
+    }
+    return sum;
+}
+var list <- chain(200000);
+print(total(list));
+list <- chain(3);
+print(total(list));
+list <- none;
+
+// A variable that holds a pointer to itself is never freed; nothing
+// else goes wrong.
+fn ring(): any {
+    var a: any <- 0;
+    var b: any <- &a;
+    a <- &b;
+    return a;
+}
+var r <- ring();
+print(r);
+var self: any <- 0;
+self <- &self;
+print(*self = self);
+print("done");

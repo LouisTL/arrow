@@ -121,7 +121,24 @@ fn ps(){
     if(ci("var")){return pvd();}
     if(ci("LBRACE")){if(isl()){var e<-pe();eat("SEMI");return e;}return{node:"Block",stmts:pb()};}
     if(ci("IDENT")){if(pi(1,"ARROW")){return pas();}if(pi(1,"COLON")){return ptd();}if(pi(1,"LBRACKET")||pi(1,"DOT")){return ppa();}}
+    if(ci("STAR")||ci("LPAREN")){return pta();}
     var e<-pe();eat("SEMI");return e;
+}
+// A statement that starts with `*` or `(`: a store through a pointer
+// (`*p <- v;`), into a field (`(*p).x <- v;`) or into an element when `<-`
+// follows such a target; an expression statement otherwise.
+fn pta(){
+    var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;
+    var e<-pe();
+    var deref<-false;
+    if(e.node="UnaryOp"){deref<-e.op="*";}
+    if(ci("ARROW")&&(deref||e.node="IndexExpr"||e.node="DotExpr")){
+        eat("ARROW");var v<-pe();eat("SEMI");
+        if(deref){return{node:"DerefAssign",target:e.operand,value:v,line:ln,col:cl};}
+        if(e.node="IndexExpr"){return{node:"IndexAssign",obj:e.obj,index:e.index,value:v};}
+        return{node:"DotAssign",obj:e.obj,field:e.field,value:v};
+    }
+    eat("SEMI");return e;
 }
 // Module import: `import "path/to/file";` — the file (with `.arrow` appended)
 // is loaded relative to the importing file's directory. The basename without
@@ -184,10 +201,17 @@ fn pb(){eat("LBRACE");var ss<-[];while(!ci("RBRACE")&&!ci("EOF")){push(ss,ps());
 fn pty(){var t<-pty_one();if(ci("PIPE")){var ms<-[t];while(ci("PIPE")){eat("PIPE");push(ms,pty_one());}return T.mk_union(ms);}return t;}
 fn pty_one(){if(ci("LPAREN")){eat("LPAREN");var fps<-[];if(!ci("RPAREN")){push(fps,pty());while(ci("COMMA")){eat("COMMA");push(fps,pty());}}eat("RPAREN");if(len(fps)=1&&!ci("FAT_ARROW")){return fps[0];}eat("FAT_ARROW");return T.mk_fn_sig(fps,pty());}if(ci("LBRACKET")){eat("LBRACKET");var et<-pty();eat("RBRACKET");return T.mk_array(et);}if(ci("LBRACE")){eat("LBRACE");var fs<-[];if(!ci("RBRACE")){var fn1<-pname("field");eat("COLON");var ft<-pty();push(fs,{name:fn1,type:ft});while(ci("COMMA")){eat("COMMA");if(ci("RBRACE")){eat("RBRACE");return T.mk_struct_lit(fs);}var fn2<-pname("field");eat("COLON");var ft2<-pty();push(fs,{name:fn2,type:ft2});}}eat("RBRACE");return T.mk_struct_lit(fs);}if(ci("none")){adv();return{kind:"none"};}var n<-pname("type");if(n="int"){return{kind:"int"};}if(n="str"){return{kind:"str"};}if(n="bool"){return{kind:"bool"};}if(n="float"){return{kind:"float"};}if(n="any"){return{kind:"any"};}if(n="struct"){return{kind:"struct"};}if(n="fn"){return{kind:"fn"};}if(ci("DOT")){adv();n<-n+"."+pname("type");}var uln<-toks[pos[0]-1].line;var ucl<-toks[pos[0]-1].col;var targs<-[];if(ci("LT")){eat("LT");push(targs,pty());while(ci("COMMA")){eat("COMMA");push(targs,pty());}eat("GT");}return{kind:"unresolved",name:n,targs:targs,line:uln,col:ucl};}
 // `<A, B>` after a declared name; [] when absent.
-fn ptparams(): [str]{var ps:[str]<-[];if(ci("LT")){eat("LT");push(ps,pname("type parameter"));while(ci("COMMA")){eat("COMMA");push(ps,pname("type parameter"));}eat("GT");}return ps;}
+fn ptparams(): [str]{var ps:[str]<-[];if(ci("LT")){eat("LT");push(ps,pdeclname("type parameter"));while(ci("COMMA")){eat("COMMA");push(ps,pdeclname("type parameter"));}eat("GT");}return ps;}
+// The name of a type or of a type parameter being declared.
+fn pdeclname(role: str): str{
+    var t<-toks[pos[0]];
+    var n<-pname(role);
+    if(n="ptr"){parse_error(t.line,t.col,"'ptr' is the pointer type and cannot be declared");}
+    return n;
+}
 // type Name <- Type;  structural alias (3d). Registers the alias and is
 // elided from the AST (handled in pp), so no later pass sees a new node.
-fn ptype_decl(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var kw<-ev("IDENT");var name<-pname("type");var tps<-ptparams();eat("ARROW");var ty<-pty();eat("SEMI");return{node:"TypeDecl",name:name,tparams:tps,atype:ty,line:ln,col:cl};}
+fn ptype_decl(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var kw<-ev("IDENT");var name<-pdeclname("type");var tps<-ptparams();eat("ARROW");var ty<-pty();eat("SEMI");return{node:"TypeDecl",name:name,tparams:tps,atype:ty,line:ln,col:cl};}
 fn pas(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var n<-pname("variable");eat("ARROW");var e<-pe();eat("SEMI");return{node:"Assignment",name:n,expr:e,type_ann:{kind:""},is_decl:false,line:ln,col:cl};}
 // `x: T <- e;` is refused: a type is written where a variable is declared.
 // The statement is parsed to its end, so that it records one error.
@@ -224,7 +248,18 @@ fn peq(){var l<-pcm();while(ci("EQ")||ci("NEQ")){var ln<-toks[pos[0]].line;var c
 fn pcm(){var l<-ppad();while(ci("LT")||ci("GT")||ci("LTE")||ci("GTE")){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:ppad(),line:ln,col:cl};}return l;}
 fn ppad(){var l<-pmu();while(ci("PLUS")||ci("MINUS")){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:pmu(),line:ln,col:cl};}return l;}
 fn pmu(){var l<-pun();while(ci("STAR")||ci("SLASH")||ci("PERCENT")){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;var o<-cv();adv();l<-{node:"BinOp",op:o,left:l,right:pun(),line:ln,col:cl};}return l;}
-fn pun(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;if(ci("MINUS")){adv();return{node:"UnaryOp",op:"-",operand:pun(),line:ln,col:cl};}if(ci("NOT")){adv();return{node:"UnaryOp",op:"!",operand:pun(),line:ln,col:cl};}return ppf();}
+fn pun(){var ln<-toks[pos[0]].line;var cl<-toks[pos[0]].col;if(ci("MINUS")){adv();return{node:"UnaryOp",op:"-",operand:pun(),line:ln,col:cl};}if(ci("NOT")){adv();return{node:"UnaryOp",op:"!",operand:pun(),line:ln,col:cl};}if(ci("STAR")){adv();return{node:"UnaryOp",op:"*",operand:pun(),line:ln,col:cl};}if(ci("AMP")){adv();return pad(ln,cl);}return ppf();}
+// `&x`: only a variable has an address, so a name follows the `&` and no
+// element, field or call follows the name. The operand is parsed all the
+// same, so that the statement records one error.
+fn pad(ln: int,cl: int){
+    if(!ci("IDENT")||pi(1,"LBRACKET")||pi(1,"DOT")||pi(1,"LPAREN")){
+        parse_error(ln,cl,"'&' takes the name of a variable");
+        return{node:"UnaryOp",op:"&",operand:pun(),line:ln,col:cl};
+    }
+    var t<-toks[pos[0]];adv();
+    return{node:"UnaryOp",op:"&",operand:{node:"Identifier",name:t.value,line:t.line,col:t.col},line:ln,col:cl};
+}
 fn ppf(){var e<-ppm();var dn<-false;while(!dn){if(ci("LPAREN")){var cln<-toks[pos[0]].line;var ccl<-toks[pos[0]].col;eat("LPAREN");var a<-[];if(!ci("RPAREN")){push(a,pe());while(ci("COMMA")){eat("COMMA");push(a,pe());}}eat("RPAREN");e<-{node:"CallExpr",callee:e,args:a,line:cln,col:ccl};}
     else if(ci("LBRACKET")){eat("LBRACKET");var x<-pe();eat("RBRACKET");e<-{node:"IndexExpr",obj:e,index:x};}
     else if(ci("DOT")){eat("DOT");var f<-pname("field");e<-{node:"DotExpr",obj:e,field:f};}

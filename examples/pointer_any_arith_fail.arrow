@@ -1,0 +1,10 @@
+// EXPECT: runtime_fail
+//OUT: 3
+//ERR: Error: expected int in any, got ptr
+
+// A pointer in an any value is no number.
+fn add(a, b) { return a + b; }
+var i <- 1;
+print(add(i, 2));
+print(add(&i, 2));
+print("unreachable");

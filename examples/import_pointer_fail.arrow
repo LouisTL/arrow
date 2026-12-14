@@ -1,0 +1,18 @@
+// EXPECT: check_fail
+//ERR: 15:10: import error: cannot take the address of imported 'count'
+//ERR: 16:10: import error: cannot take the address of imported 'bump'
+//ERR: 17:27: import error: cannot take the address of imported 'label'
+//ERR: 18:25: import error: cannot take the address of imported 'count'
+//ERR: 4 import error(s)
+
+// An importer reads a module's variable and cannot take its address: the
+// module's functions hand out the pointers they mean to.
+import "modules/slots" {count, label, bump, count_ptr};
+import "modules/slots" as sl;
+
+bump(count_ptr());
+print(count);
+var p <- &count;
+var q <- &bump;
+fn peek(): str { var r <- &label; return *r; }
+var f <- () => { return &count; };

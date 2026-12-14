@@ -173,7 +173,25 @@ fn resolve_type(t, fid: int, skeys: [str], slines: [int], scols: [int], snames: 
             if (len(t.targs) > 0) { report_error(t.line, t.col, "type '" + t.name + "' is not generic"); }
             return bound;
         }
+        if (t.name = "ptr") {
+            if (len(t.targs) != 1) {
+                report_error(t.line, t.col, "type 'ptr' expects 1 type argument but got " + len(t.targs));
+                return {kind: "any"};
+            }
+            var target <- resolve_type(t.targs[0], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+            var pt <- T.mk_ptr(target);
+            if (T.ptr_depth(pt) > T.max_ptr_depth()) {
+                report_error(t.line, t.col, "a pointer type goes through " + T.max_ptr_depth() + " pointers at most");
+                return {kind: "any"};
+            }
+            return pt;
+        }
         return resolve_tname(t.name, t.targs, t.line, t.col, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+    }
+    if (t.kind = "ptr") {
+        var rpt <- T.mk_ptr(resolve_type(t.elem, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label));
+        if (t.tname != "") { rpt <- T.mk_named(rpt, t.tname); }
+        return rpt;
     }
     if (t.kind = "array") {
         var re <- resolve_type(t.elem, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
@@ -199,6 +217,15 @@ fn resolve_type(t, fid: int, skeys: [str], slines: [int], scols: [int], snames: 
         while (j < len(t.members)) {
             var mt <- resolve_type(t.members[j], fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
             push(nm, mt);
+            if (mt.kind = "ptr") {
+                var earlier <- 0;
+                while (earlier < j) {
+                    if (nm[earlier].kind = "ptr" && t.members[j].kind = "unresolved") {
+                        report_error(t.members[j].line, t.members[j].col, "a union holds one pointer type at most, got " + T.type_str(nm[earlier]) + " and " + T.type_str(mt));
+                    }
+                    earlier <- earlier + 1;
+                }
+            }
             j <- j + 1;
         }
         var ru <- T.mk_union(nm);
@@ -325,6 +352,11 @@ fn rt_stmt(s, fid: int, skeys: [str], slines: [int], scols: [int], snames: [str]
         rt_expr(s.value, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
         return 0;
     }
+    if (s.node = "DerefAssign") {
+        rt_expr(s.target, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        rt_expr(s.value, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
+        return 0;
+    }
     rt_expr(s, fid, skeys, slines, scols, snames, memo, rec_paths, rec_types, rec_edges, rec_tbinds, main_types, main_edges, main_tbinds, main_label);
     return 0;
 }
@@ -374,7 +406,8 @@ fn rt_expr(e, fid: int, skeys: [str], slines: [int], scols: [int], snames: [str]
 }
 
 // Bare-identifier rewrites for destructured value imports; reads rewrite
-// to the mangled target, writes to an imported name are rejected.
+// to the mangled target, and a write to an imported name or `&` on one is
+// rejected.
 fn bindr_stmts(stmts, bnames: [str], bmang: [str], scope: [str], label: str, errs): int {
     var i <- 0;
     while (i < len(stmts)) {
@@ -447,6 +480,7 @@ fn bindr_stmt(s, bnames: [str], bmang: [str], scope: [str], label: str, errs): i
     }
     if (s.node = "IndexAssign") { bindr_expr(s.obj, bnames, bmang, scope, label, errs); bindr_expr(s.index, bnames, bmang, scope, label, errs); bindr_expr(s.value, bnames, bmang, scope, label, errs); return 0; }
     if (s.node = "DotAssign") { bindr_expr(s.obj, bnames, bmang, scope, label, errs); bindr_expr(s.value, bnames, bmang, scope, label, errs); return 0; }
+    if (s.node = "DerefAssign") { bindr_expr(s.target, bnames, bmang, scope, label, errs); bindr_expr(s.value, bnames, bmang, scope, label, errs); return 0; }
     bindr_expr(s, bnames, bmang, scope, label, errs);
     return 0;
 }
@@ -463,7 +497,15 @@ fn bindr_expr(e, bnames: [str], bmang: [str], scope: [str], label: str, errs): i
     }
     if (e.node = "DotExpr") { bindr_expr(e.obj, bnames, bmang, scope, label, errs); return 0; }
     if (e.node = "BinOp") { bindr_expr(e.left, bnames, bmang, scope, label, errs); bindr_expr(e.right, bnames, bmang, scope, label, errs); return 0; }
-    if (e.node = "UnaryOp") { bindr_expr(e.operand, bnames, bmang, scope, label, errs); return 0; }
+    if (e.node = "UnaryOp") {
+        if (e.op = "&" && e.operand.node = "Identifier") {
+            if (name_in(bnames, e.operand.name) && !name_in(scope, e.operand.name)) {
+                ie_push_at(errs, label, e.line, e.col, "cannot take the address of imported '" + e.operand.name + "'");
+            }
+        }
+        bindr_expr(e.operand, bnames, bmang, scope, label, errs);
+        return 0;
+    }
     if (e.node = "CallExpr") {
         bindr_expr(e.callee, bnames, bmang, scope, label, errs);
         var j <- 0;
@@ -528,6 +570,7 @@ fn nsref_stmt(s, acc): int {
     if (s.node = "Block") { nsref_stmts(s.stmts, acc); return 0; }
     if (s.node = "IndexAssign") { nsref_expr(s.obj, acc); nsref_expr(s.index, acc); nsref_expr(s.value, acc); return 0; }
     if (s.node = "DotAssign") { nsref_expr(s.obj, acc); nsref_expr(s.value, acc); return 0; }
+    if (s.node = "DerefAssign") { nsref_expr(s.target, acc); nsref_expr(s.value, acc); return 0; }
     nsref_expr(s, acc);
     return 0;
 }

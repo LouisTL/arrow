@@ -136,6 +136,18 @@ fn fn_symbol(name: str): str { return name + ".fn"; }
 fn shim_symbol(name: str): str { return name + ".shim"; }
 fn global_symbol(name: str): str { return name + ".global"; }
 
+// A top-level variable, as the place its loads and stores go to. One whose
+// address the program takes is its own box (boxed): the place is then the
+// last word of the box, and ir_global_kind the first, which says what the
+// value is.
+fn ir_global(name: str, boxed: bool): Val {
+    if (boxed) { return ir_reg(irr.ir_boxed_global_value(global_symbol(name)), T.mk_int()); }
+    return ir_reg("@" + global_symbol(name), T.mk_int());
+}
+fn ir_global_kind(name: str): Val {
+    return ir_reg("@" + global_symbol(name), T.mk_int());
+}
+
 fn ir_function(name: str, symbol: str, params, ret_type) {
     return {
         name: name,

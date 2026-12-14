@@ -1,0 +1,114 @@
+// EXPECT: ok
+//OUT: 21
+//OUT: right left
+//OUT: [2, 3]
+//OUT: [1]
+//OUT: 21
+//OUT: w
+//OUT: 1
+//OUT: [2]
+//OUT: 1
+//OUT: 1
+//OUT: true
+//OUT: 10
+//OUT: left!
+//OUT: [10]
+//OUT: 10
+//OUT: [20, 30]
+//OUT: ["left!", "left"]
+//OUT: 20
+//OUT: none
+//OUT: 31
+//OUT: ["left!", "b"]
+//OUT: a
+
+// Generic functions over pointers. A type parameter is bound where the
+// function is called; inside the function the target of a ptr<T> is read
+// and assigned as the variable holds it.
+
+type Point <- {x: int, y: int};
+
+fn swap<T>(a: ptr<T>, b: ptr<T>) { var t <- *a; *a <- *b; *b <- t; }
+fn fill<T>(p: ptr<T>, v: T) { *p <- v; }
+fn read<T>(p: ptr<T>): T { return *p; }
+fn same<T>(p: ptr<T>): ptr<T> { return p; }
+fn first<T>(ps: [ptr<T>]): ptr<T> { return ps[0]; }
+fn all<T>(ps: [ptr<T>]): [T] {
+    var out: [T] <- [];
+    for (p in ps) { push(out, *p); }
+    return out;
+}
+fn maybe<T>(p: ptr<T>, yes: bool): ptr<T> | none { if (yes) { return p; } return none; }
+fn retarget<T>(pp: ptr<ptr<T>>, to: ptr<T>) { *pp <- to; }
+fn swap_in<T>(xs: [T], i: int, p: ptr<T>) { var t <- xs[i]; xs[i] <- *p; *p <- t; }
+
+var x <- 1;
+var y <- 2;
+swap(&x, &y);
+print("" + x + y);
+
+var s <- "left";
+var t <- "right";
+swap(&s, &t);
+print(s + " " + t);
+
+var xs <- [1];
+var ys <- [2, 3];
+swap(&xs, &ys);
+print(xs);
+print(ys);
+
+var p1: Point <- {x: 1, y: 1};
+var p2: Point <- {x: 2, y: 2};
+swap(&p1, &p2);
+print(p1.x * 10 + p2.x);
+
+var u: int | str <- 1;
+var w: int | str <- "w";
+swap(&u, &w);
+print(u);
+print(w);
+
+var a: any <- 1;
+var b: any <- [2];
+swap(&a, &b);
+print(a);
+print(b);
+
+var px <- &x;
+var py <- &y;
+swap(&px, &py);
+print(*px);
+print(px = &y);
+
+fill(&x, 10);
+fill(&s, read(&t) + "!");
+fill(&xs, [read(&x)]);
+fill(&px, &x);
+print(x);
+print(s);
+print(xs);
+print(*px);
+
+*same(&x) <- 20;
+*first([&y, &x]) <- 30;
+print(all([&x, &y]));
+print(all([&s, &t]));
+
+match (maybe(&x, true)) {
+    p: ptr<int> => { print(*p); }
+    nothing: none => { print("none"); }
+}
+match (maybe(&s, false)) {
+    p: ptr<str> => { print(*p); }
+    nothing: none => { print("none"); }
+}
+
+retarget(&px, &y);
+*px <- 31;
+print(y);
+
+var names <- ["a", "b"];
+swap_in(names, 0, &s);
+print(names);
+print(s);

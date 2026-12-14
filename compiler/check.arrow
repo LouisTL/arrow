@@ -309,6 +309,15 @@ fn typeof_expr(nd): any {
     }
     if (nd.node = "UnaryOp") {
         if (nd.op = "!") { return T.mk_bool(); }
+        // `&x` points to a variable of the type of x; `*p` is a value of
+        // the type that p points to, and an any when p is one or when its
+        // target type is not known.
+        if (nd.op = "&") { return T.mk_ptr(typeof_expr(nd.operand)); }
+        if (nd.op = "*") {
+            var pt <- typeof_expr(nd.operand);
+            if (pt.kind = "ptr" && pt.elem.kind != "") { return pt.elem; }
+            return T.mk_any();
+        }
         // Unary `-` preserves the operand's numeric type (int or float).
         if (nd.op = "-") {
             var ot <- typeof_expr(nd.operand);
@@ -584,6 +593,10 @@ fn infer_body(stmts) {
                 }
             }
         }
+        if (s.node = "DerefAssign") {
+            var through <- typeof_expr(s.target);
+            if (through.kind = "ptr") { adopt_arrow(s.value, through.elem); }
+        }
         if (s.node = "IfStmt") {
             infer_body(s.then_body);
             infer_body(s.else_body);
@@ -780,6 +793,18 @@ fn scope_resolves(name: str, fn_scopes, captured, globals_set: [str], fn_names: 
     return false;
 }
 
+// Whether `name` is a variable here: a local, a captured local or a
+// top-level variable.
+fn scope_is_variable(name: str, fn_scopes, captured, globals_set: [str]): bool {
+    if (scope_stack_has(fn_scopes, name)) { return true; }
+    var ci <- 0;
+    while (ci < len(captured)) {
+        if (scope_stack_has(captured[ci], name)) { return true; }
+        ci <- ci + 1;
+    }
+    return name_in(globals_set, name);
+}
+
 // Resolution check for the LHS of a bare `<-` reassignment. Differs from
 // scope_resolves only by excluding builtins: shadowing a builtin requires
 // `var`, since builtins are intrinsics, not bindings. Everything else —
@@ -854,6 +879,19 @@ fn scope_check_expr(e, fn_scopes, captured, globals_set: [str], fn_names: [str])
         return false;
     }
     if (e.node = "UnaryOp") {
+        if (e.op = "&" && e.operand.node = "Identifier") {
+            // Only a variable has an address: a function or a builtin has
+            // none, even though its name is a value.
+            var target: str <- e.operand.name;
+            if (!scope_is_variable(target, fn_scopes, captured, globals_set)) {
+                if (name_in(fn_names, target)) {
+                    report_scope_error(e.line, e.col, "cannot take the address of function '" + user_name(target) + "'");
+                } else {
+                    report_scope_error(e.operand.line, e.operand.col, "undefined variable '" + user_name(target) + "'");
+                }
+            }
+            return false;
+        }
         scope_check_expr(e.operand, fn_scopes, captured, globals_set, fn_names);
         return false;
     }
@@ -963,6 +1001,11 @@ fn scope_check_stmt(s, fn_scopes, captured, globals_set: [str], fn_names: [str])
     }
     if (s.node = "DotAssign") {
         scope_check_expr(s.obj, fn_scopes, captured, globals_set, fn_names);
+        scope_check_expr(s.value, fn_scopes, captured, globals_set, fn_names);
+        return false;
+    }
+    if (s.node = "DerefAssign") {
+        scope_check_expr(s.target, fn_scopes, captured, globals_set, fn_names);
         scope_check_expr(s.value, fn_scopes, captured, globals_set, fn_names);
         return false;
     }
@@ -1435,6 +1478,41 @@ fn check_stmt(s) {
             }
         }
     }
+    if (s.node = "DerefAssign") {
+        check_expr(s.target);
+        check_expr(s.value);
+        check_no_union(s.target, "as the target of a store through a pointer");
+        var through <- typeof_expr(s.target);
+        if (type_known(through) && through.kind != "union" && through.kind != "ptr") {
+            report_error(s.line, s.col, "target of a store through a pointer expected ptr but got " + T.type_str(through));
+        }
+        // The value must fit the type of the variable pointed to, as an
+        // assignment to that variable would have to. A target of type any
+        // or of unknown type is checked when the program runs.
+        if (through.kind = "ptr") {
+            var want <- through.elem;
+            var stored <- typeof_expr(s.value);
+            if (want.kind = "union") {
+                if (stored.kind = "union") {
+                    if (!T.types_compat(want, stored)) {
+                        report_error(s.line, s.col, "type mismatch: pointer target is " + T.type_str(want) + " but assigned " + T.type_str(stored));
+                    }
+                } else if (stored.kind != "any" && stored.kind != "" && union_member_index(want, stored) = -1) {
+                    report_error(s.line, s.col, T.type_str(stored) + " is not a member of the pointer target type " + T.type_str(want));
+                }
+            } else if (want.kind = "array" && want.elem.kind = "union") {
+                if (s.value.node = "ArrayLit") {
+                    check_array_union_elements(s.line, s.col, want.elem, s.value);
+                } else if (!array_union_src_ok(want.elem, stored, s.value)) {
+                    report_error(s.line, s.col, "type mismatch: pointer target is " + T.type_str(want) + " but assigned " + T.type_str(stored) + " (an array-of-union requires an exactly matching [union] source)");
+                }
+            } else if (want.kind != "any" && want.kind != "") {
+                if (!T.types_compat(want, stored)) {
+                    report_error(s.line, s.col, "type mismatch: pointer target is " + T.type_str(want) + " but assigned " + T.type_str(stored));
+                }
+            }
+        }
+    }
     if (s.node = "DotAssign") {
         check_expr(s.obj);
         check_expr(s.value);
@@ -1691,15 +1769,28 @@ fn check_expr(e) {
             }
         }
         check_operand_types(e, bl_t, br_t);
+        if ((bl_t.kind = "ptr" || br_t.kind = "ptr") && (e.op = "<" || e.op = ">" || e.op = "<=" || e.op = ">=")) {
+            report_error(e.line, e.col, "pointers have no order; only = and != compare them");
+        }
         check_expr(e.left);
         check_expr(e.right);
     }
-    if (e.node = "UnaryOp") {
+    if (e.node = "UnaryOp" && e.op = "&") {
+        // The variable can be of a union type: its address is not a use
+        // of its value.
+        if (T.ptr_depth(typeof_expr(e)) > T.max_ptr_depth()) {
+            report_error(e.line, e.col, "a pointer type goes through " + T.max_ptr_depth() + " pointers at most");
+        }
+    }
+    if (e.node = "UnaryOp" && e.op != "&") {
         check_no_union(e.operand, "in a unary operation");
         if (e.op = "!") { check_bool_operand(e.operand, "operand of '!'", e.line, e.col); }
         var uo_t <- typeof_expr(e.operand);
         if (e.op = "-" && type_known(uo_t) && uo_t.kind != "int" && uo_t.kind != "float" && uo_t.kind != "union") {
             report_error(e.line, e.col, "operand of '-' expected int or float but got " + T.type_str(uo_t));
+        }
+        if (e.op = "*" && type_known(uo_t) && uo_t.kind != "ptr" && uo_t.kind != "union") {
+            report_error(e.line, e.col, "operand of '*' expected ptr but got " + T.type_str(uo_t));
         }
         check_expr(e.operand);
     }

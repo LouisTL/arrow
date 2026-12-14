@@ -1,0 +1,25 @@
+// EXPECT: scope_fail
+//ERR: 16:11: scope error: undefined variable 'missing'
+//ERR: 17:10: scope error: cannot take the address of function 'one'
+//ERR: 18:11: scope error: undefined variable 'Point'
+//ERR: 19:11: scope error: undefined variable 'sl'
+//ERR: 21:15: scope error: undefined variable 'also_missing'
+//ERR: 22:14: scope error: cannot take the address of function 'inner'
+//ERR: 25:26: scope error: undefined variable 'not_here'
+//ERR: 7 scope error(s)
+
+// `&` takes the name of a variable that exists. A function declared with
+// `fn` is not a variable, and neither is a type or a module.
+import "modules/slots" as sl;
+type Point <- {x: int};
+fn one(): int { return 1; }
+var a <- &missing;
+var b <- &one;
+var c <- &Point;
+var d <- &sl;
+fn inner(): int {
+    var e <- &also_missing;
+    var f <- &inner;
+    return 1;
+}
+var g <- () => { return &not_here; };

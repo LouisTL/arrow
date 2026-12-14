@@ -1,0 +1,75 @@
+// EXPECT: ok
+//OUT: 3
+//OUT: s!
+//OUT: x 3
+//OUT: 3
+//OUT: 3
+//OUT: narrow
+//OUT: 5
+//OUT: an int
+//OUT: [2, "b", 3]
+//OUT: ["c", 4]
+//OUT: ["c", 4]
+//OUT: 0
+
+// A pointer type under a name, with and without a type parameter, and
+// pointers to variables of a union type and of an array-of-union type.
+
+type IntRef <- ptr<int>;
+type Ref<T> <- ptr<T>;
+type Slot<T> <- {at: Ref<T>, name: str};
+
+fn bump(p: IntRef) { *p <- *p + 1; }
+fn read<T>(r: Ref<T>): T { return *r; }
+
+var x <- 1;
+var s <- "s";
+var ir: IntRef <- &x;
+var r: Ref<str> <- &s;
+var slot: Slot<int> <- {at: &x, name: "x"};
+bump(ir);
+bump(slot.at);
+*r <- read(r) + "!";
+print(x);
+print(s);
+print(slot.name + " " + *slot.at);
+
+// A named pointer type where a pointer comes out of an any value.
+var holder: [any] <- [];
+push(holder, ir);
+var back: IntRef <- holder[0];
+var maybe: Ref<int> | none <- holder[0];
+print(*back);
+print(match (maybe) { p: Ref<int> => *p, nothing: none => 0 });
+
+// A union value goes through a pointer into a variable whose union has
+// its members.
+var wide: int | str | bool <- true;
+var narrow: int | str <- "narrow";
+var wp <- &wide;
+*wp <- narrow;
+print(wide);
+*wp <- 5;
+var same: int | str | bool <- wide;
+*wp <- false;
+*wp <- same;
+print(wide);
+match (*wp) {
+    n: int => { print("an int"); }
+    t: str => { print("a str"); }
+    b: bool => { print("a bool"); }
+}
+
+// An array of a union type: a literal, another such array, the empty
+// array.
+var mixed: [int | str] <- [1, "a"];
+var mp <- &mixed;
+*mp <- [2, "b", 3];
+print(mixed);
+var other: [int | str] <- ["c"];
+*mp <- other;
+push(*mp, 4);
+print(mixed);
+print(other);
+*mp <- [];
+print(len(mixed));

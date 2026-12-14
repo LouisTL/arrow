@@ -1,0 +1,13 @@
+// EXPECT: runtime_fail
+//OUT: 1
+//ERR: Error: Undefined variable 'late'
+
+// A function that runs before the declaration of a top-level variable
+// has run finds no variable to point to.
+var early <- 1;
+fn early_ptr(): ptr<int> { return &early; }
+fn late_ptr(): ptr<int> { return &late; }
+print(*early_ptr());
+var p <- late_ptr();
+print("unreachable");
+var late <- 2;

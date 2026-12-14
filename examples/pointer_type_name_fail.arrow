@@ -1,0 +1,17 @@
+// EXPECT: check_fail
+//ERR: 13:8: type 'ptr' expects 1 type argument but got 0
+//ERR: 14:8: type 'ptr' expects 1 type argument but got 2
+//ERR: 15:9: type 'ptr' expects 1 type argument but got 0
+//ERR: 16:12: type 'ptr' expects 1 type argument but got 0
+//ERR: 17:9: type 'ptr' expects 1 type argument but got 0
+//ERR: 17:15: type 'ptr' expects 1 type argument but got 2
+//ERR: 6 type error(s)
+
+// `ptr` takes one type argument. Both hosts say so before the program
+// runs.
+var x <- 1;
+var a: ptr <- &x;
+var b: ptr<int, str> <- &x;
+var c: [ptr] <- [];
+var d: ptr<ptr> <- &a;
+fn f(p: ptr): ptr<int, int> { return p; }

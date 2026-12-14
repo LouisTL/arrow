@@ -23,7 +23,7 @@ import "compiler/runtime" {
     llvm_emit_preamble, llvm_emit_globals, llvm_emit_runtime, llvm_emit_main_wrapper
 };
 import "compiler/parser" {parse_errors, parse_file};
-import "compiler/ast" {name_in, find_rec, tlist_find};
+import "compiler/ast" {name_in, find_rec, tlist_find, collect_addressed};
 import "compiler/diag" {type_errors, src_filename, report_error, scope_errors, print_type_errors};
 import "compiler/imports" {
     dirname, import_errors, validate_module, module_canon, file_spaces, emit_post_order,
@@ -34,7 +34,10 @@ import "compiler/resolve" {
     bindr_stmts, nsref_stmts
 };
 import "compiler/scoping" {scope_rename_program};
-import "compiler/tables" {global_vars, add_fn, scan_fns, scan_fn_param_returns, scan_globals};
+import "compiler/tables" {
+    global_vars, addressed_globals, note_addressed_globals, add_fn, scan_fns,
+    scan_fn_param_returns, scan_globals
+};
 import "compiler/check" {scope_check_program, prepass_ret_infer, prepass_global_types};
 import "compiler/ir" {ir_module, ir_mod_add_function, ir_render_module_to_lines};
 import "compiler/emit" {emit_function_via_ir};
@@ -114,10 +117,11 @@ fn backend_emit_preamble(b) {
 }
 
 // Emit declarations for the program's global variables. The list of names
-// comes from scan_globals; each backend chooses how to lay them out.
-fn backend_emit_globals(b, global_names: [str]) {
+// comes from scan_globals; each backend chooses how to lay them out. A
+// pointer can point to the ones in `addressed`.
+fn backend_emit_globals(b, global_names: [str], addressed: [str]) {
     if (b.kind = "llvm") {
-        llvm_emit_globals(global_names);
+        llvm_emit_globals(global_names, addressed);
     }
 }
 
@@ -194,7 +198,8 @@ fn compile_via_ir(stmts, srcs: [str], backend) {
 
     prepass_global_types(stmts);
 
-    backend_emit_globals(backend, global_vars);
+    note_addressed_globals(collect_addressed(stmts));
+    backend_emit_globals(backend, global_vars, addressed_globals);
 
     // Build an Arrow IR module and translate every user FnDecl into it.
     var m <- ir_module();

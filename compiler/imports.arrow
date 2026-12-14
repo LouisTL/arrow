@@ -178,6 +178,11 @@ fn mod_rewrite_stmt(s, top_names: [str], scope: [str], mod_name: str): int {
         mod_rewrite_expr(s.value, top_names, scope, mod_name);
         return 0;
     }
+    if (s.node = "DerefAssign") {
+        mod_rewrite_expr(s.target, top_names, scope, mod_name);
+        mod_rewrite_expr(s.value, top_names, scope, mod_name);
+        return 0;
+    }
     // Bare expression as statement (CallExpr, BinOp, etc.)
     mod_rewrite_expr(s, top_names, scope, mod_name);
     return 0;
@@ -401,6 +406,11 @@ fn main_rewrite_stmt(s, spaces) {
     }
     if (s.node = "DotAssign") {
         s.obj <- main_rewrite_value(s.obj, spaces);
+        s.value <- main_rewrite_value(s.value, spaces);
+        return s;
+    }
+    if (s.node = "DerefAssign") {
+        s.target <- main_rewrite_value(s.target, spaces);
         s.value <- main_rewrite_value(s.value, spaces);
         return s;
     }

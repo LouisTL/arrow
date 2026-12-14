@@ -1,0 +1,21 @@
+// EXPECT: runtime_fail
+//OUT: 1
+//OUT: none
+//ERR: Error: ptr fits no member of the union
+
+// A value of unknown type goes where a union with a pointer type is
+// expected when it is none of the other members and a pointer of that
+// kind.
+fn id(v) { return v; }
+fn show(m: ptr<int> | none) {
+    match (m) {
+        p: ptr<int> => { print(*p); }
+        nothing: none => { print("none"); }
+    }
+}
+var i <- 1;
+var s <- "s";
+show(id(&i));
+show(id(none));
+show(id(&s));
+print("unreachable");

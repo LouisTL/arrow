@@ -1,0 +1,15 @@
+// EXPECT: runtime_fail
+//OUT: 3
+//ERR: Error: expected ptr<int> in any, got ptr<str>
+
+// An arrow fn checks a pointer argument like any argument when the call
+// does not know its type.
+var steps: [any] <- [];
+push(steps, (p: ptr<int>) => { *p <- *p + 1; });
+push(steps, (p: ptr<int>) => { *p <- *p + 1; });
+var i <- 1;
+var s <- "s";
+for (step in steps) { step(&i); }
+print(i);
+steps[0](&s);
+print("unreachable");

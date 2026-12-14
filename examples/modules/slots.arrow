@@ -1,0 +1,18 @@
+// Fixture for the import tests: a module that hands out pointers to its
+// own variables.
+type Slot <- {at: ptr<int>, name: str};
+
+var count <- 0;
+var label <- "start";
+
+fn count_ptr(): ptr<int> { return &count; }
+fn label_ptr(): ptr<str> { return &label; }
+fn slot(name: str): Slot { return {at: &count, name: name}; }
+fn bump(p: ptr<int>) { *p <- *p + 1; }
+fn swap<T>(a: ptr<T>, b: ptr<T>) { var t <- *a; *a <- *b; *b <- t; }
+fn local_count(): int {
+    var count <- 5;
+    var p <- &count;
+    *p <- *p + 1;
+    return count;
+}

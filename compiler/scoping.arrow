@@ -123,6 +123,7 @@ fn sr_stmt(s, scopes, counts: [{name: str, n: int}]) {
     }
     if (s.node = "IndexAssign") { sr_expr(s.obj, scopes, counts); sr_expr(s.index, scopes, counts); sr_expr(s.value, scopes, counts); return 0; }
     if (s.node = "DotAssign") { sr_expr(s.obj, scopes, counts); sr_expr(s.value, scopes, counts); return 0; }
+    if (s.node = "DerefAssign") { sr_expr(s.target, scopes, counts); sr_expr(s.value, scopes, counts); return 0; }
     if (s.node = "PrintStmt") { sr_expr(s.expr, scopes, counts); return 0; }
     if (s.node = "ReturnStmt") {
         if (s.expr != false) { sr_expr(s.expr, scopes, counts); }

@@ -1,0 +1,52 @@
+// EXPECT: ok
+//OUT: 2
+//OUT: renamed
+//OUT: 12
+//OUT: true
+//OUT: 6
+//OUT: 12
+//OUT: 101
+//OUT: 12
+//OUT: false
+//OUT: 12
+//OUT: 101
+//OUT: ba
+
+// A module's functions take the address of the module's own variables;
+// the importer reads and assigns them through the pointers. A local of
+// the module and a variable of the importer with the same name are
+// their own variables.
+import "modules/slots" as sl;
+import "modules/slots" {Slot, swap};
+
+var p <- sl.count_ptr();
+sl.bump(p);
+sl.bump(sl.count_ptr());
+print(sl.count);
+
+*sl.label_ptr() <- "renamed";
+print(sl.label);
+
+var s: Slot <- sl.slot("first");
+*s.at <- *s.at + 10;
+print(sl.count);
+var named: sl.Slot <- sl.slot("second");
+print(named.at = p);
+
+print(sl.local_count());
+print(sl.count);
+
+var count <- 100;
+var mine <- &count;
+sl.bump(mine);
+print(count);
+print(sl.count);
+print(mine = p);
+
+swap(mine, p);
+print(count);
+print(sl.count);
+var a <- "a";
+var b <- "b";
+sl.swap(&a, &b);
+print(a + b);

@@ -1,0 +1,216 @@
+// EXPECT: ok
+//OUT: to an int: 4
+//OUT: to a str: four
+//OUT: to a pointer to an int: 4
+//OUT: to a variable of a union type
+//OUT: to something else
+//OUT: to something else
+//OUT: an int
+//OUT: 5
+//OUT: four!
+//OUT: [5]
+//OUT: {x: 9, y: 2}
+//OUT: now a str
+//OUT: [1]
+//OUT: 5
+//OUT: 10
+//OUT: true
+//OUT: true
+//OUT: false
+//OUT: held is <ptr>
+//OUT: 11
+//OUT: s0
+//OUT: 7
+//OUT: any
+//OUT: s
+//OUT: open
+//OUT: 3
+//OUT: other int
+//OUT: union other
+//OUT: other other
+//OUT: union pointer pointer
+//OUT: int
+//OUT: other
+//OUT: int other
+//OUT: 42
+//OUT: <ptr>
+//OUT: missing
+//OUT: none
+//OUT: 5
+//OUT: 3
+//OUT: 33
+//OUT: 23
+//OUT: true
+//OUT: 23
+
+// A pointer in an any value, in an array of any, in a union. A pointer
+// knows the kind of the variable it points to: ptr<int>, ptr<str>,
+// ptr<ptr<int>>, ptr<union> for a variable of a union type, ptr<any> for
+// a variable of type any. Where a pointer type is written, a pointer of
+// that kind is expected; a pointer type whose target is written `any`
+// takes every pointer.
+
+type Point <- {x: int, y: int};
+
+// Code that does not know the type of the variable reads and assigns it
+// as an any value.
+fn get(a) { return *a; }
+fn set(a, v) { *a <- v; }
+fn describe(v): str {
+    return match (v) {
+        p: ptr<int> => "to an int: " + *p,
+        p: ptr<str> => "to a str: " + *p,
+        p: ptr<ptr<int>> => "to a pointer to an int: " + **p,
+        p: ptr<int | str> => "to a variable of a union type",
+        p: ptr<any> => "to something else",
+        n: int => "an int"
+    };
+}
+
+var i <- 4;
+var s <- "four";
+var xs <- [1, 2];
+var pt: Point <- {x: 1, y: 2};
+var u: int | str <- 1;
+var a: any <- 2.5;
+var ip <- &i;
+
+print(describe(&i));
+print(describe(&s));
+print(describe(&ip));
+print(describe(&u));
+print(describe(&a));
+print(describe(&xs));
+print(describe(i));
+
+set(&i, get(&i) + 1);
+set(&s, get(&s) + "!");
+set(&xs, [get(&i)]);
+set(&pt, {x: 9, y: get(&pt).y});
+set(&u, "now a str");
+set(&a, [1]);
+set(&ip, &i);
+print(i);
+print(s);
+print(xs);
+print(pt);
+print(u);
+print(a);
+
+// An any value that holds a pointer.
+var held: any <- &i;
+print(*held);
+*held <- *held * 2;
+print(i);
+print(held = &i);
+print(held != &s);
+print(held = 10);
+print("held is " + held);
+
+// The way back to a pointer type.
+var back: ptr<int> <- held;
+*back <- *back + 1;
+print(i);
+var slots: [any] <- [];
+push(slots, &s);
+push(slots, &ip);
+push(slots, &u);
+push(slots, &a);
+var sp: ptr<str> <- slots[0];
+var ipp: ptr<ptr<int>> <- slots[1];
+var up: ptr<int | str> <- slots[2];
+var ap: ptr<any> <- slots[3];
+*sp <- "s";
+**ipp <- 0;
+*up <- 7;
+*ap <- "any";
+print(s + i);
+print(u);
+print(a);
+
+// A pointer type whose target is written `any`: a read gives an any
+// value, and a store is checked against the variable.
+var open: ptr<any> <- slots[0];
+print(*open);
+*open <- "open";
+print(s);
+var open2: ptr<ptr<any>> <- slots[1];
+**open2 <- 3;
+print(i);
+
+// What a pointer to each of these variables is: a parameter without a
+// type is an any variable; a variable declared from a read through a
+// pointer has the type of what the pointer points to; a variable that
+// holds a pointer to itself; a loop variable and a field that a pattern
+// binds have the type of the element and of the field.
+type Pair <- {first: int, second: str};
+fn tell(v): str {
+    return match (v) {
+        p: ptr<int> => "int",
+        p: ptr<int | str> => "union",
+        p: ptr<ptr<any>> => "pointer",
+        p: ptr<any> => "other",
+        n: int => "no pointer"
+    };
+}
+fn of_param(x) { return &x; }
+fn of_typed(x: int) { return &x; }
+fn fields(pair: Pair | none): str {
+    match (pair) {
+        Pair => { return tell(&first) + " " + tell(&second); }
+        nothing: none => { return ""; }
+    }
+    return "";
+}
+var read_union <- *up;
+var read_any <- *ap;
+var cells: [any] <- [];
+push(cells, 0);
+var itself <- cells[0];
+itself <- &itself;
+var grouped: ptr<(int | str)> <- up;
+print(tell(of_param(1)) + " " + tell(of_typed(1)));
+print(tell(&read_union) + " " + tell(&read_any));
+print(tell(&itself) + " " + tell(itself));
+print(tell(grouped) + " " + tell(&grouped) + " " + tell(&up));
+for (each in [1]) { print(tell(&each)); }
+for (each in ["a"]) { print(tell(&each)); }
+print(fields({first: 1, second: "b"}));
+
+// "Maybe a pointer" is a union with none.
+fn find(values: [int], want: int): ptr<int> | none {
+    for (v in values) {
+        if (v = want) { return &v; }
+    }
+    return none;
+}
+var hit <- find([1, 2, 3], 2);
+match (hit) {
+    p: ptr<int> => { *p <- *p + 40; print(*p); }
+    nothing: none => { print("no"); }
+}
+print(hit);
+hit <- find([1, 2, 3], 9);
+print(match (hit) { p: ptr<int> => "found", nothing: none => "missing" });
+print(hit);
+var wide: ptr<int> | none | str <- find([5], 5);
+print(match (wide) { p: ptr<int> => *p, nothing: none => 0, t: str => len(t) });
+var from_any: ptr<int> | none <- held;
+print(match (from_any) { p: ptr<int> => *p, nothing: none => 0 });
+
+// A struct field and an array element of a pointer type.
+type Slot <- {at: ptr<int>, name: str};
+var j <- 1;
+var slot: Slot <- {at: &i, name: "slot"};
+*slot.at <- 11;
+slot.at <- &j;
+*slot.at <- 22;
+print(i + j);
+var ptrs <- [&i, &j];
+ptrs[0] <- &j;
+*ptrs[0] <- *ptrs[1] + 1;
+print(j);
+var last <- pop(ptrs);
+print(last = &j);
+var loose: any <- slot;
+print(*loose.at);

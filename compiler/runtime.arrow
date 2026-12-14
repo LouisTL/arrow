@@ -5,6 +5,7 @@
 
 import "out" {is_win, is_mac, emit};
 import "ir" {fn_symbol, global_symbol};
+import "ir_render" as irr;
 
 // ── Struct support ──────────────────────
 
@@ -185,7 +186,8 @@ fn emit_string_helpers() {
     // member]; an any value or a union value is its address. Its first
     // word is two halves: the tag, then the count, with the same values
     // as a string's. A cell holds the string, the array or the struct
-    // inside it. A freed cell waits in the list of its size for the next
+    // inside it, and the box of the variable that a pointer inside it
+    // points to. A freed cell waits in the list of its size for the next
     // one that is built; while ARROW_CHECK_FREED is set it is kept
     // instead, with the tag 10 that no reader accepts.
     emit("@arrow_cells2 = global ptr null");
@@ -220,6 +222,13 @@ fn emit_string_helpers() {
     emit("built:");
     emit("  %ci = ptrtoint ptr %cell to i64");
     emit("  ret i64 %ci");
+    emit("}");
+    // A cell that holds a pointer holds the box that the pointer points to.
+    emit("define i64 @arrow_cell_ptr(i64 %box) {");
+    emit("entry:");
+    emit("  %cell = call i64 @arrow_cell2(i64 11, i64 %box)");
+    emit("  call i64 @arrow_obj_retain(i64 %box)");
+    emit("  ret i64 %cell");
     emit("}");
     emit("");
     emit("define i64 @arrow_cell3(i64 %tag, i64 %pay, i64 %member) noinline {");
@@ -334,7 +343,11 @@ fn emit_string_helpers() {
     emit("  switch i32 %tag, label %empty [ i32 3, label %drop_str");
     emit("    i32 4, label %drop_array");
     emit("    i32 5, label %drop_struct");
-    emit("    i32 6, label %drop_fn ]");
+    emit("    i32 6, label %drop_fn");
+    emit("    i32 11, label %drop_ptr ]");
+    emit("drop_ptr:");
+    emit("  call i64 @arrow_box_release(i64 %pay)");
+    emit("  br label %empty");
     emit("drop_fn:");
     emit("  call i64 @arrow_fn_release(i64 %pay)");
     emit("  br label %empty");
@@ -581,15 +594,23 @@ fn emit_string_helpers() {
     // function, then the n variables it captures. Its count is in the
     // word before it, as an array's is, and it waits in a list like one
     // when the count reaches 0. Its function receives the address of
-    // box0. A captured variable lives in a box [value] with its count in
-    // the word before it and, before that, what the value is: 0 nothing
-    // counted, 1 a str, 2 a cell, 3 an array, 4 a struct, 5 an arrow fn
-    // value. A box holds its value and an arrow fn value holds its boxes.
-    // A freed box waits in @arrow_boxes for the next one, and a freed
-    // arrow fn value of fewer than 8 boxes in the list of its number of
-    // boxes; while ARROW_CHECK_FREED is set both are kept instead, and a
-    // call through a freed arrow fn value stops the program.
+    // box0. A captured variable, and one whose address is taken, lives in
+    // a box [value] with its count in the word before it and, before
+    // that, what the value is: the tag such a value has in a cell (3 a
+    // str, 4 an array, 5 a struct, 6 an arrow fn value; nothing is counted
+    // for the others), 12 and 13 a cell (a value of a union type, an any
+    // value), and for a pointer 11 and, sixteen times, what the pointer's
+    // target holds. A box holds its value; an arrow fn
+    // value holds its boxes and a pointer holds the box it points to. A
+    // box whose count reaches 0 waits in @arrow_dead_boxes until
+    // arrow_drain lets go of its value: boxes that lead to each other
+    // through pointers nest no call. A freed box waits in @arrow_boxes
+    // for the next one, and a freed arrow fn value of fewer than 8 boxes
+    // in the list of its number of boxes; while ARROW_CHECK_FREED is set
+    // both are kept instead, and a call through a freed arrow fn value
+    // stops the program.
     emit("@arrow_boxes = global ptr null");
+    emit("@arrow_dead_boxes = global ptr null");
     emit("@arrow_fn_blocks = global [8 x ptr] zeroinitializer");
     emit("define i64 @arrow_freed_call() {");
     emit("entry:");
@@ -710,41 +731,10 @@ fn emit_string_helpers() {
     emit("  %last = icmp eq i64 %less, 0");
     emit("  br i1 %last, label %gone, label %done");
     emit("gone:");
-    emit("  %kp = getelementptr i64, ptr %p, i64 -2");
-    emit("  %kind = load i64, ptr %kp");
-    emit("  %value = load i64, ptr %p");
-    emit("  switch i64 %kind, label %empty [ i64 1, label %drop_str");
-    emit("    i64 2, label %drop_cell");
-    emit("    i64 3, label %drop_array");
-    emit("    i64 4, label %drop_struct");
-    emit("    i64 5, label %drop_fn ]");
-    emit("drop_str:");
-    emit("  call i64 @arrow_str_release(i64 %value)");
-    emit("  br label %empty");
-    emit("drop_cell:");
-    emit("  call i64 @arrow_cell_release(i64 %value)");
-    emit("  br label %empty");
-    emit("drop_array:");
-    emit("  call i64 @arrow_array_release(i64 %value)");
-    emit("  br label %empty");
-    emit("drop_struct:");
-    emit("  call i64 @arrow_struct_release(i64 %value)");
-    emit("  br label %empty");
-    emit("drop_fn:");
-    emit("  call i64 @arrow_fn_release(i64 %value)");
-    emit("  br label %empty");
-    emit("empty:");
-    emit("  %check = load i64, ptr @arrow_check_freed");
-    emit("  %keep = icmp ne i64 %check, 0");
-    emit("  br i1 %keep, label %mark, label %free");
-    emit("mark:");
-    emit("  store i64 -2, ptr %word");
-    emit("  store i64 0, ptr %p");
-    emit("  br label %done");
-    emit("free:");
-    emit("  %boxes = load ptr, ptr @arrow_boxes");
-    emit("  store ptr %boxes, ptr %p");
-    emit("  store ptr %kp, ptr @arrow_boxes");
+    emit("  %dead = load ptr, ptr @arrow_dead_boxes");
+    emit("  store ptr %dead, ptr %word");
+    emit("  store ptr %p, ptr @arrow_dead_boxes");
+    emit("  call void @arrow_drain()");
     emit("  br label %done");
     emit("done:");
     emit("  ret i64 0");
@@ -842,7 +832,7 @@ fn emit_string_helpers() {
     emit("fns:");
     emit("  %f = load ptr, ptr @arrow_dead_fns");
     emit("  %no_fn = icmp eq ptr %f, null");
-    emit("  br i1 %no_fn, label %finish, label %closure");
+    emit("  br i1 %no_fn, label %boxes, label %closure");
     emit("closure:");
     emit("  %fword = getelementptr i64, ptr %f, i64 -1");
     emit("  %fnext = load ptr, ptr %fword");
@@ -880,6 +870,54 @@ fn emit_string_helpers() {
     emit("  br label %next");
     emit("fbig:");
     emit("  call void @free(ptr %fword)");
+    emit("  br label %next");
+    emit("boxes:");
+    emit("  %b = load ptr, ptr @arrow_dead_boxes");
+    emit("  %no_box = icmp eq ptr %b, null");
+    emit("  br i1 %no_box, label %finish, label %box");
+    emit("box:");
+    emit("  %bword = getelementptr i64, ptr %b, i64 -1");
+    emit("  %bnext = load ptr, ptr %bword");
+    emit("  store ptr %bnext, ptr @arrow_dead_boxes");
+    emit("  %bkp = getelementptr i64, ptr %b, i64 -2");
+    emit("  %bkind = load i64, ptr %bkp");
+    emit("  %bvalue = load i64, ptr %b");
+    emit("  %bdigit = and i64 %bkind, 15");
+    emit("  switch i64 %bdigit, label %bend [ i64 3, label %bstr");
+    emit("    i64 4, label %barray");
+    emit("    i64 5, label %bstruct");
+    emit("    i64 6, label %bfn");
+    emit("    i64 11, label %bptr");
+    emit("    i64 12, label %bcell");
+    emit("    i64 13, label %bcell ]");
+    emit("bstr:");
+    emit("  call i64 @arrow_str_release(i64 %bvalue)");
+    emit("  br label %bend");
+    emit("barray:");
+    emit("  call i64 @arrow_array_release(i64 %bvalue)");
+    emit("  br label %bend");
+    emit("bstruct:");
+    emit("  call i64 @arrow_struct_release(i64 %bvalue)");
+    emit("  br label %bend");
+    emit("bfn:");
+    emit("  call i64 @arrow_fn_release(i64 %bvalue)");
+    emit("  br label %bend");
+    emit("bptr:");
+    emit("  call i64 @arrow_box_release(i64 %bvalue)");
+    emit("  br label %bend");
+    emit("bcell:");
+    emit("  call i64 @arrow_cell_release(i64 %bvalue)");
+    emit("  br label %bend");
+    emit("bend:");
+    emit("  br i1 %keep, label %bmark, label %bfree");
+    emit("bmark:");
+    emit("  store i64 -2, ptr %bword");
+    emit("  store i64 0, ptr %b");
+    emit("  br label %next");
+    emit("bfree:");
+    emit("  %bhead = load ptr, ptr @arrow_boxes");
+    emit("  store ptr %bhead, ptr %b");
+    emit("  store ptr %bkp, ptr @arrow_boxes");
     emit("  br label %next");
     emit("finish:");
     emit("  store i64 0, ptr @arrow_draining");
@@ -1343,7 +1381,8 @@ fn emit_trap_helpers() {
     emit("@.rt.kopq = private constant [7 x i8] c\"opaque\\00\"");
     emit("@.rt.knone = private constant [5 x i8] c\"none\\00\"");
     emit("@.rt.kfreed = private constant [14 x i8] c\"a freed value\\00\"");
-    emit("@.rt.knames = private constant [11 x ptr] [ptr @.rt.kint, ptr @.rt.kfloat, ptr @.rt.kbool, ptr @.rt.kstr, ptr @.rt.karr, ptr @.rt.kstruct, ptr @.rt.kfn, ptr @.rt.kopq, ptr @.rt.kopq, ptr @.rt.knone, ptr @.rt.kfreed]");
+    emit("@.rt.kptr = private constant [4 x i8] c\"ptr\\00\"");
+    emit("@.rt.knames = private constant [12 x ptr] [ptr @.rt.kint, ptr @.rt.kfloat, ptr @.rt.kbool, ptr @.rt.kstr, ptr @.rt.karr, ptr @.rt.kstruct, ptr @.rt.kfn, ptr @.rt.kopq, ptr @.rt.kopq, ptr @.rt.knone, ptr @.rt.kfreed, ptr @.rt.kptr]");
     emit("define i64 @arrow_any_unwrap(i64 %cell.i, i64 %want) {");
     emit("entry:");
     emit("  %p = inttoptr i64 %cell.i to ptr");
@@ -1389,7 +1428,8 @@ fn emit_trap_helpers() {
     emit("  switch i32 %tag, label %done [ i32 3, label %pin_str");
     emit("    i32 4, label %pin_object");
     emit("    i32 5, label %pin_object");
-    emit("    i32 6, label %pin_object ]");
+    emit("    i32 6, label %pin_object");
+    emit("    i32 11, label %pin_object ]");
     emit("pin_str:");
     emit("  call i64 @arrow_str_pin(i64 %pay)");
     emit("  br label %done");
@@ -1414,6 +1454,7 @@ fn emit_dyn_helpers() {
     emit("@.dyn.arr = private constant [8 x i8] c\"<array>\\00\"");
     emit("@.dyn.struct = private constant [9 x i8] c\"<struct>\\00\"");
     emit("@.dyn.fnv = private constant [5 x i8] c\"<fn>\\00\"");
+    emit("@.dyn.ptr = private constant [6 x i8] c\"<ptr>\\00\"");
     emit("@.dyn.none = private constant [5 x i8] c\"none\\00\"");
     emit("@.ps_lb = private constant [2 x i8] c\"{\\00\"");
     emit("@.ps_rb = private constant [2 x i8] c\"}\\00\"");
@@ -1434,7 +1475,8 @@ fn emit_dyn_helpers() {
     emit("    i64 4, label %ta");
     emit("    i64 5, label %tt");
     emit("    i64 6, label %tn");
-    emit("    i64 9, label %tnone ]");
+    emit("    i64 9, label %tnone");
+    emit("    i64 11, label %tp ]");
     emit("ti:");
     emit("  call i32 (ptr, ...) @printf(ptr @fmt_int, i64 %pay)");
     emit("  call i32 @fflush(ptr null)");
@@ -1468,6 +1510,10 @@ fn emit_dyn_helpers() {
     emit("  call i32 @puts(ptr @.dyn.none)");
     emit("  call i32 @fflush(ptr null)");
     emit("  ret void");
+    emit("tp:");
+    emit("  call i32 @puts(ptr @.dyn.ptr)");
+    emit("  call i32 @fflush(ptr null)");
+    emit("  ret void");
     emit("opq:");
     emit("  call void @arrow_print_any(i64 %pay)");
     emit("  ret void");
@@ -1487,7 +1533,8 @@ fn emit_dyn_helpers() {
     emit("    i64 4, label %ta");
     emit("    i64 5, label %tt");
     emit("    i64 6, label %tn");
-    emit("    i64 9, label %tnone ]");
+    emit("    i64 9, label %tnone");
+    emit("    i64 11, label %tp ]");
     emit("ti:");
     emit("  call void @arrow_format_int(i64 %pay)");
     emit("  ret void");
@@ -1511,6 +1558,9 @@ fn emit_dyn_helpers() {
     emit("  ret void");
     emit("tnone:");
     emit("  call i32 (ptr, ...) @printf(ptr @.dyn.none)");
+    emit("  ret void");
+    emit("tp:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.dyn.ptr)");
     emit("  ret void");
     emit("opq:");
     emit("  call void @arrow_format_any(i64 %pay)");
@@ -1836,6 +1886,7 @@ fn emit_dyn_helpers() {
     emit("  ret i32 %ir");
     emit("}");
     emit("");
+    emit("@.rt.ptrorder = private constant [59 x i8] c\"Error: pointers have no order; only = and != compare them\\0A\\00\"");
     emit("define i64 @arrow_dyn_same_kind(i64 %t1, i64 %t2) {");
     emit("entry:");
     emit("  %same = icmp eq i64 %t1, %t2");
@@ -1853,6 +1904,13 @@ fn emit_dyn_helpers() {
     emit("  call void @exit(i32 1)");
     emit("  unreachable");
     emit("done:");
+    emit("  %is_ptr = icmp eq i64 %t1, 11");
+    emit("  br i1 %is_ptr, label %no_order, label %ordered");
+    emit("no_order:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.ptrorder)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("ordered:");
     emit("  ret i64 0");
     emit("}");
     emit("");
@@ -1899,7 +1957,8 @@ fn emit_dyn_helpers() {
     emit("    i64 4, label %ta");
     emit("    i64 5, label %tt");
     emit("    i64 6, label %tn");
-    emit("    i64 9, label %tnone ]");
+    emit("    i64 9, label %tnone");
+    emit("    i64 11, label %tp ]");
     emit("ti:");
     emit("  %is = call ptr @arrow_itoa(i64 %pay)");
     emit("  %ii = ptrtoint ptr %is to i64");
@@ -1936,6 +1995,10 @@ fn emit_dyn_helpers() {
     emit("  %nni.c = call ptr @arrow_str_copy(ptr @.dyn.none)");
     emit("  %nni = ptrtoint ptr %nni.c to i64");
     emit("  ret i64 %nni");
+    emit("tp:");
+    emit("  %pi.c = call ptr @arrow_str_copy(ptr @.dyn.ptr)");
+    emit("  %pi = ptrtoint ptr %pi.c to i64");
+    emit("  ret i64 %pi");
     emit("opq:");
     emit("  %op = call ptr @arrow_to_str(i64 %pay)");
     emit("  %oc = call ptr @arrow_str_copy(ptr %op)");
@@ -2530,6 +2593,237 @@ fn emit_input_helper() {
 
 // ── LLVM backend: target-specific implementations ────────
 
+// ── Emit pointer helpers ────────────────
+//
+// A pointer is the address of a box [what it holds, count, value] (see
+// @arrow_boxes); the address is that of the value. What a box holds is a
+// number in base 16: the tag such a value has in a cell; for a cell, 12
+// when the variable is of a union type and 13 when it is of type any; and
+// for a pointer 11 followed by what the pointer's target holds. A pointer
+// type asks the same of the box it points to, with 15 where its target is
+// written `any`: every box fits there. A top-level variable is its own
+// box, and says 14 until its declaration has run.
+fn emit_pointer_helpers() {
+    emit("@.rt.kany = private constant [4 x i8] c\"any\\00\"");
+    emit("@.rt.kunion = private constant [6 x i8] c\"union\\00\"");
+    emit("@.rt.bnames = private constant [16 x ptr] [ptr @.rt.kint, ptr @.rt.kfloat, ptr @.rt.kbool, ptr @.rt.kstr, ptr @.rt.karr, ptr @.rt.kstruct, ptr @.rt.kfn, ptr @.rt.kopq, ptr @.rt.kopq, ptr @.rt.knone, ptr @.rt.kopq, ptr @.rt.kptr, ptr @.rt.kunion, ptr @.rt.kany, ptr @.rt.kopq, ptr @.rt.kany]");
+    emit("@.rt.kopen = private constant [5 x i8] c\"ptr<\\00\"");
+    emit("@.rt.kclose = private constant [2 x i8] c\">\\00\"");
+    emit("@.rt.kexp = private constant [17 x i8] c\"Error: expected \\00\"");
+    emit("@.rt.kgot = private constant [14 x i8] c\" in any, got \\00\"");
+    emit("@.rt.knl = private constant [2 x i8] c\"\\0A\\00\"");
+    emit("@.rt.undeclared = private constant [32 x i8] c\"Error: Undefined variable '%s'\\0A\\00\"");
+    // The address of a top-level variable, which is its own box: the
+    // program stops when the variable's declaration has not run yet.
+    emit("define i64 @arrow_global_address(i64 %box, ptr %name) {");
+    emit("entry:");
+    emit("  %bp = inttoptr i64 %box to ptr");
+    emit("  %kp = getelementptr i64, ptr %bp, i64 -2");
+    emit("  %kind = load i64, ptr %kp");
+    emit("  %early = icmp eq i64 %kind, 14");
+    emit("  br i1 %early, label %stop, label %done");
+    emit("stop:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.undeclared, ptr %name)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("done:");
+    emit("  ret i64 %box");
+    emit("}");
+    // The text of what a box holds: "int", "ptr<ptr<str>>", "any".
+    emit("define void @arrow_kind_print(i64 %k) {");
+    emit("entry:");
+    emit("  %digit = and i64 %k, 15");
+    emit("  %is_ptr = icmp eq i64 %digit, 11");
+    emit("  br i1 %is_ptr, label %pointer, label %base");
+    emit("pointer:");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.kopen)");
+    emit("  %rest = lshr i64 %k, 4");
+    emit("  call void @arrow_kind_print(i64 %rest)");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.kclose)");
+    emit("  ret void");
+    emit("base:");
+    emit("  %np = getelementptr ptr, ptr @.rt.bnames, i64 %digit");
+    emit("  %name = load ptr, ptr %np");
+    emit("  call i32 (ptr, ...) @printf(ptr @.fmt.s_, ptr %name)");
+    emit("  ret void");
+    emit("}");
+    // Does a box that holds %got fit what %want asks for?
+    emit("define i64 @arrow_kind_fits(i64 %want, i64 %got) {");
+    emit("entry:");
+    emit("  br label %loop");
+    emit("loop:");
+    emit("  %w = phi i64 [ %want, %entry ], [ %w2, %next ]");
+    emit("  %g = phi i64 [ %got, %entry ], [ %g2, %next ]");
+    emit("  %open = icmp eq i64 %w, 15");
+    emit("  br i1 %open, label %yes, label %digits");
+    emit("digits:");
+    emit("  %wd = and i64 %w, 15");
+    emit("  %gd = and i64 %g, 15");
+    emit("  %same = icmp eq i64 %wd, %gd");
+    emit("  br i1 %same, label %deeper, label %no");
+    emit("deeper:");
+    emit("  %is_ptr = icmp eq i64 %wd, 11");
+    emit("  br i1 %is_ptr, label %next, label %yes");
+    emit("next:");
+    emit("  %w2 = lshr i64 %w, 4");
+    emit("  %g2 = lshr i64 %g, 4");
+    emit("  br label %loop");
+    emit("yes:");
+    emit("  ret i64 1");
+    emit("no:");
+    emit("  ret i64 0");
+    emit("}");
+    // The pointer %box for a place whose pointer type asks %want of its
+    // target; the program stops when the box holds something else. The
+    // message names both as pointer kinds, as the interpreter does.
+    emit("define i64 @arrow_ptr_check(i64 %box, i64 %want) {");
+    emit("entry:");
+    emit("  %bp = inttoptr i64 %box to ptr");
+    emit("  %kp = getelementptr i64, ptr %bp, i64 -2");
+    emit("  %kind = load i64, ptr %kp");
+    emit("  %fits = call i64 @arrow_kind_fits(i64 %want, i64 %kind)");
+    emit("  %ok = icmp ne i64 %fits, 0");
+    emit("  br i1 %ok, label %done, label %stop");
+    emit("stop:");
+    emit("  %wrest = shl i64 %want, 4");
+    emit("  %wptr = or i64 %wrest, 11");
+    emit("  %grest = shl i64 %kind, 4");
+    emit("  %gptr = or i64 %grest, 11");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.kexp)");
+    emit("  call void @arrow_kind_print(i64 %wptr)");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.kgot)");
+    emit("  call void @arrow_kind_print(i64 %gptr)");
+    emit("  call i32 (ptr, ...) @printf(ptr @.rt.knl)");
+    emit("  call void @exit(i32 1)");
+    emit("  unreachable");
+    emit("done:");
+    emit("  ret i64 %box");
+    emit("}");
+    // The pointer in %cell for such a place: the cell must hold a pointer,
+    // and the pointer must fit. An opaque cell passes as everywhere.
+    emit("define i64 @arrow_ptr_unwrap(i64 %cell, i64 %want) {");
+    emit("entry:");
+    emit("  %box = call i64 @arrow_any_unwrap(i64 %cell, i64 11)");
+    emit("  %p = inttoptr i64 %cell to ptr");
+    emit("  %tag = load i32, ptr %p");
+    emit("  %is_ptr = icmp eq i32 %tag, 11");
+    emit("  br i1 %is_ptr, label %look, label %done");
+    emit("look:");
+    emit("  call i64 @arrow_ptr_check(i64 %box, i64 %want)");
+    emit("  br label %done");
+    emit("done:");
+    emit("  ret i64 %box");
+    emit("}");
+    // Does %cell hold a pointer that fits? For a match arm and for a
+    // member of a union.
+    emit("define i64 @arrow_ptr_is(i64 %cell, i64 %want) {");
+    emit("entry:");
+    emit("  %p = inttoptr i64 %cell to ptr");
+    emit("  %tag = load i32, ptr %p");
+    emit("  %is_ptr = icmp eq i32 %tag, 11");
+    emit("  br i1 %is_ptr, label %look, label %no");
+    emit("look:");
+    emit("  %pp = getelementptr i64, ptr %p, i64 1");
+    emit("  %box = load i64, ptr %pp");
+    emit("  %bp = inttoptr i64 %box to ptr");
+    emit("  %kp = getelementptr i64, ptr %bp, i64 -2");
+    emit("  %kind = load i64, ptr %kp");
+    emit("  %fits = call i64 @arrow_kind_fits(i64 %want, i64 %kind)");
+    emit("  ret i64 %fits");
+    emit("no:");
+    emit("  ret i64 0");
+    emit("}");
+    // The value of the variable in %box as a cell, for code that does not
+    // know the variable's type. The caller receives a reference.
+    emit("define i64 @arrow_box_get(i64 %box) {");
+    emit("entry:");
+    emit("  %bp = inttoptr i64 %box to ptr");
+    emit("  %kp = getelementptr i64, ptr %bp, i64 -2");
+    emit("  %kind = load i64, ptr %kp");
+    emit("  %v = load i64, ptr %bp");
+    emit("  %digit = and i64 %kind, 15");
+    emit("  switch i64 %digit, label %plain [ i64 12, label %whole");
+    emit("    i64 13, label %whole");
+    emit("    i64 4, label %object");
+    emit("    i64 5, label %object");
+    emit("    i64 6, label %object");
+    emit("    i64 11, label %pointer ]");
+    emit("pointer:");
+    emit("  %cp = call i64 @arrow_cell_ptr(i64 %v)");
+    emit("  ret i64 %cp");
+    emit("whole:");
+    emit("  call i64 @arrow_cell_retain(i64 %v)");
+    emit("  ret i64 %v");
+    emit("object:");
+    emit("  %c3 = call i64 @arrow_cell3(i64 %digit, i64 %v, i64 0)");
+    emit("  ret i64 %c3");
+    emit("plain:");
+    emit("  %c2 = call i64 @arrow_cell2(i64 %digit, i64 %v)");
+    emit("  ret i64 %c2");
+    emit("}");
+    // Gives the variable in %box the value in %cell, for code that does
+    // not know the variable's type: the cell must hold what the variable
+    // holds, and a pointer one that fits the variable's pointer type. The
+    // box holds the new value and lets go of the old one.
+    emit("define i64 @arrow_box_set(i64 %box, i64 %cell) {");
+    emit("entry:");
+    emit("  %bp = inttoptr i64 %box to ptr");
+    emit("  %kp = getelementptr i64, ptr %bp, i64 -2");
+    emit("  %kind = load i64, ptr %kp");
+    emit("  %old = load i64, ptr %bp");
+    emit("  %digit = and i64 %kind, 15");
+    emit("  switch i64 %digit, label %plain [ i64 12, label %whole");
+    emit("    i64 13, label %whole");
+    emit("    i64 3, label %str");
+    emit("    i64 4, label %object");
+    emit("    i64 5, label %object");
+    emit("    i64 6, label %object");
+    emit("    i64 7, label %unknown");
+    emit("    i64 11, label %pointer ]");
+    emit("whole:");
+    emit("  call i64 @arrow_cell_retain(i64 %cell)");
+    emit("  store i64 %cell, ptr %bp");
+    emit("  call i64 @arrow_cell_release(i64 %old)");
+    emit("  ret i64 0");
+    emit("str:");
+    emit("  %s = call i64 @arrow_any_unwrap(i64 %cell, i64 3)");
+    emit("  call i64 @arrow_str_retain(i64 %s)");
+    emit("  store i64 %s, ptr %bp");
+    emit("  call i64 @arrow_str_release(i64 %old)");
+    emit("  ret i64 0");
+    emit("object:");
+    emit("  %o = call i64 @arrow_any_unwrap(i64 %cell, i64 %digit)");
+    emit("  call i64 @arrow_obj_retain(i64 %o)");
+    emit("  store i64 %o, ptr %bp");
+    emit("  switch i64 %digit, label %old_fn [ i64 4, label %old_array");
+    emit("    i64 5, label %old_struct ]");
+    emit("old_array:");
+    emit("  call i64 @arrow_array_release(i64 %old)");
+    emit("  ret i64 0");
+    emit("old_struct:");
+    emit("  call i64 @arrow_struct_release(i64 %old)");
+    emit("  ret i64 0");
+    emit("old_fn:");
+    emit("  call i64 @arrow_fn_release(i64 %old)");
+    emit("  ret i64 0");
+    emit("pointer:");
+    emit("  %want = lshr i64 %kind, 4");
+    emit("  %q = call i64 @arrow_ptr_unwrap(i64 %cell, i64 %want)");
+    emit("  call i64 @arrow_obj_retain(i64 %q)");
+    emit("  store i64 %q, ptr %bp");
+    emit("  call i64 @arrow_box_release(i64 %old)");
+    emit("  ret i64 0");
+    emit("unknown:");
+    emit("  %raw = call i64 @arrow_any_raw(i64 %cell)");
+    emit("  store i64 %raw, ptr %bp");
+    emit("  ret i64 0");
+    emit("plain:");
+    emit("  %v = call i64 @arrow_any_unwrap(i64 %cell, i64 %digit)");
+    emit("  store i64 %v, ptr %bp");
+    emit("  ret i64 0");
+    emit("}");
+}
+
 fn llvm_emit_preamble() {
     emit("; Arrow Lang -- compiled by self-hosted compiler");
     emit("");
@@ -2568,10 +2862,22 @@ fn llvm_emit_preamble() {
     emit("");
 }
 
-fn llvm_emit_globals(global_names: [str]) {
+// The top-level variables. One whose address the program takes (boxed) is
+// its own box.
+fn llvm_emit_globals(global_names: [str], boxed: [str]) {
     var i <- 0;
     while (i < len(global_names)) {
-        emit("@" + global_symbol(global_names[i]) + " = global i64 0");
+        var is_boxed <- false;
+        var j <- 0;
+        while (j < len(boxed)) {
+            if (boxed[j] = global_names[i]) { is_boxed <- true; }
+            j <- j + 1;
+        }
+        if (is_boxed) {
+            emit(irr.ir_boxed_global_def(global_symbol(global_names[i])));
+        } else {
+            emit("@" + global_symbol(global_names[i]) + " = global i64 0");
+        }
         i <- i + 1;
     }
     emit("@arrow_argc = global i64 0");
@@ -2599,6 +2905,7 @@ fn llvm_emit_runtime() {
     emit_append_file_helper();
     emit_input_helper();
     emit_print_helpers();
+    emit_pointer_helpers();
 }
 
 fn llvm_emit_main_wrapper() {

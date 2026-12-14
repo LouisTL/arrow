@@ -1,0 +1,14 @@
+// EXPECT: runtime_fail
+//OUT: 1
+//ERR: Error: expected ptr in any, got int
+
+// Where a pointer type is written, a value that comes out of an any
+// value must be a pointer.
+var slots: [any] <- [];
+var i <- 1;
+push(slots, &i);
+push(slots, 5);
+var p: ptr<int> <- slots[0];
+print(*p);
+var q: ptr<int> <- slots[1];
+print("unreachable");

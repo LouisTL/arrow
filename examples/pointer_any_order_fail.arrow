@@ -1,0 +1,11 @@
+// EXPECT: runtime_fail
+//OUT: true
+//ERR: Error: pointers have no order; only = and != compare them
+
+// Pointers have no order, in an any value either.
+fn before(a, b): bool { return a < b; }
+var i <- 1;
+var j <- 2;
+print(before(i, j));
+print(before(&i, &j));
+print("unreachable");

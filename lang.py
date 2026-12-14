@@ -46,6 +46,7 @@ class TokenType(Enum):
     OR        = auto()  # ||
     PIPE      = auto()  # |
     NOT       = auto()  # !
+    AMP       = auto()  # &
     DOT       = auto()  # .
     COLON     = auto()  # :
 
@@ -181,6 +182,9 @@ class Lexer:
             elif ch == '|' and self._peek(1) == '|':
                 self._advance(); self._advance()
                 tokens.append(Token(TokenType.OR, '||', line, col))
+            elif ch == '&':
+                self._advance()
+                tokens.append(Token(TokenType.AMP, '&', line, col))
             elif ch == '|':
                 self._advance()
                 tokens.append(Token(TokenType.PIPE, '|', line, col))
@@ -319,6 +323,14 @@ class BinOp:
 class UnaryOp:
     op: str
     operand: Any
+    line: int = 0
+    col: int = 0
+
+@dataclass
+class DerefAssign:
+    """Store through a pointer: *target <- value;"""
+    target: Any
+    value: Any
 
 @dataclass
 class Assignment:
@@ -641,6 +653,9 @@ class Parser:
             if self._peek_type(1) in (TokenType.LBRACKET, TokenType.DOT):
                 return self._try_postfix_assignment()
 
+        if tok.type in (TokenType.STAR, TokenType.LPAREN):
+            return self._target_assignment()
+
         # Expression statement
         expr = self._expression()
         self._eat(TokenType.SEMI)
@@ -677,6 +692,25 @@ class Parser:
             else:
                 raise ParseError("Invalid assignment target")
 
+        self._eat(TokenType.SEMI)
+        return expr
+
+    def _target_assignment(self):
+        """A statement that starts with `*` or `(`: a store through a pointer
+        (`*p <- v;`), into a field (`(*p).x <- v;`) or into an element when
+        `<-` follows such a target; an expression statement otherwise."""
+        expr = self._expression()
+        is_deref = isinstance(expr, UnaryOp) and expr.op == '*'
+        if self._current().type == TokenType.ARROW \
+                and (is_deref or isinstance(expr, (IndexExpr, DotExpr))):
+            self._eat(TokenType.ARROW)
+            value = self._expression()
+            self._eat(TokenType.SEMI)
+            if is_deref:
+                return DerefAssign(expr.operand, value)
+            if isinstance(expr, IndexExpr):
+                return IndexAssign(expr.obj, expr.index, value)
+            return DotAssign(expr.obj, expr.field, value)
         self._eat(TokenType.SEMI)
         return expr
 
@@ -930,7 +964,7 @@ class Parser:
         right-hand side stay unresolved until the whole-program pass."""
         tok = self._current()
         self._eat(TokenType.IDENT)            # 'type'
-        name = self._eat_name("type").value
+        name = self._declared_type_name("type")
         tparams = self._type_params()
         self._eat(TokenType.ARROW)
         outer_uses, self.type_uses = self.type_uses, []
@@ -956,11 +990,19 @@ class Parser:
         params = []
         if self._current().type == TokenType.LT:
             self._eat(TokenType.LT)
-            params.append(self._eat_name("type parameter").value)
+            params.append(self._declared_type_name("type parameter"))
             while self._match(TokenType.COMMA):
-                params.append(self._eat_name("type parameter").value)
+                params.append(self._declared_type_name("type parameter"))
             self._eat(TokenType.GT)
         return params
+
+    def _declared_type_name(self, role: str) -> str:
+        """The name of a type or of a type parameter being declared."""
+        tok = self._eat_name(role)
+        if tok.value == "ptr":
+            self._record_error("'ptr' is the pointer type and cannot be declared",
+                               tok.line, tok.col)
+        return tok.value
 
     def _type_args(self, name: str, line: int, col: int):
         """`<T1, T2>` after a type name in a type position; records the use."""
@@ -974,7 +1016,7 @@ class Parser:
                 args.append(self._type_arg())
                 specs.append(self._arg_spec)
             self._eat(TokenType.GT)
-        if args or name not in _RESERVED_KINDS:
+        if args or name == "ptr" or name not in _RESERVED_KINDS:
             self.type_uses.append(TypeUse(name, args, line, col))
         self._arg_specs = specs
 
@@ -997,7 +1039,8 @@ class Parser:
         "none", "array", "struct", "fn", "any"), ("struct", [(field,
         spec), ...]) for a struct type with its fields, ("param", name)
         for a type parameter in scope, ("use", name, [spec, ...]) for a
-        type name with its arguments, or ("group", spec) for a type in
+        type name with its arguments, ("ptr", spec) for a pointer type
+        with the type it points to, or ("group", spec) for a type in
         parentheses."""
         self._parse_type_kind()
         spec = [self._spec_member]
@@ -1056,6 +1099,10 @@ class Parser:
             self._eat(TokenType.DOT)
             name = name + "." + self._eat_name("type").value
         self._type_args(name, ntok.line, ntok.col)
+        if name == "ptr":
+            target = self._arg_specs[0] if len(self._arg_specs) == 1 else None
+            self._spec_member = ("ptr", target)
+            return "ptr", None
         if name in self._tparams:
             self._spec_member = ("param", name)
             return "any", None
@@ -1267,7 +1314,23 @@ class Parser:
             return UnaryOp('-', self._unary())
         if self._match(TokenType.NOT):
             return UnaryOp('!', self._unary())
+        if self._match(TokenType.STAR):
+            return UnaryOp('*', self._unary())
+        if amp := self._match(TokenType.AMP):
+            return self._address_of(amp)
         return self._postfix()
+
+    def _address_of(self, amp):
+        """`&x`: only a variable has an address, so a name follows the `&`
+        and no element, field or call follows the name. The operand is parsed
+        all the same, so that the statement records one error."""
+        name = self._current()
+        if name.type != TokenType.IDENT or self._peek_type(1) in (
+                TokenType.LBRACKET, TokenType.DOT, TokenType.LPAREN):
+            self._record_error("'&' takes the name of a variable", amp.line, amp.col)
+            return UnaryOp('&', self._unary(), amp.line, amp.col)
+        self.pos += 1
+        return UnaryOp('&', Identifier(name.value), amp.line, amp.col)
 
     def _postfix(self):
         """Parse postfix: calls f(args), indexing expr[i], dot access expr.field."""
@@ -1420,7 +1483,91 @@ def _value_kind(v) -> str:
     if isinstance(v, list): return "array"
     if isinstance(v, Struct): return "struct"
     if isinstance(v, Function): return "fn"
+    if isinstance(v, Pointer): return "ptr"
     return "opaque"
+
+
+class Pointer:
+    """A pointer made with `&x`: the variable it points to, as the
+    environment that holds the variable and its name."""
+    __slots__ = ("env", "name")
+
+    def __init__(self, env, name: str):
+        self.env = env
+        self.name = name
+
+    def __eq__(self, other):
+        return isinstance(other, Pointer) and self.env is other.env and self.name == other.name
+
+    def __hash__(self):
+        return hash((id(self.env), self.name))
+
+
+# The kind of a pointer names the kind of the variable it points to:
+# "ptr<int>", "ptr<ptr<str>>", "ptr<any>" for a variable of type any,
+# "ptr<union>" for a variable of a union type, whichever union it is. A
+# variable whose kind the interpreter could not tell where it was declared
+# (_classify_kind) has the kind "?", and a bare "ptr" is a pointer whose
+# target it could not tell.
+def _kind_is_exact(k: str) -> bool:
+    while k.startswith("ptr<"):
+        k = k[4:-1]
+    return k not in ("", "ptr", "?")
+
+
+def _ptr_kind_fits(want: str, got: str) -> bool:
+    """Whether a pointer of kind `got` goes where a pointer type of kind
+    `want` is written. A target written any takes every target: the type
+    may stand for a type parameter, and a read or a store through such a
+    pointer looks at the variable itself. A target written as a union
+    takes a variable of a union type."""
+    while True:
+        if want == "any":
+            return True
+        if want == "ptr":
+            return got.startswith("ptr")
+        if not want.startswith("ptr<"):
+            return want == got
+        if not got.startswith("ptr<"):
+            return False
+        want, got = want[4:-1], got[4:-1]
+
+
+def _target_kind(p, seen=()) -> str:
+    """The kind of the variable a pointer points to, as its declaration
+    fixed it. Where the interpreter does not know that kind it is the kind
+    of the value the variable holds now; a variable met again on the way
+    holds a pointer that leads back to it, which only an any can."""
+    env, name = p.env, p.name
+    if env.tests.get(name) is not None:
+        return "union"
+    k = env.kinds.get(name, "")
+    if k in ("union", "union_none"):
+        return "union"
+    if k == "":
+        return "any"
+    if _kind_is_exact(k):
+        return k
+    key = (id(env), name)
+    if key in seen:
+        raise _TargetLoop(key)
+    try:
+        return _kind_text(env.vars[name], seen + (key,))
+    except _TargetLoop as loop:
+        if loop.args[0] != key:
+            raise
+        return "any"
+
+
+class _TargetLoop(Exception):
+    pass
+
+
+def _kind_text(v, seen=()) -> str:
+    """The kind of a value; for a pointer, with the kind of its target."""
+    if isinstance(v, Pointer):
+        return f"ptr<{_target_kind(v, seen)}>"
+    return _value_kind(v)
 
 
 def _field_kinds_fit(kinds, fields) -> bool:
@@ -1443,15 +1590,22 @@ def _any_check(val, want: str):
     every other kind must be the expected one (int, float and bool do
     not stand in for each other). The message matches the native one
     byte-for-byte once main() prefixes 'Error: '."""
-    if want == "" or want == "any" or want == "union" or want == "union_none":
+    if want == "" or want == "any" or want == "union" or want == "union_none" or want == "?":
         return
     got = _value_kind(val)
     if got == "opaque" or got == want:
         return
+    if want.startswith("ptr<") and got == "ptr":
+        got = _kind_text(val)
+        if _ptr_kind_fits(want, got):
+            return
+        raise RuntimeError_(f"expected {want} in any, got {got}")
+    if want.startswith("ptr"):
+        want = "ptr"
     raise RuntimeError_(f"expected {want} in any, got {got}")
 
 
-_KIND_ORDER = ("int", "float", "bool", "str", "array", "struct", "fn", "none")
+_KIND_ORDER = ("int", "float", "bool", "str", "array", "struct", "fn", "none", "ptr")
 
 
 def _union_check(val, tests):
@@ -1467,6 +1621,11 @@ def _union_check(val, tests):
         return
     kinds = set()
     for kind, pfields, pfield_kinds in tests:
+        if kind.startswith("ptr"):
+            kinds.add("ptr")
+            if got == "ptr" and _ptr_kind_fits(kind, _kind_text(val)):
+                return
+            continue
         kinds.add(kind)
         if kind != got:
             continue
@@ -1553,6 +1712,14 @@ def _fn_is_unit(fn) -> bool:
 def _classify_static(node, env) -> str:
     """Returns a kind head, "any" when
     unknown, or "unit" for calls of functions that return no value."""
+    k = _classify_kind(node, env)
+    return "any" if k == "?" else k
+
+
+def _classify_kind(node, env) -> str:
+    """_classify_static, with "?" where the interpreter cannot tell the
+    kind that the compiler's checker would give: an element, a field, a
+    loop variable. "any" is then the type any itself."""
     if isinstance(node, NumberLit):
         return "float" if isinstance(node.value, float) else "int"
     if isinstance(node, StringLit):
@@ -1569,19 +1736,30 @@ def _classify_static(node, env) -> str:
         e = env
         while e is not None:
             if node.name in e.vars:
+                if node.name in e.fn_names:
+                    return "fn"
                 k = e.kinds.get(node.name, "any")
-                return k if k != "" else "any"
+                if k == "":
+                    return "any"
+                return k if _kind_is_exact(k) else "?"
             e = e.parent
-        return "any"
+        return "?"
     if isinstance(node, UnaryOp):
         if node.op == "!":
             return "bool"
-        return _classify_static(node.operand, env)
+        if node.op == "&":
+            return _address_kind(node.operand, env)
+        if node.op == "*":
+            k = _classify_kind(node.operand, env)
+            if k.startswith("ptr<"):
+                return k[4:-1]
+            return "any" if k == "any" else "?"
+        return _classify_kind(node.operand, env)
     if isinstance(node, BinOp):
         if node.op in ("=", "==", "!=", "<", ">", "<=", ">=", "&&", "||"):
             return "bool"
-        lk = _classify_static(node.left, env)
-        rk = _classify_static(node.right, env)
+        lk = _classify_kind(node.left, env)
+        rk = _classify_kind(node.right, env)
         if node.op == "+" and "str" in (lk, rk):
             return "str"
         if node.op in ("+", "-", "*", "/", "%"):
@@ -1589,7 +1767,7 @@ def _classify_static(node, env) -> str:
                 return "float"
             if lk == "int" and rk == "int":
                 return "int"
-        return "any"
+        return "?"
     if isinstance(node, CallExpr) and isinstance(node.callee, Identifier):
         n = node.callee.name
         if n in _BUILTIN_RET_KINDS:
@@ -1604,12 +1782,36 @@ def _classify_static(node, env) -> str:
             if fnv.ret_kind != "":
                 return fnv.ret_kind
             return "unit" if _fn_is_unit(fnv) else "any"
-        return "any"
-    return "any"
+        return "?"
+    return "?"
+
+
+def _address_kind(operand, env) -> str:
+    """The kind of `&x`: "ptr<kind of x>", a bare "ptr" when the kind of
+    x is not known here."""
+    if isinstance(operand, Identifier):
+        name = operand.name
+        e = env
+        while e is not None:
+            if name in e.vars:
+                if e.tests.get(name) is not None:
+                    return "ptr<union>"
+                k = e.kinds.get(name, "")
+                if k in ("union", "union_none"):
+                    return "ptr<union>"
+                if k == "":
+                    return "ptr<any>"
+                return f"ptr<{k}>" if _kind_is_exact(k) else "ptr"
+            e = e.parent
+    return "ptr"
 
 
 
 class Environment:
+    # The names that a fn declaration bound here. An environment gets a
+    # set of its own with its first such name (note_fn).
+    fn_names = frozenset()
+
     def __init__(self, parent: 'Environment | None' = None, is_fn_root: bool = False):
         self.vars: dict[str, Any] = {}
         # Annotation kind heads for bindings declared with a type.
@@ -1632,6 +1834,31 @@ class Environment:
         if self.parent is not None:
             return self.parent.get(name)
         raise RuntimeError_(f"Undefined variable '{_user_name(name)}'")
+
+    def note_fn(self, name: str):
+        if not self.fn_names:
+            self.fn_names = set()
+        self.fn_names.add(name)
+
+    def owner(self, name: str):
+        """The environment that holds the variable, or None."""
+        env = self
+        while env is not None:
+            if name in env.vars:
+                return env
+            env = env.parent
+        return None
+
+    def store(self, name: str, value: Any):
+        """Give a variable of this environment a new value. A variable
+        declared with a type keeps its kind for life, so the value is
+        checked against the kind recorded at the declaration."""
+        k = self.kinds.get(name, "")
+        if k != "":
+            _any_check(value, k)
+        if self.tests:
+            _union_check(value, self.tests.get(name))
+        self.vars[name] = value
 
     def declare(self, name: str, value: Any, kind: str = "", tests=None):
         # Always create a fresh binding in the *current* scope. Error if a
@@ -1796,8 +2023,9 @@ class Interpreter:
                     dk = node.type_kind
                     if dk == "":
                         # Unannotated decls lock to their
-                        # classified static kind; unknown locks open (any).
-                        dk = _classify_static(expr, self.env)
+                        # classified static kind; unknown ("?") locks
+                        # open, as any does.
+                        dk = _classify_kind(expr, self.env)
                         if dk == "unit":
                             # A no-value call yields
                             # none; binding it is legal and locks the
@@ -1842,6 +2070,13 @@ class Interpreter:
                 if not isinstance(target, Struct):
                     raise RuntimeError_(f"expected struct in any, got {_value_kind(target)}")
                 target.set(field, val)
+
+            case DerefAssign(target, value):
+                ptr = self._eval(target)
+                val = self._eval(value)
+                if not isinstance(ptr, Pointer):
+                    raise RuntimeError_(f"expected ptr in any, got {_value_kind(ptr)}")
+                ptr.env.store(ptr.name, val)
 
             case PrintStmt(expr):
                 val = self._eval(expr)
@@ -1912,7 +2147,7 @@ class Interpreter:
                 outer = self.env
                 for item in items:
                     self.env = Environment(parent=outer)
-                    self.env.declare(var_name, item)
+                    self.env.declare(var_name, item, "?")
                     try:
                         for s in body: self._exec(s)
                     finally:
@@ -1929,6 +2164,7 @@ class Interpreter:
                                             ret_sig=node.ret_sig,
                                             param_tests=node.param_tests,
                                             ret_tests=node.ret_tests))
+                self.env.owner(name).note_fn(name)
 
             case ReturnStmt(expr):
                 raise ReturnSignal(self._eval(expr) if expr is not None else None,
@@ -1948,12 +2184,17 @@ class Interpreter:
         elif isinstance(val, float): kind = "float"
         elif isinstance(val, list): kind = "array"
         elif isinstance(val, Function): kind = "fn"
+        elif isinstance(val, Pointer): kind = "ptr"
         else: kind = "struct"
         for arm in arms:
             if arm.ptype_kind == "_":
                 return arm
             if arm.lit_kind is not None:
                 if kind == arm.lit_kind and val == arm.lit_val:
+                    return arm
+                continue
+            if arm.ptype_kind.startswith("ptr"):
+                if kind == "ptr" and _ptr_kind_fits(arm.ptype_kind, _kind_text(val)):
                     return arm
                 continue
             if arm.ptype_kind == kind:
@@ -1978,7 +2219,7 @@ class Interpreter:
                 and isinstance(val, Struct):
             fv = val.fields()
             for fname in chosen.pfields:
-                self.env.declare(fname, fv[fname])
+                self.env.declare(fname, fv[fname], "?")
 
     def _eval(self, node) -> Any:
         match node:
@@ -2024,6 +2265,22 @@ class Interpreter:
                     raise RuntimeError_(f"expected int in any, got {_value_kind(v)}")
                 return -v
             case UnaryOp('!', operand): return not self._cond(self._eval(operand))
+
+            case UnaryOp('&', operand):
+                name = operand.name
+                env = self.env.owner(name)
+                if env is None:
+                    raise RuntimeError_(f"Undefined variable '{_user_name(name)}'")
+                if name in env.fn_names:
+                    raise RuntimeError_(
+                        f"cannot take the address of function '{_user_name(name)}'")
+                return Pointer(env, name)
+
+            case UnaryOp('*', operand):
+                ptr = self._eval(operand)
+                if not isinstance(ptr, Pointer):
+                    raise RuntimeError_(f"expected ptr in any, got {_value_kind(ptr)}")
+                return ptr.env.vars[ptr.name]
 
             case BinOp(op, left, right):
                 return self._eval_binop(op, left, right)
@@ -2314,6 +2571,8 @@ class Interpreter:
         if op in ('<', '>', '<=', '>='):
             if tl is not type(rv):
                 raise self._ordering_mismatch(left, right, lv, rv)
+            if tl is Pointer:
+                raise RuntimeError_("pointers have no order; only = and != compare them")
             match op:
                 case '<':  return lv < rv
                 case '>':  return lv > rv
@@ -2392,6 +2651,8 @@ class Interpreter:
             return "{" + ", ".join(parts) + "}"
         if isinstance(val, Function):
             return repr(val)
+        if isinstance(val, Pointer):
+            return "<ptr>"
         if isinstance(val, str) and in_collection:
             return '"' + val + '"'
         return str(val)
@@ -2450,9 +2711,10 @@ def _rewrite_block(stmts: list, new_names: dict, scope: set, on_assign):
 def _rewrite_names(node, new_names: dict, scope: set, on_assign):
     """Mutate `node` in place: a read of a name in `new_names` that `scope`
     does not hide takes its new name, and on_assign(node) handles an
-    assignment to such a name. Imports use it for a module's own top-level
-    names (the target is renamed too) and for the names a file imports by
-    destructuring (assigning one is an error)."""
+    assignment to such a name and a `&` on one. Imports use it for a
+    module's own top-level names (the target is renamed too) and for the
+    names a file imports by destructuring (assigning one, or taking its
+    address, is an error)."""
     if isinstance(node, Identifier):
         if node.name in new_names and node.name not in scope:
             node.name = new_names[node.name]
@@ -2462,6 +2724,9 @@ def _rewrite_names(node, new_names: dict, scope: set, on_assign):
         _rewrite_names(node.right, new_names, scope, on_assign)
         return
     if isinstance(node, UnaryOp):
+        if node.op == '&' and isinstance(node.operand, Identifier) \
+                and node.operand.name in new_names and node.operand.name not in scope:
+            on_assign(node)
         _rewrite_names(node.operand, new_names, scope, on_assign)
         return
     if isinstance(node, CallExpr):
@@ -2541,6 +2806,10 @@ def _rewrite_names(node, new_names: dict, scope: set, on_assign):
         _rewrite_names(node.obj, new_names, scope, on_assign)
         _rewrite_names(node.value, new_names, scope, on_assign)
         return
+    if isinstance(node, DerefAssign):
+        _rewrite_names(node.target, new_names, scope, on_assign)
+        _rewrite_names(node.value, new_names, scope, on_assign)
+        return
     # Literals — nothing to do
 
 
@@ -2548,7 +2817,8 @@ def _rename_module(stmts: list, mod_name: str) -> list:
     new_names = {n: f"__mod_{mod_name}__{n}" for n in _collect_top_names(stmts)}
 
     def rename_target(node):
-        node.name = new_names[node.name]
+        if isinstance(node, Assignment):
+            node.name = new_names[node.name]
 
     for s in stmts:
         if isinstance(s, FnDecl):
@@ -2677,6 +2947,10 @@ def _main_rewrite_stmt(s, spaces: dict):
         s.obj = _main_rewrite(s.obj, spaces)
         s.value = _main_rewrite(s.value, spaces)
         return s
+    if isinstance(s, DerefAssign):
+        s.target = _main_rewrite(s.target, spaces)
+        s.value = _main_rewrite(s.value, spaces)
+        return s
     # Fallback: the parser returns bare expression statements (e.g. `foo();`,
     # `T.helper();`) as the raw expression node, not wrapped in a Stmt class.
     # Walk through _main_rewrite so DotExprs in them still get mangled.
@@ -2695,7 +2969,7 @@ def _dirname(path: str) -> str:
 
 # ── whole-program type + import resolution ──
 _CONCRETE_KINDS = ("int", "float", "bool", "str", "array", "struct", "any", "fn")
-_RESERVED_KINDS = {"", "_", "none", "fn", "union", "union_none"} | set(_CONCRETE_KINDS)
+_RESERVED_KINDS = {"", "_", "none", "fn", "union", "union_none", "ptr"} | set(_CONCRETE_KINDS)
 
 
 def _ast_children(node):
@@ -2785,6 +3059,8 @@ class _TypeView:
             return None if m == "any" else frozenset([m])
         if m[0] == "struct":
             return frozenset(["struct"])
+        if m[0] == "ptr":
+            return frozenset(["ptr"])
         if m[0] == "param":
             return env.get(m[1])
         if m[0] == "group":
@@ -2840,6 +3116,8 @@ class _TypeView:
             elif m[0] == "struct":
                 sub = [("struct", [f for f, _ in m[1]],
                         {f: self.spec_kinds(fs, env, depth) for f, fs in m[1]})]
+            elif m[0] == "ptr":
+                sub = [(self.kind_text([m], self._bound_kinds(args), depth), None, None)]
             elif m[0] == "param":
                 bound = args.get(m[1])
                 if bound is None:
@@ -2859,6 +3137,51 @@ class _TypeView:
                 return None
             out.extend(sub)
         return out
+
+    def kind_text(self, spec, env=None, depth=0):
+        """The kind of a variable of this type, as the kind checks name it
+        (see _kind_is_exact): a kind name, "union" for a union, "any" for
+        any and for a type parameter that stands for itself, "ptr<...>"
+        for a pointer type. None for an unknown name. env: type parameter
+        -> kind text."""
+        env = env or {}
+        if spec is None or depth > 32:
+            return None
+        if len(spec) != 1:
+            return "union"
+        m = spec[0]
+        if isinstance(m, str):
+            return m
+        if m[0] == "struct":
+            return "struct"
+        if m[0] == "param":
+            return env.get(m[1]) or "any"
+        if m[0] == "group":
+            return self.kind_text(m[1], env, depth)
+        if m[0] == "ptr":
+            target = self.kind_text(m[1], env, depth)
+            return "ptr" if target is None else f"ptr<{target}>"
+        _, name, args = m
+        olabel, decl = self._decl_for(name)
+        if decl is None or decl.rhs_spec is None:
+            return None
+        owner = self.views.get(olabel, self)
+        env2 = {tp: (self.kind_text(args[i], env, depth + 1) if i < len(args) else None)
+                for i, tp in enumerate(decl.tparams or [])}
+        return owner.kind_text(decl.rhs_spec, env2, depth + 1)
+
+    def _bound_kinds(self, args):
+        """For union_tests: each type parameter with the kind text of the
+        argument it stands for."""
+        return {tp: aview.kind_text(aspec, aview._bound_kinds(aargs))
+                for tp, (aspec, aview, _aenv, aargs) in (args or {}).items()}
+
+    def ptr_kind(self, kind, spec):
+        """An annotation kind once names are resolved: a pointer type is
+        its full kind text."""
+        if kind != "ptr":
+            return kind
+        return self.kind_text(spec) or "ptr"
 
     def alias_fn_sig(self, name, depth=0):
         """The signature of a fn type reached through alias names, or None."""
@@ -2897,7 +3220,7 @@ class _TypeView:
         if r is None:
             return "", False
         rk = r[0]
-        return (rk if rk in _CONCRETE_KINDS else ""), True
+        return (rk if rk in _CONCRETE_KINDS or rk == "ptr" else ""), True
 
 
 def _check_type_uses(uses, own_types, view):
@@ -2921,6 +3244,11 @@ def _check_type_uses(uses, own_types, view):
             if use.args:
                 view.terrors.append(
                     f"{view.label}:{use.line}:{use.col}: type '{use.name}' is not generic")
+            return
+        if use.name == "ptr":
+            if len(use.args) != 1:
+                view.terrors.append(
+                    f"{view.label}:{use.line}:{use.col}: type 'ptr' expects 1 type argument but got {len(use.args)}")
             return
         if use.name in _RESERVED_KINDS:
             return
@@ -2978,6 +3306,7 @@ def _walk_types(node, view, seen):
             node.type_kind = nk
             if nk == "fn" and node.type_sig is None:
                 node.type_sig = view.alias_fn_sig(tname)
+        node.type_kind = view.ptr_kind(node.type_kind, node.type_spec)
         if node.type_sig is not None:
             node.type_sig = view.resolve_sig(node.type_sig)
         node.type_tests = _union_tests_of(view, node.type_spec)
@@ -2992,6 +3321,8 @@ def _walk_types(node, view, seen):
                     node.param_kinds[i] = nk
                     if nk == "fn" and sigs[i] is None:
                         sigs[i] = view.alias_fn_sig(pk)
+                if node.param_specs:
+                    node.param_kinds[i] = view.ptr_kind(node.param_kinds[i], node.param_specs[i])
                 if sigs[i] is not None:
                     sigs[i] = view.resolve_sig(sigs[i])
             node.param_sigs = sigs
@@ -3006,6 +3337,7 @@ def _walk_types(node, view, seen):
             node.ret_kind = nk
             if nk == "fn" and node.ret_sig is None:
                 node.ret_sig = view.alias_fn_sig(rname)
+        node.ret_kind = view.ptr_kind(node.ret_kind, node.ret_spec)
         if node.ret_sig is not None:
             node.ret_sig = view.resolve_sig(node.ret_sig)
         node.ret_tests = _union_tests_of(view, node.ret_spec)
@@ -3020,6 +3352,8 @@ def _walk_types(node, view, seen):
                 node.ptype_kind = ""
             else:
                 node.ptype_kind, node.pfields = r[0], r[1]
+        if node.pspec is not None:
+            node.ptype_kind = view.ptr_kind(node.ptype_kind, [node.pspec])
     for _, _, v in _ast_children(node):
         _walk_types(v, view, seen)
 
@@ -3183,6 +3517,10 @@ def resolve_imports(stmts: list, main_path: str, main_uses: list = None):
         arm's pattern fields are known, and they can hide an import. A
         file's import errors stay together, after those of file_pass."""
         def reject_assign(node):
+            if isinstance(node, UnaryOp):
+                file_errors.append(f"{label}:{node.line}:{node.col}: import error: "
+                                   f"cannot take the address of imported '{node.operand.name}'")
+                return
             file_errors.append(f"{label}:{node.line}:{node.col}: "
                                f"import error: cannot assign to imported '{node.name}'")
 

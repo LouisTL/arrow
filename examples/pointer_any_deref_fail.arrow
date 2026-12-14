@@ -1,0 +1,10 @@
+// EXPECT: runtime_fail
+//OUT: 1
+//ERR: Error: expected ptr in any, got int
+
+// `*` on an any value that holds no pointer stops the program.
+fn get(a) { return *a; }
+var i <- 1;
+print(get(&i));
+print(get(i));
+print("unreachable");

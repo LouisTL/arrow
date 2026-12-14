@@ -1,0 +1,58 @@
+// EXPECT: ok
+//OUT: false
+//OUT: true
+//OUT: false
+//OUT: false
+//OUT: false
+//OUT: true
+//OUT: false
+//OUT: false
+//OUT: false
+//OUT: true
+//OUT: false
+//OUT: evaluated
+//OUT: false
+//OUT: evaluated
+//OUT: true
+//OUT: true
+//OUT: true
+//OUT: true
+//OUT: true
+//OUT: true
+
+// Two values of different kinds are never equal, whatever they hold: a
+// str and an array, a struct, a function or a pointer; an array and a
+// number. The array has as many elements as the code of the letter s,
+// and the variable the pointer points to holds that code.
+
+var xs: [int] <- [];
+var i <- 0;
+while (i < 115) { push(xs, i); i <- i + 1; }
+var code <- 115;
+var cp <- &code;
+var st <- {x: 115};
+var f <- (n: int) => n;
+fn side(): str { print("evaluated"); return "s"; }
+
+print(xs = "s");
+print("s" != xs);
+print(st = "s");
+print(f = "s");
+print(cp = "s");
+print("s" != cp);
+print(cp = code);
+print(xs = 115);
+print(xs = st);
+print(cp != xs);
+print("115" = code);
+
+// Both sides are evaluated.
+print(side() = xs);
+print(cp != side());
+
+// Values of one kind compare as before.
+print("s" = "s");
+print(xs = xs);
+print(st = st);
+print(f = f);
+print(cp = &code);

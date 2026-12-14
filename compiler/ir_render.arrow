@@ -65,6 +65,16 @@ fn ir_str_bytes(id: str): str {
     return "getelementptr (i8, ptr @" + id + ", i64 16)";
 }
 
+// A top-level variable whose address the program takes is three words,
+// those of a box: what its value is (14 until its declaration has run),
+// the count that says it is never freed, and the value.
+fn ir_boxed_global_def(symbol: str): str {
+    return "@" + symbol + " = global [3 x i64] [i64 14, i64 -1, i64 0]";
+}
+fn ir_boxed_global_value(symbol: str): str {
+    return "getelementptr inbounds ([3 x i64], ptr @" + symbol + ", i64 0, i64 2)";
+}
+
 // ── LLVM rendering ──────────────────────────────────
 //
 // ir_render_inst(inst) gives the LLVM IR text of one instruction, and

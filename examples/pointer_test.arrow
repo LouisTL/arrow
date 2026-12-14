@@ -1,0 +1,211 @@
+// EXPECT: ok
+//OUT: 30
+//OUT: 2.5
+//OUT: true
+//OUT: text!
+//OUT: 5
+//OUT: [10, 2, 3]
+//OUT: [7]
+//OUT: 8
+//OUT: {x: 5, y: 2}
+//OUT: 17
+//OUT: one
+//OUT: a str: one
+//OUT: [1, "two"]
+//OUT: 2
+//OUT: 101
+//OUT: true
+//OUT: false
+//OUT: true
+//OUT: true
+//OUT: false
+//OUT: false
+//OUT: false
+//OUT: false
+//OUT: true
+//OUT: <ptr>
+//OUT: p is <ptr>
+//OUT: [<ptr>, <ptr>]
+//OUT: {at: <ptr>}
+//OUT: 40
+//OUT: 50
+//OUT: true
+//OUT: 21
+//OUT: false
+//OUT: 6
+//OUT: 115
+//OUT: 5
+//OUT: 4
+//OUT: 4
+//OUT: 10
+//OUT: -2
+//OUT: 4
+
+// A pointer is the address of a variable: `&x` makes it, `*p` reads the
+// variable and `*p <- v;` assigns it. The variable lives for as long as
+// a pointer to it does.
+
+type Point <- {x: int, y: int};
+
+fn bump(p: ptr<int>) { *p <- *p + 1; }
+fn rename(p: ptr<str>, to: str) { *p <- to; }
+
+// The variable of a call that has returned.
+fn counter(): ptr<int> {
+    var n <- 10;
+    return &n;
+}
+// A parameter is a variable of the call.
+fn of_param(n: int): ptr<int> { return &n; }
+
+fn kinds(): int {
+    var i <- 1;
+    var f <- 1.5;
+    var b <- false;
+    var s <- "text";
+    var xs <- [1, 2];
+    var pt: Point <- {x: 1, y: 2};
+    var u: int | str <- 1;
+    var a: any <- 1;
+    var add <- (k: int) => k + 1;
+
+    var ip <- &i;
+    bump(ip);
+    bump(&i);
+    *ip <- *ip * 10;
+    print(i);
+
+    var fp <- &f;
+    *fp <- *fp + 1.0;
+    print(f);
+
+    var bp <- &b;
+    *bp <- !*bp;
+    print(b);
+
+    var sp <- &s;
+    rename(sp, *sp + "!");
+    print(s);
+    print(len(*sp));
+
+    // An array and a struct through a pointer: the parentheses are part
+    // of the form.
+    var xp <- &xs;
+    push(*xp, 3);
+    (*xp)[0] <- 10;
+    print(xs);
+    *xp <- [7];
+    print(xs);
+    print(len(*xp) + (*xp)[0]);
+
+    var pp <- &pt;
+    (*pp).x <- 5;
+    print(pt);
+    *pp <- {x: 8, y: 9};
+    print((*pp).x + pt.y);
+
+    var up <- &u;
+    *up <- "one";
+    print(u);
+    match (*up) {
+        n: int => { print("an int"); }
+        t: str => { print("a str: " + t); }
+    }
+
+    var ap <- &a;
+    *ap <- [1, "two"];
+    print(a);
+
+    var addp <- &add;
+    print((*addp)(1));
+    *addp <- (k: int) => k + 100;
+    print(add(1));
+    return 0;
+}
+kinds();
+
+// Two pointers are equal when they point to the same variable.
+var x <- 1;
+var y <- 1;
+var p <- &x;
+var q <- &x;
+var r <- &y;
+print(p = q);
+print(p = r);
+print(p != r);
+print(&x = p);
+// A pointer and a value that is not a pointer are never equal, nor are
+// two pointers to variables of different types.
+var word <- "s";
+var code <- 115;
+print(p = x);
+print(p = word);
+print(&code = word);
+print(p = &word);
+print(p != none);
+
+// A pointer prints as <ptr>, in a text too.
+print(p);
+print("p is " + p);
+print([p, r]);
+print({at: p});
+
+// A pointer to a pointer.
+var pp <- &p;
+**pp <- 40;
+print(x);
+*pp <- r;
+*p <- 50;
+print(y);
+print(*pp = r);
+
+// The variable of a returned call, and one variable for each call.
+var c <- counter();
+var d <- counter();
+*c <- *c + 1;
+print(*c + *d);
+print(c = d);
+var e <- of_param(5);
+bump(e);
+print(*e);
+
+// A loop variable, a variable declared in a loop's body, the name of a
+// match arm and a field that a pattern binds are variables too. Each
+// pass of a loop has its own.
+var kept: [ptr<int>] <- [];
+for (v in [1, 2, 3]) { push(kept, &v); }
+var k <- 0;
+while (k < 2) {
+    var w <- k * 100;
+    push(kept, &w);
+    k <- k + 1;
+}
+*kept[0] <- 10;
+var sum <- 0;
+for (each in kept) { sum <- sum + *each; }
+print(sum);
+
+var m: int | str <- 4;
+match (m) {
+    n: int => { var np <- &n; *np <- *np + 1; print(n); }
+    t: str => { print(t); }
+}
+print(m);
+
+fn first_x(v: Point | none): int {
+    match (v) {
+        Point => { var xp <- &x; *xp <- *xp + 1; return x + y; }
+        nothing: none => { return 0; }
+    }
+    return 0;
+}
+print(first_x({x: 1, y: 2}));
+
+// `*` binds like `-`: before a product, after a field or an element.
+var two <- 2;
+var tp <- &two;
+print(2 * *tp + *tp * 3);
+print(-*tp);
+var cells <- [tp];
+var holder <- {at: tp};
+print(*cells[0] + *holder.at);

@@ -1,0 +1,38 @@
+// EXPECT: check_fail
+//ERR: 27:10: parse error: '&' takes the name of a variable
+//ERR: 28:10: parse error: '&' takes the name of a variable
+//ERR: 29:10: parse error: '&' takes the name of a variable
+//ERR: 30:10: parse error: '&' takes the name of a variable
+//ERR: 31:10: parse error: '&' takes the name of a variable
+//ERR: 32:10: parse error: '&' takes the name of a variable
+//ERR: 33:10: parse error: '&' takes the name of a variable
+//ERR: 34:6: parse error: 'ptr' is the pointer type and cannot be declared
+//ERR: 35:6: parse error: 'ptr' is the pointer type and cannot be declared
+//ERR: 36:7: parse error: 'ptr' is the pointer type and cannot be declared
+//ERR: 37:10: parse error: 'ptr' is the pointer type and cannot be declared
+//ERR: 38:8: parse error: expected SEMI, got ARROW
+//ERR: 12 parse error(s)
+
+// `&` takes the name of a variable and nothing else: not an element, not
+// a field, not the value of a call, not a name in parentheses, not a
+// literal, not another address. `ptr` is the pointer type: no type and
+// no type parameter takes its name. What stands left of `<-` after a `*`
+// is the pointer alone. Both hosts say so before the program runs.
+type Point <- {x: int};
+fn one(): int { return 1; }
+var xs <- [1];
+var pt: Point <- {x: 1};
+var n <- 1;
+var p <- &n;
+var a <- &xs[0];
+var b <- &pt.x;
+var c <- &one();
+var d <- &(n);
+var e <- &1;
+var f <- & &n;
+var g <- &print;
+type ptr <- int;
+type ptr<T> <- {at: T};
+fn id<ptr>(x: ptr): ptr { return x; }
+type Box<ptr> <- {v: ptr};
+*p + 1 <- 2;

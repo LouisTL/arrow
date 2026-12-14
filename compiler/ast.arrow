@@ -181,6 +181,44 @@ fn cv_stmt(nd, work, vars: [str]) {
         push(work, nd.obj);
         push(work, nd.value);
     }
+    if (nd.node = "DerefAssign") {
+        push(work, nd.target);
+        push(work, nd.value);
+    }
+}
+
+// The names whose address these statements take with `&`, in the
+// functions and the arrow fns under them too.
+fn collect_addressed(stmts): [str] {
+    var names: [str] <- [];
+    var declared: [str] <- [];
+    var work <- [];
+    var i <- 0;
+    while (i < len(stmts)) { push(work, stmts[i]); i <- i + 1; }
+    var wi <- 0;
+    while (wi < len(work)) {
+        var nd <- work[wi];
+        wi <- wi + 1;
+        if (nd.node = "UnaryOp") {
+            if (nd.op = "&" && nd.operand.node = "Identifier") {
+                if (!var_exists(names, nd.operand.name)) { push(names, nd.operand.name); }
+            }
+        }
+        if (nd.node = "FnDecl") {
+            var j <- 0;
+            while (j < len(nd.body)) { push(work, nd.body[j]); j <- j + 1; }
+        }
+        if (nd.node = "ArrowFn") {
+            if (nd.is_expr) {
+                push(work, nd.body);
+            } else {
+                var k <- 0;
+                while (k < len(nd.body)) { push(work, nd.body[k]); k <- k + 1; }
+            }
+        }
+        cv_handle(nd, work, declared);
+    }
+    return names;
 }
 
 fn cv_expr(nd, work, vars: [str]) {

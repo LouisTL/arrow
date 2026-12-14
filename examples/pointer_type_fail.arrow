@@ -1,0 +1,140 @@
+// EXPECT: type_fail
+//ERR: 58:38: return type mismatch in 'wrong': declared ptr<int> but returning ptr<str>
+//ERR: 71:7: operand of '*' expected ptr but got int
+//ERR: 72:7: operand of '*' expected ptr but got int
+//ERR: 73:1: target of a store through a pointer expected ptr but got int
+//ERR: 74:1: target of a store through a pointer expected ptr but got str
+//ERR: 77:1: type mismatch: pointer target is int but assigned str
+//ERR: 78:1: type mismatch: pointer target is str but assigned int
+//ERR: 79:1: type mismatch: pointer target is int but assigned float
+//ERR: 81:1: float is not a member of the pointer target type int | str
+//ERR: 83:1: type mismatch: pointer target is [int] but assigned [str]
+//ERR: 88:1: type mismatch: 'fp' annotated as ptr<float> but assigned ptr<int>
+//ERR: 89:1: type mismatch: 'ap' annotated as ptr<any> but assigned ptr<int>
+//ERR: 90:1: type mismatch: 'wp' annotated as ptr<int | str> but assigned ptr<int>
+//ERR: 91:1: type mismatch: 'smp' annotated as ptr<Small> but assigned ptr<Point>
+//ERR: 92:1: type mismatch: 'ipp' annotated as ptr<ptr<str>> but assigned ptr<ptr<int>>
+//ERR: 93:1: cannot assign ptr<float> to 'ip' of type ptr<int>
+//ERR: 94:1: cannot assign ptr<str> to 'ip' of type ptr<int>
+//ERR: 95:5: call to 'bump': argument 1 expected ptr<int> but got ptr<float>
+//ERR: 96:5: call to 'bump': argument 1 expected ptr<int> but got int
+//ERR: 97:5: call to 'show': argument 1 expected ptr<any> but got ptr<int>
+//ERR: 98:5: call to 'swap': type parameter 'T' bound to int and ptr<str>
+//ERR: 98:5: call to 'swap': argument 2 expected ptr<int> but got ptr<str>
+//ERR: 99:5: call to 'fill': type parameter 'T' bound to int and str
+//ERR: 99:5: call to 'fill': argument 2 expected int but got str
+//ERR: 100:1: type mismatch: 'both' annotated as [ptr<int>] but assigned [any]
+//ERR: 105:1: type mismatch: 'named' annotated as IntRef but assigned ptr<str>
+//ERR: 106:1: type mismatch: 'generic' annotated as Ref<str> but assigned ptr<int>
+//ERR: 112:1: type mismatch: pointer target is int | bool | str but assigned bool | float
+//ERR: 115:1: float is not a member of int | str
+//ERR: 116:1: type mismatch: pointer target is [int | str] but assigned [int] (an array-of-union requires an exactly matching [union] source)
+//ERR: 119:10: '+' expected int or float operands but got ptr<int>
+//ERR: 120:10: '-' expected int or float operands but got ptr<int>
+//ERR: 121:7: operand of '-' expected int or float but got ptr<int>
+//ERR: 122:7: operand of '!' expected bool but got ptr<int>
+//ERR: 123:10: pointers have no order; only = and != compare them
+//ERR: 124:10: pointers have no order; only = and != compare them
+//ERR: 125:5: 'if' condition expected bool but got ptr<int>
+//ERR: 126:10: call to 'len': argument 1 expected str or array but got ptr<int>
+//ERR: 127:7: target of an index expected str or array but got ptr<int>
+//ERR: 128:7: target of a field access expected struct but got ptr<int>
+//ERR: 129:3: call to 'ip': expected fn but got ptr<int>
+//ERR: 130:1: 'for' iterable expected str or array but got ptr<int>
+//ERR: 134:7: target of a field access expected struct but got ptr<Point>
+//ERR: 135:7: target of an index expected str or array but got ptr<[int]>
+//ERR: 139:8: cannot use union value of type none | ptr<int> in a unary operation; narrow it to a single type first
+//ERR: 140:2: cannot use union value of type none | ptr<int> as the target of a store through a pointer; narrow it to a single type first
+//ERR: 46 type error(s)
+
+// What the checker refuses about pointers.
+
+type Point <- {x: int, y: int};
+type Small <- {x: int};
+fn bump(p: ptr<int>) { *p <- *p + 1; }
+fn show(p: ptr<any>) { print(*p); }
+fn swap<T>(a: ptr<T>, b: ptr<T>) { var t <- *a; *a <- *b; *b <- t; }
+fn fill<T>(p: ptr<T>, v: T) { *p <- v; }
+fn wrong(): ptr<int> { var s <- "s"; return &s; }
+
+var i <- 1;
+var f <- 1.5;
+var s <- "s";
+var xs <- [1];
+var pt: Point <- {x: 1, y: 2};
+var u: int | str <- 1;
+var a: any <- 1;
+var ip <- &i;
+var sp <- &s;
+
+// `*` reads through a pointer and through nothing else.
+print(*i);
+print(**ip);
+*i <- 2;
+*s <- "t";
+
+// The value stored is of the type of the variable.
+*ip <- "s";
+*sp <- 1;
+*ip <- 1.5;
+var up <- &u;
+*up <- 2.5;
+var xp <- &xs;
+*xp <- ["s"];
+
+// A pointer type names the type of the variable exactly: a ptr<int> is
+// no ptr<float>, no ptr<any>, no ptr<int | str>, and a pointer to a
+// struct with more fields is no pointer to a struct with fewer.
+var fp: ptr<float> <- &i;
+var ap: ptr<any> <- &i;
+var wp: ptr<int | str> <- &i;
+var smp: ptr<Small> <- &pt;
+var ipp: ptr<ptr<str>> <- &ip;
+ip <- &f;
+ip <- sp;
+bump(&f);
+bump(i);
+show(&i);
+swap(&i, &s);
+fill(&i, "s");
+var both: [ptr<int>] <- [&i, &s];
+
+// A named pointer type is the type it names.
+type IntRef <- ptr<int>;
+type Ref<T> <- ptr<T>;
+var named: IntRef <- &s;
+var generic: Ref<str> <- &i;
+
+// A union value and an array of a union type through a pointer.
+var wide: int | str | bool <- 1;
+var widep <- &wide;
+var other: float | bool <- 1.5;
+*widep <- other;
+var mixed: [int | str] <- [1];
+var mixedp <- &mixed;
+*mixedp <- [1.5];
+*mixedp <- xs;
+
+// A pointer has no arithmetic, no order, no truth and no length.
+print(ip + 1);
+print(ip - ip);
+print(-ip);
+print(!ip);
+print(ip < ip);
+print(ip >= ip);
+if (ip) { print("yes"); }
+print(len(ip));
+print(ip[0]);
+print(ip.x);
+ip();
+for (v in ip) { print(v); }
+
+// A field or an element is reached through `(*p)`.
+var pp <- &pt;
+print(pp.x);
+print(xp[0]);
+
+// A union with a pointer is narrowed before the pointer is used.
+var maybe: ptr<int> | none <- &i;
+print(*maybe);
+*maybe <- 2;

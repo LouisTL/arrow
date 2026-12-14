@@ -95,7 +95,7 @@ print(count);                           // 43
 print(next(count));                     // 44
 // count <- "many";                     // type error: cannot assign str to 'count' of type int
 ```
-The types are `int`, `float`, `bool`, `str`, arrays (`[int]`), structs (`{x: int}`), functions (`(int) => int`), unions (`int | str`), `none` and `any`. Annotations are optional. A parameter without a type is `any`: it takes every value, and what is done with it is checked when the program runs.
+The types are `int`, `float`, `bool`, `str`, arrays (`[int]`), structs (`{x: int}`), functions (`(int) => int`), pointers (`ptr<int>`), unions (`int | str`), `none` and `any`. Annotations are optional. A parameter without a type is `any`: it takes every value, and what is done with it is checked when the program runs.
 ```arrow
 fn size(x) {
     return len(x);
@@ -256,6 +256,75 @@ print(first(["a", "b"]));               // a
 ```
 A type name that is not declared is an error before the program starts, on the interpreter too.
 
+### Pointers
+`&x` is a pointer to the variable `x`. Through a pointer `p`, `*p` reads the variable and `*p <- v;` assigns it. The type of a pointer is `ptr<T>`, where `T` is the type of the variable.
+```arrow
+fn bump(p: ptr<int>) {
+    *p <- *p + 1;
+}
+var count <- 1;
+var p <- &count;                        // ptr<int>
+bump(p);
+bump(&count);
+*p <- *p * 10;
+print(count);                           // 30
+print(p = &count);                      // true
+print(p);                               // <ptr>
+// *p <- "many";                        // type error: type mismatch: pointer target is int but assigned str
+```
+`&` takes the name of a variable and nothing else, and a variable lives for as long as a pointer to it does: a function can return a pointer to one of its own variables. A field or an element is reached through `(*p)`.
+```arrow
+type Point <- {x: int, y: int};
+fn new_counter(): ptr<int> {
+    var n <- 0;
+    return &n;
+}
+fn swap<T>(a: ptr<T>, b: ptr<T>) {
+    var kept <- *a;
+    *a <- *b;
+    *b <- kept;
+}
+
+var c <- new_counter();
+*c <- *c + 1;
+print(*c);                              // 1
+
+var left <- "left";
+var right <- "right";
+swap(&left, &right);
+print(left + " " + right);              // right left
+
+var pt: Point <- {x: 1, y: 2};
+var pp <- &pt;
+(*pp).x <- 5;
+print(pt.x + (*pp).y);                  // 7
+```
+Two pointers are equal when they point to the same variable; they have no order and no arithmetic. There is no null pointer: a pointer that may be missing is a `ptr<int> | none`. A pointer goes into an `any` like every value, and on the way back the program checks what it points to.
+```arrow
+fn positive(p: ptr<int>): ptr<int> | none {
+    if (*p > 0) { return p; }
+    return none;
+}
+fn reset(found: ptr<int> | none): str {
+    match (found) {
+        p: ptr<int> => { *p <- 0; return "reset"; }
+        none => { }
+    }
+    return "left alone";
+}
+var n <- 5;
+var m <- -5;
+print(reset(positive(&n)));             // reset
+print(reset(positive(&m)));             // left alone
+print(n + m);                           // -5
+
+var held: any <- &n;
+*held <- 7;
+var back: ptr<int> <- held;
+print(*back);                           // 7
+// var wrong: ptr<str> <- held;         // Error: expected ptr<str> in any, got ptr<int>
+```
+
 ### Modules and imports
 A file imports another with `import "path";`, without the `.arrow`. The functions, variables and types at the top level of the imported file are then reached through a namespace, which is the name of the file unless `as` gives another. An import can also list the names it wants.
 ```arrow
@@ -285,7 +354,7 @@ The builtin `read_file` gives a `str | none`, and `write_file` and `append_file`
 The tests of `examples/` are also the largest set of examples of the language.
 
 ### What is missing
-Several features are still to add: there are no dictionaries, no dates and no objects yet (not sure that I will add objects). Pointers and calls to C are what I plan next.
+Several features are still to add: there are no dictionaries, no dates and no objects yet (not sure that I will add objects). Calls to C are what I plan next.
 
 ## In the repository
 | | |

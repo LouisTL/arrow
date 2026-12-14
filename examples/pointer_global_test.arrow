@@ -1,0 +1,96 @@
+// EXPECT: ok
+//OUT: 16
+//OUT: true
+//OUT: named!
+//OUT: [1, 2, 3]
+//OUT: set
+//OUT: [16, "named!"]
+//OUT: 17
+//OUT: 101
+//OUT: 2
+//OUT: 101
+//OUT: 14
+//OUT: 44
+//OUT: 1
+//OUT: through an any
+//OUT: [<ptr>, <ptr>]
+
+// The address of a top-level variable, taken at the top level and inside
+// functions. Functions and arrow fns that name the variable and pointers
+// to it all reach the same variable.
+
+var total <- 0;
+var label <- "start";
+var items <- [1];
+var flag: int | str <- 0;
+var loose: any <- 1;
+
+fn total_ptr(): ptr<int> { return &total; }
+fn add(n: int) { total <- total + n; }
+fn rename(to: str) { var p <- &label; *p <- to + "!"; }
+fn grow(p: ptr<[int]>) { push(*p, len(*p) + 1); }
+
+var tp <- &total;
+*tp <- 5;
+add(1);
+*total_ptr() <- *total_ptr() + 10;
+print(total);
+print(tp = total_ptr());
+
+rename("named");
+print(label);
+
+grow(&items);
+grow(&items);
+print(items);
+
+var fp <- &flag;
+*fp <- "set";
+print(flag);
+var lp <- &loose;
+*lp <- [*tp, label];
+print(loose);
+
+// An arrow fn reads the variable as it is.
+var next <- () => { total <- total + 1; return total; };
+print(next());
+*tp <- 100;
+print(next());
+
+// A local with the name of a top-level variable is its own variable.
+fn local_total(): int {
+    var total <- 1;
+    var p <- &total;
+    *p <- *p + 1;
+    return total;
+}
+print(local_total());
+print(total);
+
+// A variable declared in a block of the top-level code, and the
+// variable of a top-level loop.
+var held: [ptr<int>] <- [];
+if (total > 0) {
+    var inner <- 7;
+    var ip <- &inner;
+    *ip <- *ip * 2;
+    push(held, ip);
+    print(inner);
+}
+for (v in [1, 2]) {
+    var vp <- &v;
+    *vp <- v * 10;
+    push(held, vp);
+}
+print(*held[0] + *held[1] + *held[2]);
+
+// A pointer to a top-level variable in an any value, and back.
+var slots: [any] <- [];
+push(slots, &total);
+push(slots, &label);
+var again: ptr<int> <- slots[0];
+*again <- 1;
+*slots[1] <- "through an any";
+print(total);
+print(label);
+print(slots);

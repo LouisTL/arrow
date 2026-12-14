@@ -1,0 +1,17 @@
+// EXPECT: runtime_fail
+//OUT: 2
+//ERR: Error: expected ptr<ptr<int>> in any, got ptr<ptr<str>>
+
+// The kind of a pointer names the kind of the variable all the way
+// down. Here the pointer arrives through a function used as a value,
+// which checks its arguments when it is called.
+fn bump_through(pp: ptr<ptr<int>>) { **pp <- **pp + 1; }
+var i <- 1;
+var s <- "s";
+var ip <- &i;
+var sp <- &s;
+var f: any <- bump_through;
+f(&ip);
+print(i);
+f(&sp);
+print("unreachable");

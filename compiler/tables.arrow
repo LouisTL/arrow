@@ -32,6 +32,25 @@ fn is_global(name: str): bool {
     return false;
 }
 
+// The top-level variables whose address the program takes with `&`. A
+// top-level variable is never freed, so it is its own box: it has the two
+// words of a box before its value, and a pointer to it holds nothing.
+var addressed_globals: [str] <- [];
+
+fn note_addressed_globals(names: [str]) {
+    var i <- 0;
+    while (i < len(names)) {
+        if (is_global(names[i]) && !var_exists(addressed_globals, names[i])) {
+            push(addressed_globals, names[i]);
+        }
+        i <- i + 1;
+    }
+}
+
+fn is_addressed_global(name: str): bool {
+    return var_exists(addressed_globals, name);
+}
+
 fn set_var_type(name: str, vtype) {
     var types <- var_types[0];
     var i <- 0;

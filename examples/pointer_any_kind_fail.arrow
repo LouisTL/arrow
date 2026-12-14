@@ -1,0 +1,15 @@
+// EXPECT: runtime_fail
+//OUT: 1
+//ERR: Error: expected ptr<int> in any, got ptr<str>
+
+// A pointer that comes out of an any value goes where a pointer type is
+// written only when it points to a variable of that type's kind.
+var i <- 1;
+var s <- "s";
+var slots: [any] <- [];
+push(slots, &i);
+push(slots, &s);
+var ip: ptr<int> <- slots[0];
+print(*ip);
+var wrong: ptr<int> <- slots[1];
+print("unreachable");

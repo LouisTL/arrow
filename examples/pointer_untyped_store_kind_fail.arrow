@@ -1,0 +1,15 @@
+// EXPECT: runtime_fail
+//OUT: 2
+//ERR: Error: expected ptr<int> in any, got ptr<str>
+
+// A variable that holds a pointer takes a pointer of its own kind, also
+// from code that does not know its type.
+fn set(a, v) { *a <- v; }
+var i <- 1;
+var j <- 2;
+var s <- "s";
+var p <- &i;
+set(&p, &j);
+print(*p);
+set(&p, &s);
+print("unreachable");

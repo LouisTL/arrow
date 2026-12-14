@@ -1,0 +1,89 @@
+// EXPECT: ok
+//OUT: 1
+//OUT: 41
+//OUT: true
+//OUT: 41
+//OUT: 42
+//OUT: false
+//OUT: 2
+//OUT: a!b!
+//OUT: 6
+//OUT: 13
+//OUT: 0
+//OUT: kept+
+
+// Arrow fns and pointers. A variable that an arrow fn captures and a
+// pointer points to is one variable; an arrow fn takes the address of a
+// variable it captures, of its parameters and of its own variables; a
+// pointer goes to an arrow fn and to a function used as a value like any
+// argument.
+
+fn make_counter(): [any] {
+    var n <- 0;
+    var bump <- () => { n <- n + 1; return n; };
+    var where <- () => { return &n; };
+    var out: [any] <- [];
+    push(out, bump);
+    push(out, where);
+    push(out, &n);
+    return out;
+}
+var c <- make_counter();
+print(c[0]());
+var np <- c[1]();
+*np <- 40;
+print(c[0]());
+print(np = c[2]);
+print(*c[2]);
+
+// One variable for each call.
+var d <- make_counter();
+d[0]();
+print(*c[2] + *d[2]);
+print(c[2] = d[2]);
+
+var own <- (k: int) => { var q <- &k; *q <- *q + 1; return k; };
+print(own(1));
+var fresh <- (start: str) => { var v <- start + "!"; return &v; };
+var f1: ptr<str> <- fresh("a");
+var f2: ptr<str> <- fresh("b");
+*f1 <- *f1 + *f2;
+print(*f1);
+
+// A pointer as an argument of an arrow fn and of a function used as a
+// value.
+var add <- (p: ptr<int>, by: int) => { *p <- *p + by; };
+fn double(p: ptr<int>) { *p <- *p * 2; }
+var x <- 1;
+add(&x, 2);
+var g <- double;
+g(&x);
+print(x);
+var steps: [any] <- [];
+push(steps, double);
+push(steps, (p: ptr<int>) => { *p <- *p + 1; });
+for (step in steps) { step(&x); }
+print(x);
+
+// An arrow fn that captures a pointer.
+var xp <- &x;
+var reset <- () => { *xp <- 0; return *xp; };
+print(reset() + x);
+
+// The address of a captured variable, taken inside a block of the arrow
+// fn, and a pointer that outlives the arrow fn that made it.
+fn later(): any {
+    var text <- "kept";
+    var get <- (again: bool) => {
+        if (again) {
+            var tp <- &text;
+            *tp <- *tp + "+";
+            return tp;
+        }
+        return &text;
+    };
+    get(true);
+    return get(false);
+}
+var tp <- later();
+print(*tp);
